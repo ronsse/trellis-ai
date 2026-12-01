@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules and pointers for any coding agent working in this repository. `CLAUDE.md` is a one-line stub that imports this file; edit this one.
+Rules for coding agents in this repository. `CLAUDE.md` is a stub importing this file; edit this one.
 
 > **Picking up implementation work?** Read [`docs/design/implementation-roadmap.md`](docs/design/implementation-roadmap.md) first — it's the live, single-page hand-off doc with the state of the project and the recommended execution order across all open ADR phases.
 
@@ -122,6 +122,7 @@ Items are tagged with `ContentTags` (4 flat facets: `domain`, `content_type`, `s
 - Document recency comes from `resolve_recency_stamp`: a usable source-clock stamp beats the row clock, and `metadata["recency_clock"]` records which won. Retention keeps the row clock, and chunks carry no source clock (decision-ledger T-6).
 - A rule that must hold for every strategy runs at the collect seam, because the strategy set is open: noise ([`noise.py`](src/trellis/retrieve/noise.py)), archived and superseded. Supersession is pairwise ([`partition_superseded`](src/trellis/retrieve/lifecycle.py)): a loser is withheld only while its successor is a candidate, and it gates enabling `TRELLIS_ENABLE_RECONCILE_ON_WRITE`.
 - A fourth collect-seam gate, `class_prior_mode` (default off, [`class_prior.py`](src/trellis/retrieve/class_prior.py)), withholds a whole document form on named axes — conversation parents only unless `TRELLIS_CLASS_PRIOR_SCOPE=parents_and_chunks`, which reads a chunk id's form from its parent, never a plain item's — rather than judging per item, after supersession resolves; replay it with `trellis analyze replay --class-prior`.
+- `native_*` keys are telemetry: nothing scores on them but [`relevance_cutoff.py`](src/trellis/retrieve/relevance_cutoff.py).
 - Every gate records `rejected_items` via `RejectedItem.from_pack_item`, and the pack states what was withheld above its items ([`withholding.py`](src/trellis/retrieve/withholding.py)). A `debug` log line is not a record: no shipped configuration prints it.
 - A held-out pack (`TRELLIS_PACK_HOLDOUT_RATE`, off by default) is blind by design, the one exception to that; an aggregate `PACK_ASSEMBLED` reader drops its rows with `drop_holdout` ([`pack_holdout.py`](src/trellis/core/pack_holdout.py)).
 - Truncate with `truncate_excerpt`; mark pre-LLM cuts with `elide_text`. The content floor (`ContentFloorConfig`) and graduated disclosure (`body_items`, [`disclosure.py`](src/trellis/retrieve/disclosure.py)) demote rather than drop.

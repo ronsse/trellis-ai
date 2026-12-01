@@ -119,7 +119,11 @@ class TestCatalogMembership:
                 "get_lessons_pack_event",
                 "filter_legacy_advisories",
                 "class_prior_mode",
+                "relevance_cutoff_mode",
+                "relevance_cutoff_evidence_exempt",
                 "authority_rank_mode",
+                "feedback_prior_mode",
+                "nearby_section",
                 "pack_provenance_line",
                 "graph_max_subgraph_depth",
                 "noise_demotion_min_attributed_packs",
@@ -135,8 +139,8 @@ class TestCatalogMembership:
             | _PACK_BUDGET_KNOB_NAMES
         )
 
-    def test_fortynine_entries_total(self) -> None:
-        assert len(SETTINGS_REGISTRY) == 49
+    def test_fiftythree_entries_total(self) -> None:
+        assert len(SETTINGS_REGISTRY) == 53
 
     def test_class_prior_mode_enum_has_no_demote_option(self) -> None:
         """A dropped mode must not linger in the registry as an allowed
@@ -428,7 +432,10 @@ class TestRiskTiersMatchThePlanPlusOneDocumentedExtension:
             "advisory_min_effect_size",
             "capture_strict",
             "class_prior_mode",
+            "relevance_cutoff_mode",
+            "relevance_cutoff_evidence_exempt",
             "authority_rank_mode",
+            "feedback_prior_mode",
             "get_context_max_tokens",
             "get_context_max_items",
             "search_max_tokens",

@@ -813,6 +813,68 @@ _SPECS: tuple[SettingSpec, ...] = (
         enum=("off", "withhold"),
     ),
     SettingSpec(
+        name="relevance_cutoff_mode",
+        label="Relevance cutoff",
+        type="str",
+        default="off",
+        description=(
+            "Withholds a candidate only the semantic axis returned when its "
+            "native similarity is below the floor set by "
+            "TRELLIS_RELEVANCE_CUTOFF_SEMANTIC_MIN and/or "
+            "TRELLIS_RELEVANCE_CUTOFF_SEMANTIC_RATIO (env-only; neither "
+            "has a default, and with neither set this does nothing). "
+            "'off' (the default) changes nothing. 'shadow' cuts nothing and "
+            "records what 'on' would cut. 'on' withholds under "
+            "below_relevance_cutoff, never below three candidates. Not "
+            "measured yet: price it with `trellis analyze replay "
+            "--relevance-cutoff` first."
+        ),
+        # See trellis.retrieve.relevance_cutoff for the gate itself.
+        surfaces=("mcp", "api", "cli"),
+        restart_required=False,
+        risk="caution",
+        risk_note=(
+            "'on' removes weak semantic-only candidates from every pack "
+            "before an operator sees them."
+        ),
+        group="retrieval",
+        settings_live=True,
+        env_var="TRELLIS_RELEVANCE_CUTOFF_MODE",
+        enum=("off", "shadow", "on"),
+    ),
+    SettingSpec(
+        name="relevance_cutoff_evidence_exempt",
+        label="Relevance cutoff evidence exemption",
+        type="str",
+        default="off",
+        description=(
+            "With relevance_cutoff_mode 'on' or 'shadow', keeps an item the "
+            "cutoff would withhold when the feedback evidence the feedback "
+            "prior reads (90 days of helpful grades and fetches against "
+            "unhelpful grades) is net positive and comes from at least two "
+            "distinct packs, whatever feedback_prior_mode is. An unhelpful "
+            "grade counts against it. The evidence is global across intents, "
+            "not tied to the current query. 'off' (the default) changes "
+            "nothing. Not measured yet: price it with `trellis analyze replay "
+            "--relevance-cutoff --evidence-exempt` first; the replay sees only "
+            "fetches made without the exemption, so it cannot price the "
+            "self-feeding effect."
+        ),
+        # See trellis.retrieve.relevance_cutoff (evidence_exempts) for the rule.
+        surfaces=("mcp", "api", "cli"),
+        restart_required=False,
+        risk="caution",
+        risk_note=(
+            "Any caller that can record feedback or fetch items can bring a "
+            "weak item back past the cutoff, and an item kept this way is "
+            "graded and fetched more often, so the exemption feeds itself."
+        ),
+        group="retrieval",
+        settings_live=True,
+        env_var="TRELLIS_RELEVANCE_CUTOFF_EVIDENCE_EXEMPT",
+        enum=("off", "on"),
+    ),
+    SettingSpec(
         name="authority_rank_mode",
         label="Authority ranking boost",
         type="str",
@@ -840,6 +902,64 @@ _SPECS: tuple[SettingSpec, ...] = (
         group="retrieval",
         settings_live=True,
         env_var="TRELLIS_AUTHORITY_RANK_MODE",
+        enum=("off", "on"),
+    ),
+    SettingSpec(
+        name="feedback_prior_mode",
+        label="Feedback ranking prior",
+        type="str",
+        default="off",
+        description=(
+            "Scales, after rank fusion, each item's score by the feedback "
+            "it has drawn over 90 days: packs that graded it helpful or "
+            "fetched its body raise it, packs that graded it unhelpful "
+            "lower it, within 0.5x to 1.5x. An item with no evidence is "
+            "untouched and only unhelpful grades can lower one. 'shadow' "
+            "records the would-be factor without changing any score; 'off' "
+            "(the default) changes nothing. Not measured yet: price it with "
+            "`trellis analyze replay --feedback-prior` before turning it on."
+        ),
+        # See trellis.retrieve.feedback_prior for the formula and evidence.
+        surfaces=("mcp", "api", "cli"),
+        restart_required=False,
+        risk="caution",
+        risk_note=(
+            "'on' reorders every pack by how earlier packs were graded, which "
+            "changes which items are served as bodies and which as pointers, "
+            "and feeds back on itself: an item ranked higher is graded more "
+            "often. Any caller that can record feedback can move an item. "
+            "With the flag on, a held-out pack's withheld_from rows record "
+            "the adjusted would-be pack."
+        ),
+        group="retrieval",
+        settings_live=True,
+        env_var="TRELLIS_FEEDBACK_PRIOR_MODE",
+        enum=("off", "shadow", "on"),
+    ),
+    SettingSpec(
+        name="nearby_section",
+        label="Nearby section",
+        type="str",
+        default="off",
+        description=(
+            "Adds a short 'Nearby' section after a pack's items listing what "
+            "the relevance cutoff withheld, grouped by domain, source or "
+            "type, with the ids and one get_items call to open a group. Has "
+            "an effect only while relevance_cutoff_mode is 'on' and cut "
+            "something; 'off' (the default) changes nothing."
+        ),
+        # See trellis.retrieve.nearby for the grouping, caps and exclusions.
+        surfaces=("mcp", "api", "cli"),
+        restart_required=False,
+        risk="low",
+        risk_note=(
+            "Adds at most ~200 estimated tokens (a cap the builder enforces, "
+            "outside max_tokens) to a pack the cutoff trimmed; it lists only "
+            "cut ids the pack could have served this caller."
+        ),
+        group="retrieval",
+        settings_live=True,
+        env_var="TRELLIS_NEARBY_SECTION",
         enum=("off", "on"),
     ),
     SettingSpec(

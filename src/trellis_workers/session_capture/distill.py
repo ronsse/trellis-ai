@@ -27,14 +27,17 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from trellis.core.elision import elide_text
 from trellis.core.memory_op_judged import emit_memory_op_judged
+from trellis.errors import ConfigError
 from trellis.llm import Message
 from trellis.llm.json_response import (
     JSONParseOutcome,
@@ -51,9 +54,8 @@ from trellis.schemas.memory_op import (
 from trellis_workers.session_capture.models import CandidateMemory, SessionDigest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from trellis.llm import LLMClient
+    from trellis.llm.types import TokenUsage
     from trellis.stores.base.event_log import EventLog
 
 logger = structlog.get_logger(__name__)
@@ -79,7 +81,8 @@ DEFAULT_DISTILL_MODEL = "hermes3:8b"
 #: :data:`ENV_JUDGE_CONTEXT_TOKENS`, and rely on
 #: :func:`_prompt_exceeds_window` to refuse the case where it was not raised
 #: enough.
-_MAX_SALIENT_CHARS = 8000
+DEFAULT_MAX_SALIENT_CHARS = 8000
+_MAX_SALIENT_CHARS = DEFAULT_MAX_SALIENT_CHARS
 
 #: Cap on the rendered tool-use rollup, in characters.
 #:
@@ -125,7 +128,8 @@ DEFAULT_JUDGE_CONTEXT_TOKENS = 4096
 #: Completion budget reserved out of the window (the ``max_tokens`` the judge
 #: is called with). Prompt + completion must both fit, or the server drops
 #: prompt tokens to make room.
-_COMPLETION_RESERVE_TOKENS = 1200
+DEFAULT_COMPLETION_TOKENS = 1200
+_COMPLETION_RESERVE_TOKENS = DEFAULT_COMPLETION_TOKENS
 
 #: Operator override for :data:`_MAX_SALIENT_CHARS`, for a deployment whose
 #: judge endpoint has a larger window than the default assumes.
@@ -167,6 +171,67 @@ def judge_context_tokens(env: Mapping[str, str] | None = None) -> int:
     )
 
 
+#: Operator choice of the sweep's judge system prompt, by name among
+#: :data:`PROMPT_VARIANTS`. Unset means the production default prompt.
+ENV_PROMPT_VARIANT = "TRELLIS_CAPTURE_PROMPT_VARIANT"
+
+#: Operator override for the sweep's completion budget (``max_tokens``, and
+#: the completion reserve of the window pre-flight). Unset means
+#: :data:`DEFAULT_COMPLETION_TOKENS`.
+ENV_COMPLETION_TOKENS = "TRELLIS_CAPTURE_COMPLETION_TOKENS"
+
+
+def completion_tokens(env: Mapping[str, str] | None = None) -> int:
+    """Resolve the sweep's completion budget, honouring the operator override.
+
+    Unset (or blank) is :data:`DEFAULT_COMPLETION_TOKENS`. Unlike the sibling
+    numeric knobs, a set value that is not a positive integer raises rather
+    than falling back: an operator who raised the budget for a reasoning judge
+    and silently got 1200 would read truncated replies as the judge's.
+
+    Raises:
+        ConfigError: the variable is set and is not a positive integer.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(ENV_COMPLETION_TOKENS, "").strip()
+    if not raw:
+        return DEFAULT_COMPLETION_TOKENS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        msg = f"{ENV_COMPLETION_TOKENS}={raw!r} must be a positive integer"
+        raise ConfigError(msg, setting=ENV_COMPLETION_TOKENS)
+    return value
+
+
+def capture_system_prompt(env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the sweep's judge system prompt from :data:`ENV_PROMPT_VARIANT`.
+
+    ``None`` when the variable is unset, which :func:`distill_session` reads
+    as the production prompt, so an unset deployment sends exactly what it
+    always sent. Unlike the numeric knobs, an unknown name raises rather than
+    falling back: an operator who asked for a specific prompt and silently got
+    another would read the sweep's output as that prompt's.
+
+    Raises:
+        ConfigError: the variable names no member of :data:`PROMPT_VARIANTS`.
+    """
+    source = os.environ if env is None else env
+    name = source.get(ENV_PROMPT_VARIANT, "").strip()
+    if not name:
+        return None
+    if name not in PROMPT_VARIANTS:
+        known = ", ".join(sorted(PROMPT_VARIANTS))
+        msg = (
+            f"{ENV_PROMPT_VARIANT}={name!r} is not a known prompt variant;"
+            f" known: {known}"
+        )
+        raise ConfigError(msg, setting=ENV_PROMPT_VARIANT)
+    return PROMPT_VARIANTS[name]
+
+
 #: Per-session distillation timeout (seconds).
 DEFAULT_TIMEOUT_S = 60.0
 
@@ -188,6 +253,13 @@ class DistillResult:
     candidates: tuple[CandidateMemory, ...] = ()
     parse_error: str | None = None
     unavailable_reason: str | None = None
+    #: Token usage the endpoint reported for the call, when it reported any.
+    #: Read by the offline judge eval only; the sweep ignores it.
+    usage: TokenUsage | None = None
+    #: Whether the reply had no content (empty or whitespace); ``None`` when no
+    #: reply was parsed. Read by the offline judge eval only, and left out of
+    #: equality so the outcome alone decides whether two results match.
+    content_empty: bool | None = field(default=None, compare=False)
 
 
 _SYSTEM_PROMPT = (
@@ -217,6 +289,55 @@ _SYSTEM_PROMPT = (
     '"memory_type": "semantic"|"procedural", "signal": "failure"|"correction"|'
     '"success", "evidence": str, "non_derivable": bool, "durable": bool, '
     '"actionable": bool, "confidence": 0.0-1.0}.'
+)
+
+#: Name of the production system prompt among :data:`PROMPT_VARIANTS`.
+DEFAULT_PROMPT_VARIANT = "default"
+
+#: Eval-only variant whose ``evidence`` is an exact quote of the session text,
+#: so the eval's verbatim ``evidence_check`` measures something. The default
+#: prompt asks for "a path, a command, a date", not a quote.
+VERBATIM_EVIDENCE_PROMPT_VARIANT = "verbatim_evidence"
+
+
+def _replace_once(text: str, old: str, new: str) -> str:
+    """Replace the single occurrence of ``old``; raise when it is not exactly one.
+
+    Runs at import, so an edit to the production prompt that removes the
+    replaced text fails loudly instead of leaving a variant equal to default.
+    """
+    count = text.count(old)
+    if count != 1:
+        msg = f"prompt variant anchor found {count} times, expected 1: {old!r}"
+        raise ValueError(msg)
+    return text.replace(old, new)
+
+
+_VERBATIM_EVIDENCE_SYSTEM_PROMPT = _replace_once(
+    _replace_once(
+        _SYSTEM_PROMPT,
+        "- attributed: carries concrete evidence (a path, a command, a date).\n",
+        "- attributed: carries evidence that is an exact, contiguous quote copied "
+        "character-for-character from the session text, 20 to 300 characters "
+        "long: no paraphrase, no ellipsis, no added citation or label. This "
+        "quote is the one thing you copy rather than summarize; never quote a "
+        "secret, token, credential, or environment value. If no such quote "
+        "exists, omit the candidate.\n",
+    ),
+    '"evidence": str, ',
+    '"evidence": str (the exact quote, copied verbatim from the session), ',
+)
+
+#: System prompts an offline judge eval may select by name. The sweep uses
+#: :data:`DEFAULT_PROMPT_VARIANT` unless the operator names another in
+#: :data:`ENV_PROMPT_VARIANT`; a candidate prompt is added here, under a new
+#: name, so an eval arm can compare it against production on the same
+#: transcripts before an operator points the sweep at it.
+PROMPT_VARIANTS: Mapping[str, str] = MappingProxyType(
+    {
+        DEFAULT_PROMPT_VARIANT: _SYSTEM_PROMPT,
+        VERBATIM_EVIDENCE_PROMPT_VARIANT: _VERBATIM_EVIDENCE_SYSTEM_PROMPT,
+    }
 )
 
 
@@ -296,8 +417,19 @@ def render_tool_summary(digest: SessionDigest, *, max_chars: int | None = None) 
     return rendered[:budget] if len(rendered) > budget else rendered
 
 
-def build_distill_messages(digest: SessionDigest) -> list[Message]:
+def build_distill_messages(
+    digest: SessionDigest,
+    *,
+    salient_chars: int | None = None,
+    system_prompt: str | None = None,
+) -> list[Message]:
     """Build the distillation prompt from the secret-free digest only.
+
+    ``salient_chars`` and ``system_prompt`` exist for the offline judge eval
+    (:mod:`~trellis_workers.session_capture.judge_eval`). Left ``None``, as
+    the sweep leaves them, the cap is :func:`max_salient_chars` (operator
+    override included) and the prompt is the production one, byte for byte
+    (``tests/unit/workers/session_capture/test_distill_parity.py``).
 
     An oversize session is capped at :data:`_MAX_SALIENT_CHARS`, and the
     cut is marked with an explicit ``<elided … />`` tag (size + reason,
@@ -339,7 +471,8 @@ def build_distill_messages(digest: SessionDigest) -> list[Message]:
     only by re-measuring a figure this docstring already asserted.
     """
     tool_line = _TOOL_LINE_LABEL + render_tool_summary(digest)
-    salient_budget = max(0, max_salient_chars() - len(tool_line))
+    cap = max_salient_chars() if salient_chars is None else salient_chars
+    salient_budget = max(0, cap - len(tool_line))
     salient = elide_text(digest.salient_text, salient_budget)
     signals = f"has_error={digest.has_error} has_correction={digest.has_correction}"
     user = (
@@ -349,7 +482,10 @@ def build_distill_messages(digest: SessionDigest) -> list[Message]:
         "Return the JSON array of qualifying memories."
     )
     return [
-        Message(role="system", content=_SYSTEM_PROMPT),
+        Message(
+            role="system",
+            content=_SYSTEM_PROMPT if system_prompt is None else system_prompt,
+        ),
         Message(role="user", content=user),
     ]
 
@@ -425,20 +561,41 @@ def distill_session(
     digest: SessionDigest,
     *,
     timeout: float = DEFAULT_TIMEOUT_S,
+    salient_chars: int | None = None,
+    context_tokens: int | None = None,
+    system_prompt: str | None = None,
+    max_tokens: int | None = None,
 ) -> DistillResult:
     """Distil candidate memories from a session into a concrete outcome.
 
     The autonomous sweep never writes raw or guessed content when the judge is
     down — the opposite of #263's reconcile fail-open.
+
+    The sweep passes neither ``salient_chars`` nor ``context_tokens``, and
+    passes ``system_prompt`` / ``max_tokens`` as resolved from
+    :data:`ENV_PROMPT_VARIANT` / :data:`ENV_COMPLETION_TOKENS` (``None`` and
+    ``1200`` when those are unset). Each ``None`` resolves exactly as before
+    these parameters existed (env-honouring cap, env-declared window,
+    production prompt, a :data:`DEFAULT_COMPLETION_TOKENS` completion cap).
+    The offline judge eval sets them per arm. ``max_tokens`` is both the
+    call's completion cap and the completion reserve of the window pre-flight.
     """
+    completion_tokens = DEFAULT_COMPLETION_TOKENS if max_tokens is None else max_tokens
     if client is None:
         logger.info("distill_skipped_no_client", session_id=digest.session_id)
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="no_client",
         )
-    messages = build_distill_messages(digest)
-    if _prompt_exceeds_window(messages, session_id=digest.session_id):
+    messages = build_distill_messages(
+        digest, salient_chars=salient_chars, system_prompt=system_prompt
+    )
+    if _prompt_exceeds_window(
+        messages,
+        session_id=digest.session_id,
+        context_tokens=context_tokens,
+        completion_reserve_tokens=completion_tokens,
+    ):
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="prompt_too_large",
@@ -446,7 +603,9 @@ def distill_session(
     try:
         response = asyncio.run(
             asyncio.wait_for(
-                client.generate(messages=messages, temperature=0.0, max_tokens=1200),
+                client.generate(
+                    messages=messages, temperature=0.0, max_tokens=completion_tokens
+                ),
                 timeout=timeout,
             )
         )
@@ -456,21 +615,37 @@ def distill_session(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="timeout",
         )
-    except Exception:
-        logger.warning("distill_model_error", session_id=digest.session_id)
+    except Exception as exc:
+        # The class name only: a provider's message can quote the prompt.
+        logger.warning(
+            "distill_model_error",
+            session_id=digest.session_id,
+            error=type(exc).__name__,
+        )
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="model_error",
         )
-    return parse_candidates(response.content, digest.session_id)
+    return replace(
+        parse_candidates(response.content, digest.session_id),
+        usage=response.usage,
+        content_empty=not response.content.strip(),
+    )
 
 
 def _prompt_exceeds_window(
     messages: list[Message],
     *,
     session_id: str,
+    context_tokens: int | None = None,
+    completion_reserve_tokens: int = _COMPLETION_RESERVE_TOKENS,
 ) -> bool:
     """Whether the prompt cannot fit the judge's declared context window.
+
+    ``context_tokens`` overrides the declared window for one call (the
+    offline judge eval's per-arm window); ``None`` reads
+    :func:`judge_context_tokens` as the sweep always has.
+    ``completion_reserve_tokens`` is the call's completion cap.
 
     A prompt over the window is not an error anywhere in the stack: Ollama
     truncates it server-side, returns 200, and hermes3:8b answers from the
@@ -493,15 +668,15 @@ def _prompt_exceeds_window(
     guards; the ``TRELLIS_CAPTURE_MAX_SALIENT_CHARS`` default sits well
     inside the default window.
     """
-    window = judge_context_tokens()
+    window = judge_context_tokens() if context_tokens is None else context_tokens
     estimated = sum(len(m.content) for m in messages) // _CHARS_PER_TOKEN
-    if estimated + _COMPLETION_RESERVE_TOKENS <= window:
+    if estimated + completion_reserve_tokens <= window:
         return False
     logger.warning(
         "distill_prompt_exceeds_window",
         session_id=session_id,
         prompt_tokens_estimated=estimated,
-        completion_reserve_tokens=_COMPLETION_RESERVE_TOKENS,
+        completion_reserve_tokens=completion_reserve_tokens,
         judge_context_tokens=window,
         remedy=(
             "prompt does not fit the judge context window; raise the window "

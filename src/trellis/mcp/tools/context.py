@@ -387,6 +387,7 @@ def _flat_context(
             empty_text=empty,
             axis_note=axis_note,
             advisories=pack.advisories,
+            nearby=pack.metadata.get("nearby"),
         )
         result = f"{banner}\n\n{result}" if banner else result
         return with_grading_trailer(registry, result, pack.pack_id)
@@ -417,6 +418,7 @@ def _flat_context(
             # the footer stays the last thing read (see
             # ``_advisories_block``).
             advisories=pack.advisories,
+            nearby=pack.metadata.get("nearby"),
         )
     else:
         # Index mode never renders the provenance line; off, no item dict
@@ -434,6 +436,7 @@ def _flat_context(
             axis_note=axis_note,
             advisories=pack.advisories,
             provenance_line=provenance_line,
+            nearby=pack.metadata.get("nearby"),
         )
     # The pack's own ids, kept only if the formatter printed them: it stops
     # listing items when the token budget runs out.
@@ -547,6 +550,7 @@ def _sectioned_context(
             axis_note=axis_note,
             advisories=sectioned_pack.advisories,
             provenance_line=provenance_line,
+            nearby=sectioned_pack.metadata.get("nearby"),
         )
         note_printed_items(
             result,
@@ -610,8 +614,8 @@ def get_context(
     single retrieval entry point — pass ``sections`` for the sectioned
     layout that ``get_sectioned_context`` used to provide, or ``index=True``
     for a survey-first workflow: scan the index, walk ``get_graph`` from an
-    interesting item to its evidence pointers, then batch-fetch chosen ids
-    with ``get_items``.
+    interesting item (or from an id ``find_entity`` looked up by name) to its
+    evidence pointers, then batch-fetch chosen ids with ``get_items``.
 
     Args:
         intent: What you're trying to do or learn about.

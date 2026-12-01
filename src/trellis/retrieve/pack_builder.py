@@ -79,6 +79,13 @@ from trellis.retrieve.excerpts import (
     ContentFloorConfig,
     apply_content_floor,
 )
+from trellis.retrieve.feedback_prior import (
+    FeedbackEvidenceProvider,
+    FeedbackPriorConfig,
+    MemoizedEvidence,
+    feedback_prior_step,
+    resolve_feedback_prior_config,
+)
 from trellis.retrieve.formatters import format_index_line
 from trellis.retrieve.lifecycle import (
     ARCHIVED_REJECTION_REASON,
@@ -87,6 +94,13 @@ from trellis.retrieve.lifecycle import (
     partition_archived,
     partition_demoted,
     partition_superseded,
+)
+from trellis.retrieve.nearby import (
+    NEARBY_KEY,
+    NearbyMode,
+    build_nearby,
+    nearby_event_block,
+    resolve_nearby_mode,
 )
 from trellis.retrieve.noise import (
     NOISE_REJECTION_REASON,
@@ -108,6 +122,19 @@ from trellis.retrieve.public_pack import (
     readable_stored_copy,
 )
 from trellis.retrieve.public_rank import PublicRead, public_read_slot
+from trellis.retrieve.relevance_cutoff import (
+    RelevanceCutoffConfig,
+    RelevanceCutoffResult,
+    apply_relevance_cutoff,
+    merge_native_scores,
+    native_scores_of,
+    pack_metadata_for,
+    resolve_relevance_cutoff_config,
+    stamp_native_scores,
+)
+from trellis.retrieve.relevance_cutoff import (
+    holdout_telemetry as relevance_cutoff_holdout_telemetry,
+)
 from trellis.retrieve.rerankers.base import Reranker
 from trellis.retrieve.sensitivity import (
     SENSITIVITY_REJECTION_REASON,
@@ -848,6 +875,10 @@ class PackBuilder:
         graph_store: GraphStore | None = None,
         *,
         authority_rank_config: AuthorityRankConfig | None = None,
+        relevance_cutoff_config: RelevanceCutoffConfig | None = None,
+        feedback_prior_config: FeedbackPriorConfig | None = None,
+        feedback_evidence: FeedbackEvidenceProvider | None = None,
+        nearby_mode: NearbyMode | None = None,
     ) -> None:
         if not 0.0 <= holdout_rate <= 1.0:
             msg = f"holdout_rate must be in [0.0, 1.0]; got {holdout_rate!r}"
@@ -937,6 +968,19 @@ class PackBuilder:
         #: :meth:`_effective_authority_rank_config`, the same shape as
         #: ``class_prior_config`` above. Off by default.
         self._authority_rank_config = authority_rank_config
+        #: Collect-seam relevance cutoff (:mod:`trellis.retrieve.relevance_cutoff`),
+        #: or ``None`` for a live env-only read. Off by default.
+        self._relevance_cutoff_config = relevance_cutoff_config
+        #: "Nearby" section over the cutoff's cut items
+        #: (:mod:`trellis.retrieve.nearby`), or ``None`` for a live env-only
+        #: read. Off by default.
+        self._nearby_mode = nearby_mode
+        #: Post-rerank feedback prior (:mod:`trellis.retrieve.feedback_prior`)
+        #: and its evidence source; ``None`` config defers to an env-only
+        #: read, a ``None`` provider reports ``evidence_unavailable`` when
+        #: the mode is not off. Off by default.
+        self._feedback_prior_config = feedback_prior_config
+        self._feedback_evidence = feedback_evidence
         #: Resolves a chunk's parent document at the collect seam so an
         #: archived or noise verdict recorded against the parent reaches
         #: its chunks (see :mod:`trellis.retrieve.parent_verdicts`).
@@ -969,11 +1013,101 @@ class PackBuilder:
             return self._class_prior_config
         return resolve_class_prior_config()
 
+    def _effective_relevance_cutoff_config(self) -> RelevanceCutoffConfig:
+        """``self._relevance_cutoff_config``, or a fresh env-only resolve."""
+        if self._relevance_cutoff_config is not None:
+            return self._relevance_cutoff_config
+        return resolve_relevance_cutoff_config()
+
+    def _attach_nearby(
+        self,
+        pack: Pack | SectionedPack,
+        *,
+        unservable: Callable[[], dict[str, str]],
+    ) -> dict[str, Any] | None:
+        """Add the ``nearby`` block to ``pack.metadata``; return its event copy.
+
+        Renders only when the flag is on and the cutoff (mode ``on``) left
+        cut items on the pack that it could have served (``unservable``,
+        :meth:`_nearby_unservable` bound to this build, names the rest; it
+        is called only when the section is on and something was cut);
+        otherwise the pack is untouched and this returns ``None``. The
+        returned ``PACK_ASSEMBLED`` copy leaves out the rendered
+        ``markdown``.
+        """
+        mode = (
+            self._nearby_mode
+            if self._nearby_mode is not None
+            else resolve_nearby_mode()
+        )
+        cutoff_meta = pack.metadata.get("relevance_cutoff")
+        rows = cutoff_meta.get("cut_items") if isinstance(cutoff_meta, dict) else None
+        if mode != "on" or not rows:
+            return None
+        block = build_nearby(
+            rows, mode=mode, pack_id=pack.pack_id, unservable=unservable()
+        )
+        if block is None:
+            return None
+        pack.metadata[NEARBY_KEY] = block
+        return nearby_event_block(block)
+
+    def _nearby_unservable(
+        self,
+        cut: list[PackItem],
+        *,
+        include_structural: bool,
+        include_meta: bool,
+        served: _ServedSet | None,
+    ) -> dict[str, str]:
+        """Cut ids a later collect-seam gate would have rejected anyway.
+
+        The cutoff runs before the structural filter, the meta-activity
+        filter and session dedup, so a cut item may be one the pack could
+        never have served. Maps each such id to the reason that gate gives,
+        using the gates' own predicates, so the nearby section does not list
+        it. Empty when the cutoff cut nothing.
+        """
+        out: dict[str, str] = {}
+        for item in cut:
+            if not include_structural and self._is_structural(item):
+                out[item.item_id] = "structural_filter"
+            elif not include_meta and self._is_meta_activity(item):
+                out[item.item_id] = "meta_activity_filter"
+            elif served is not None and self._is_suppressed(item, served):
+                out[item.item_id] = "session_dedup"
+        return out
+
+    def _apply_relevance_cutoff_pool(
+        self, items: list[PackItem], evidence: MemoizedEvidence
+    ) -> RelevanceCutoffResult:
+        """The relevance cutoff over the merged pool, priced by excerpt tokens.
+
+        ``evidence`` is this build's one ledger read, shared with
+        :meth:`_apply_feedback_prior`; the cutoff reads it only when its
+        evidence exemption is on and some item failed the floor.
+        """
+        return apply_relevance_cutoff(
+            items,
+            config=self._effective_relevance_cutoff_config(),
+            price=lambda item: self._token_counter.count(item.excerpt),
+            title_of=lambda item: _item_attribution(item).get("title"),
+            evidence=evidence.evidence,
+        )
+
     def _effective_authority_rank_config(self) -> AuthorityRankConfig:
         """``self._authority_rank_config``, or a fresh env-only resolve."""
         if self._authority_rank_config is not None:
             return self._authority_rank_config
         return resolve_authority_rank_config()
+
+    def _apply_feedback_prior(
+        self, items: list[PackItem], evidence: MemoizedEvidence
+    ) -> tuple[list[PackItem], dict[str, Any] | None]:
+        """The feedback-prior step; ``(items, None)`` itself when off. Never raises."""
+        config = self._feedback_prior_config or resolve_feedback_prior_config()
+        provider = evidence if self._feedback_evidence is not None else None
+        return feedback_prior_step(items, config, provider)
 
     @property
     def holdout_rate(self) -> float:
@@ -1259,6 +1393,9 @@ class PackBuilder:
                 items = self._stamp_collecting_strategy(
                     items, strategy.name, config=class_prior_config
                 )
+                # Native per-strategy score, carried through fusion as
+                # telemetry (trellis.retrieve.relevance_cutoff).
+                items = stamp_native_scores(items, strategy.name)
                 candidates_found += len(items)
                 all_items.extend(items)
                 strategies_used.append(strategy.name)
@@ -1351,6 +1488,15 @@ class PackBuilder:
         )
         rejected.extend(class_prior_rejected)
 
+        # Relevance cutoff (default off), after every other collect-seam gate
+        # and before dedup, so each copy is judged with all its axes known.
+        # One ledger read per build, shared by the cutoff's evidence
+        # exemption and the feedback prior; neither reads it when off.
+        build_evidence = MemoizedEvidence(self._feedback_evidence)
+        cutoff = self._apply_relevance_cutoff_pool(all_items, build_evidence)
+        all_items = cutoff.kept
+        rejected.extend(cutoff.rejected)
+
         # Deduplicate by item_id (keep highest relevance_score)
         deduped, dedup_rejected = self._deduplicate_tracked(all_items)
         rejected.extend(dedup_rejected)
@@ -1384,6 +1530,7 @@ class PackBuilder:
         # Session dedup: drop items recently served in this session.
         # ``refresh`` bypasses the subtraction entirely (client-compaction
         # signal — the caller lost its window and needs served items back).
+        served: _ServedSet | None = None
         if session_id and not refresh:
             served = self._recently_served(
                 session_id, window_minutes=session_dedup_window_minutes
@@ -1416,6 +1563,11 @@ class PackBuilder:
         authority_config = self._effective_authority_rank_config()
         deduped = apply_authority_rank(deduped, authority_config)
         authority_block = authority_rank_telemetry(authority_config, deduped)
+        # Feedback prior (off by default): same seam, same reason. Off
+        # returns ``deduped`` itself and no block.
+        deduped, feedback_prior_block = self._apply_feedback_prior(
+            deduped, build_evidence
+        )
 
         # Content floor: demote (or, when configured, drop) items whose
         # excerpt carries no substance — the logic lives in
@@ -1535,6 +1687,8 @@ class PackBuilder:
                 **concealed_ids_metadata(
                     rejected, candidates, clearance, parent_verdict_cache
                 ),
+                # Empty unless the cutoff is on and cut something.
+                **pack_metadata_for(cutoff),
             },
         )
 
@@ -1554,6 +1708,24 @@ class PackBuilder:
         # unchanged. A held-out pack's telemetry is replaced below.
         if authority_block is not None:
             telemetry["authority_rank"] = authority_block
+        # Present only when the cutoff is not off.
+        if cutoff.telemetry is not None:
+            telemetry["relevance_cutoff"] = cutoff.telemetry
+        if feedback_prior_block is not None:
+            telemetry["feedback_prior"] = feedback_prior_block
+        # Present only when the section rendered; a held-out pack's metadata
+        # and telemetry are replaced below, so it carries neither.
+        nearby_block = self._attach_nearby(
+            pack,
+            unservable=lambda: self._nearby_unservable(
+                cutoff.cut,
+                include_structural=include_structural,
+                include_meta=include_meta,
+                served=served,
+            ),
+        )
+        if nearby_block is not None:
+            telemetry["nearby"] = nearby_block
         # The pack-effect holdout (:mod:`trellis.core.pack_holdout`), drawn
         # once the pack id exists and the would-be pack is known. A withheld
         # caller receives an ordinary empty pack: blind, so nothing in the
@@ -1566,6 +1738,7 @@ class PackBuilder:
                 index_mode=index_mode,
                 class_prior_config=class_prior_config,
                 parent_verdict_degraded=parent_verdict_cache.degraded,
+                relevance_cutoff_block=cutoff.telemetry,
             )
 
         # R1 (#844): applied to the *served* pack only, after the holdout
@@ -1574,6 +1747,8 @@ class PackBuilder:
         # naturally empty (never drawn into the holdout) must still look
         # like a withheld one, which ``_withhold_flat`` already empties.
         pack = self._blind_advisories_for_empty_pack(pack, has_items=bool(pack.items))
+        if NEARBY_KEY not in pack.metadata:
+            telemetry.pop(NEARBY_KEY, None)
 
         # Optional assembly-time quality evaluation (fail-soft).
         self._attach_quality_report(pack)
@@ -1734,6 +1909,9 @@ class PackBuilder:
                 items = self._stamp_collecting_strategy(
                     items, strategy.name, config=class_prior_config
                 )
+                # Native per-strategy score, carried through fusion as
+                # telemetry (trellis.retrieve.relevance_cutoff).
+                items = stamp_native_scores(items, strategy.name)
                 candidates_found += len(items)
                 all_items.extend(items)
                 strategies_used.append(strategy.name)
@@ -1805,6 +1983,14 @@ class PackBuilder:
         )
         rejected.extend(class_prior_rejected)
 
+        # 1c. Relevance cutoff (default off) — see build().
+        # One ledger read per build, shared by the cutoff's evidence
+        # exemption and the feedback prior; neither reads it when off.
+        build_evidence = MemoizedEvidence(self._feedback_evidence)
+        cutoff = self._apply_relevance_cutoff_pool(all_items, build_evidence)
+        all_items = cutoff.kept
+        rejected.extend(cutoff.rejected)
+
         # 2. Deduplicate
         deduped = self._deduplicate(all_items)
 
@@ -1835,6 +2021,7 @@ class PackBuilder:
 
         # 3a. Session dedup: drop items recently served in this session.
         # ``refresh`` bypasses it (client-compaction signal) — see build().
+        served: _ServedSet | None = None
         if session_id and not refresh:
             served = self._recently_served(
                 session_id, window_minutes=session_dedup_window_minutes
@@ -1866,6 +2053,11 @@ class PackBuilder:
         authority_config = self._effective_authority_rank_config()
         deduped = apply_authority_rank(deduped, authority_config)
         authority_block = authority_rank_telemetry(authority_config, deduped)
+        # Feedback prior (off by default): same seam, same reason. Off
+        # returns ``deduped`` itself and no block.
+        deduped, feedback_prior_block = self._apply_feedback_prior(
+            deduped, build_evidence
+        )
 
         # 3c. Content floor over the shared pool — mirrors build(). The floor
         # runs before items are assigned to sections, so a dropped item has
@@ -2038,6 +2230,8 @@ class PackBuilder:
                 **concealed_ids_metadata(
                     rejected, candidates, clearance, parent_verdict_cache
                 ),
+                # Empty unless the cutoff is on and cut something.
+                **pack_metadata_for(cutoff),
             },
         )
 
@@ -2054,6 +2248,24 @@ class PackBuilder:
         }
         if authority_block is not None:
             telemetry["authority_rank"] = authority_block
+        # Present only when the cutoff is not off.
+        if cutoff.telemetry is not None:
+            telemetry["relevance_cutoff"] = cutoff.telemetry
+        if feedback_prior_block is not None:
+            telemetry["feedback_prior"] = feedback_prior_block
+        # Present only when the section rendered; a held-out pack's metadata
+        # and telemetry are replaced below, so it carries neither.
+        nearby_block = self._attach_nearby(
+            sectioned_pack,
+            unservable=lambda: self._nearby_unservable(
+                cutoff.cut,
+                include_structural=include_structural,
+                include_meta=include_meta,
+                served=served,
+            ),
+        )
+        if nearby_block is not None:
+            telemetry["nearby"] = nearby_block
         # The pack-effect holdout, drawn as in :meth:`build`: the whole
         # sectioned pack is withheld or none of it.
         withheld_from: SectionedPack | None = None
@@ -2063,6 +2275,7 @@ class PackBuilder:
             telemetry = self._withheld_sectioned_telemetry(
                 class_prior_config=class_prior_config,
                 parent_verdict_degraded=parent_verdict_cache.degraded,
+                relevance_cutoff_block=cutoff.telemetry,
             )
 
         # R1 (#844): see the matching comment in :meth:`build` — applied
@@ -2072,6 +2285,8 @@ class PackBuilder:
             sectioned_pack,
             has_items=any(section.items for section in sectioned_pack.sections),
         )
+        if NEARBY_KEY not in sectioned_pack.metadata:
+            telemetry.pop(NEARBY_KEY, None)
 
         # 5. Emit telemetry
         if self._event_log is not None:
@@ -2278,6 +2493,10 @@ class PackBuilder:
         strategy_failures: list[StrategyFailure],
     ) -> list[PackItem]:
         """Rerank, apply the content floor, and cut each item to what is served.
+
+        The feedback prior is deliberately absent here, in every mode: its
+        evidence is how non-public callers graded items, and the served order
+        alone would disclose it (see :mod:`trellis.retrieve.feedback_prior`).
 
         Projection comes last so the allowlist is applied to the item the
         reranker returned (it adds ``original_score`` to the breakdown), and
@@ -2605,6 +2824,7 @@ class PackBuilder:
         index_mode: bool,
         class_prior_config: ClassPriorConfig,
         parent_verdict_degraded: bool,
+        relevance_cutoff_block: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Telemetry blocks for the empty pack a withheld caller received.
 
@@ -2635,13 +2855,26 @@ class PackBuilder:
             "advisories_filtered_legacy": 0,
             "class_prior": class_prior_telemetry(class_prior_config),
             "parent_verdict_degraded": parent_verdict_degraded,
+            **self._withheld_cutoff_block(relevance_cutoff_block),
         }
+
+    @staticmethod
+    def _withheld_cutoff_block(block: dict[str, Any] | None) -> dict[str, Any]:
+        """The relevance-cutoff key a held-out row carries: config only.
+
+        Like ``class_prior``: the gate ran before the draw, so its mode and
+        thresholds are recorded, but never its outcome or an item id (the
+        would-be pack rides the ``holdout_*`` keys). Absent when off.
+        """
+        config_only = relevance_cutoff_holdout_telemetry(block)
+        return {} if config_only is None else {"relevance_cutoff": config_only}
 
     def _withheld_sectioned_telemetry(
         self,
         *,
         class_prior_config: ClassPriorConfig,
         parent_verdict_degraded: bool,
+        relevance_cutoff_block: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The sectioned counterpart of :meth:`_withheld_flat_telemetry`."""
         return {
@@ -2656,6 +2889,7 @@ class PackBuilder:
             "advisories_filtered_legacy": 0,
             "class_prior": class_prior_telemetry(class_prior_config),
             "parent_verdict_degraded": parent_verdict_degraded,
+            **self._withheld_cutoff_block(relevance_cutoff_block),
         }
 
     def _emit_sectioned_telemetry(
@@ -2674,6 +2908,9 @@ class PackBuilder:
         advisories_filtered_legacy: int | None = None,
         class_prior: dict[str, Any],
         authority_rank: dict[str, Any] | None = None,
+        relevance_cutoff: dict[str, Any] | None = None,
+        feedback_prior: dict[str, Any] | None = None,
+        nearby: dict[str, Any] | None = None,
         withheld_from: SectionedPack | None = None,
         retrieval_phase: str | None = None,
         refresh: bool = False,
@@ -2823,6 +3060,15 @@ class PackBuilder:
                 "parent_verdict_degraded": parent_verdict_degraded,
                 # Only when the boost was on: an off build adds no key.
                 **({"authority_rank": authority_rank} if authority_rank else {}),
+                # Only when the cutoff is not off: an off build adds no key.
+                **(
+                    {"relevance_cutoff": relevance_cutoff}
+                    if relevance_cutoff is not None
+                    else {}
+                ),
+                **({"feedback_prior": feedback_prior} if feedback_prior else {}),
+                # Only when the nearby section rendered (trellis.retrieve.nearby).
+                **({NEARBY_KEY: nearby} if nearby else {}),
                 **holdout,
                 VARIANTS_KEY: active_variants(
                     holdout_rate=self._holdout_rate,
@@ -2928,6 +3174,9 @@ class PackBuilder:
         advisories_filtered_legacy: int | None = None,
         class_prior: dict[str, Any],
         authority_rank: dict[str, Any] | None = None,
+        relevance_cutoff: dict[str, Any] | None = None,
+        feedback_prior: dict[str, Any] | None = None,
+        nearby: dict[str, Any] | None = None,
         withheld_from: Pack | None = None,
         retrieval_phase: str | None = None,
         refresh: bool = False,
@@ -3134,6 +3383,12 @@ class PackBuilder:
                         "reason": r.reason,
                         "strategy_source": r.strategy_source,
                         "estimated_tokens": r.estimated_tokens,
+                        # Only when the candidate carried native scores.
+                        **(
+                            {"native_scores": r.native_scores}
+                            if r.native_scores is not None
+                            else {}
+                        ),
                     }
                     for r in report.rejected_items
                 ],
@@ -3190,6 +3445,15 @@ class PackBuilder:
                 "parent_verdict_degraded": parent_verdict_degraded,
                 # Only when the boost was on: an off build adds no key.
                 **({"authority_rank": authority_rank} if authority_rank else {}),
+                # Only when the cutoff is not off: an off build adds no key.
+                **(
+                    {"relevance_cutoff": relevance_cutoff}
+                    if relevance_cutoff is not None
+                    else {}
+                ),
+                **({"feedback_prior": feedback_prior} if feedback_prior else {}),
+                # Only when the nearby section rendered (trellis.retrieve.nearby).
+                **({NEARBY_KEY: nearby} if nearby else {}),
                 **holdout,
                 VARIANTS_KEY: active_variants(
                     holdout_rate=self._holdout_rate,
@@ -3770,10 +4034,22 @@ class PackBuilder:
         Inert at the default ``holdout_rate`` of 0, and inert whenever the
         pack has items — advisory selection does not depend on item count
         (:meth:`_select_advisories`), and that stays true here too.
+
+        The nearby section (:mod:`trellis.retrieve.nearby`) is the same
+        tell: a held-out pack never carries one, so an item-less served
+        pack (session dedup can empty it) drops ``metadata["nearby"]`` here
+        too, and the caller drops ``PACK_ASSEMBLED.nearby`` with it.
         """
-        if self._holdout_rate > 0 and not has_items and pack.advisories:
-            return pack.model_copy(update={"advisories": []})
-        return pack
+        if self._holdout_rate <= 0 or has_items:
+            return pack
+        update: dict[str, Any] = {}
+        if pack.advisories:
+            update["advisories"] = []
+        if NEARBY_KEY in pack.metadata:
+            update["metadata"] = {
+                k: v for k, v in pack.metadata.items() if k != NEARBY_KEY
+            }
+        return pack.model_copy(update=update) if update else pack
 
     @staticmethod
     def _attach_advisory_provenance(
@@ -4250,8 +4526,12 @@ class PackBuilder:
         seen: dict[str, PackItem] = {}
         for item in items:
             existing = seen.get(item.item_id)
-            if existing is None or item.relevance_score > existing.relevance_score:
+            if existing is None:
                 seen[item.item_id] = item
+            elif item.relevance_score > existing.relevance_score:
+                seen[item.item_id] = merge_native_scores(item, existing)
+            else:
+                seen[item.item_id] = merge_native_scores(existing, item)
         return list(seen.values())
 
     @staticmethod
@@ -4329,10 +4609,12 @@ class PackBuilder:
                 # score and axis, and it is the loser's fields that say what
                 # was dropped.
                 rejected.append(RejectedItem.from_pack_item(existing, "dedup"))
-                seen[item.item_id] = item
+                # The winner carries every axis's native score.
+                seen[item.item_id] = merge_native_scores(item, existing)
             else:
                 # The new one is the loser
                 rejected.append(RejectedItem.from_pack_item(item, "dedup"))
+                seen[item.item_id] = merge_native_scores(existing, item)
         return list(seen.values()), rejected
 
     def _effective_token_budget(self, max_tokens: int) -> int:
@@ -4601,8 +4883,16 @@ class PackBuilder:
                 "included": True,
                 "rank": index,
                 "selection_reason": item.selection_reason or "selected_by_relevance",
-                "score_breakdown": item.score_breakdown
-                or {"relevance_score": item.relevance_score},
+                # Native scores alone do not count as a breakdown, so a pack
+                # built without a reranker keeps its ``relevance_score`` key.
+                "score_breakdown": (
+                    item.score_breakdown
+                    if len(item.score_breakdown) > len(native_scores_of(item))
+                    else {
+                        "relevance_score": item.relevance_score,
+                        **item.score_breakdown,
+                    }
+                ),
                 "estimated_tokens": item.estimated_tokens or estimated_tokens,
             }
             # Promote strategy_source from metadata if not already set

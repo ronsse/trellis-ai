@@ -118,6 +118,7 @@ from trellis.mcp.tools.context import (
     _track_tokens,
     get_context,
 )
+from trellis.mcp.tools.correction import propose_correction
 from trellis.mcp.tools.experience_knowledge import (
     _apply_knowledge_supersedes,
     _plan_knowledge_supersedes,
@@ -152,6 +153,7 @@ from trellis.mcp.tools.legacy_context import (
 from trellis.mcp.tools.lookup import (
     _GET_ITEMS_MAX_IDS,
     _render_fetched_item,
+    find_entity,
     get_file_context,
     get_graph,
     get_items,
@@ -316,6 +318,7 @@ __all__ = [
     "_warn_index_holds_nothing",
     "current_clearance",
     "execute_mutation",
+    "find_entity",
     "get_context",
     "get_file_context",
     "get_graph",
@@ -327,6 +330,7 @@ __all__ = [
     "list_api_keys",
     "main",
     "mcp",
+    "propose_correction",
     "query_observations",
     "record_feedback",
     "record_observation",

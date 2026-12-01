@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -22,6 +23,10 @@ from trellis.analyze.graph_shape import (
     NameCollisions,
     ReferentCoverage,
     analyze_graph_shape,
+)
+from trellis.analyze.memory_yield import (
+    DEFAULT_CAPTURE_MAX_DOCS,
+    DEFAULT_CAPTURE_THRESHOLD,
 )
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.errors import HoldoutReadoutSealedError, StoreWriteRefusedError
@@ -122,7 +127,7 @@ if TYPE_CHECKING:
         HoldoutSecondaryInference,
         HoldoutSettledWindow,
     )
-    from trellis.analyze.memory_yield import TraceYield
+    from trellis.analyze.memory_yield import CaptureBreakdown, TraceYield
     from trellis.analyze.trend import TrendReport
     from trellis.ops.write_health import RecoveryReport, ToolWriteStats
 
@@ -1234,6 +1239,10 @@ def _print_implicit_block(implicit: Any) -> None:
         f"pack not in window {implicit.fetch_unjoined_pack_not_in_window}, "
         f"item not served {implicit.fetch_unjoined_item_not_served})"
     )
+    if implicit.fetch_joined_nearby:
+        console.print(
+            f"    fetched from a nearby section: {implicit.fetch_joined_nearby}"
+        )
     counts = (
         f"{implicit.fetched_graded_helpful_servings}/"
         f"{implicit.fetched_graded_servings} fetched-and-graded helpful vs "
@@ -1261,7 +1270,7 @@ def _print_implicit_block(implicit: Any) -> None:
 
 
 @analyze_app.command("replay")
-def replay(  # noqa: PLR0912, PLR0915 - one flag per arm, dispatched here
+def replay(  # noqa: PLR0911, PLR0912, PLR0915 - one flag per arm, dispatched here
     days: int = typer.Option(30, help="Days of history to replay"),
     excerpt_max_chars: int | None = typer.Option(
         None,
@@ -1339,6 +1348,50 @@ def replay(  # noqa: PLR0912, PLR0915 - one flag per arm, dispatched here
             "packs re-ordered, body/pointer moves and how cited items moved."
         ),
     ),
+    relevance_cutoff: bool = typer.Option(
+        False,
+        "--relevance-cutoff",
+        help=(
+            "Replay trellis.retrieve.relevance_cutoff: per served item, the "
+            "helpful, unhelpful and unjudged servings and tokens the cut "
+            "would remove. Thresholds come from --semantic-min / "
+            "--semantic-ratio, else the TRELLIS_RELEVANCE_CUTOFF_SEMANTIC_* "
+            "env vars. Packs without native scores count as unpriced."
+        ),
+    ),
+    semantic_min: float | None = typer.Option(
+        None,
+        "--semantic-min",
+        help="With --relevance-cutoff: absolute native semantic floor.",
+    ),
+    semantic_ratio: float | None = typer.Option(
+        None,
+        "--semantic-ratio",
+        help=(
+            "With --relevance-cutoff: floor as a fraction (0-1) of the "
+            "pack's best native semantic score."
+        ),
+    ),
+    evidence_exempt: bool = typer.Option(
+        False,
+        "--evidence-exempt",
+        help=(
+            "With --relevance-cutoff: also price the evidence exemption "
+            "(relevance_cutoff_evidence_exempt=on): how many cut servings "
+            "net positive feedback evidence, as recorded before each pack, "
+            "would restore."
+        ),
+    ),
+    feedback_prior: bool = typer.Option(
+        False,
+        "--feedback-prior",
+        help=(
+            "Re-rank each pack as feedback_prior_mode=on would, from feedback "
+            "and fetches recorded before that pack (never its own), and re-run "
+            "the walk and graduated disclosure: reports evidence coverage, "
+            "moves, body/served changes for cited items and the token effect."
+        ),
+    ),
     output_format: str = typer.Option("text", "--format", help="Output format"),
     no_meta_trace: bool = typer.Option(
         False,
@@ -1394,9 +1447,16 @@ def replay(  # noqa: PLR0912, PLR0915 - one flag per arm, dispatched here
     ``trellis.retrieve.pack_replay.replay_authority_rank``. Unserved
     candidates are not re-scored. It combines with no other option.
 
+    ``--feedback-prior`` re-ranks every recorded candidate by the
+    default-off feedback prior, using for each pack only evidence recorded
+    before it was assembled and never its own grades; see
+    ``trellis.retrieve.pack_replay.replay_feedback_prior``. It combines with
+    no other option.
+
     Examples::
 
         trellis analyze replay --authority-rank
+        trellis analyze replay --feedback-prior
         trellis analyze replay --body-items 12
         trellis analyze replay --excerpt-max-chars 300
         trellis analyze replay --excerpt-max-chars 300 --no-refill
@@ -1406,6 +1466,95 @@ def replay(  # noqa: PLR0912, PLR0915 - one flag per arm, dispatched here
         trellis analyze replay --entity-requires-description
         trellis analyze replay --min-distinct-words 5 --class-prior
     """
+    if (
+        relevance_cutoff
+        or semantic_min is not None
+        or semantic_ratio is not None
+        or evidence_exempt
+    ):
+        cutoff_conflicts = [
+            flag
+            for flag, given in (
+                ("--authority-rank", authority_rank),
+                ("--feedback-prior", feedback_prior),
+                ("--class-prior", class_prior),
+                ("--graph-selection", graph_selection is not None),
+                ("--excerpt-max-chars", excerpt_max_chars is not None),
+                ("--body-items", body_items is not None),
+                ("--max-items", max_items is not None),
+                ("--no-refill", no_refill),
+                ("--entity-requires-description", entity_requires_description),
+                ("--min-distinct-words", min_distinct_words is not None),
+            )
+            if given
+        ]
+        cutoff_refusal = _relevance_cutoff_refusal(
+            relevance_cutoff=relevance_cutoff, conflicts=cutoff_conflicts
+        )
+        cutoff_config = None
+        if cutoff_refusal is None:
+            try:
+                cutoff_config = _relevance_cutoff_replay_config(
+                    semantic_min=semantic_min, semantic_ratio=semantic_ratio
+                )
+            except ValueError as exc:
+                cutoff_refusal = escape(str(exc))
+        # The exit sits below the format branch
+        # (``tests/unit/test_format_exit_parity_rule.py``).
+        if cutoff_refusal is not None or cutoff_config is None:
+            message = cutoff_refusal or "invalid relevance cutoff"
+            if output_format == "json":
+                emit_json({"status": "error", "message": message})
+            else:
+                console.print(f"[red]{message}[/red]", soft_wrap=True)
+            raise typer.Exit(code=2)
+        from trellis.retrieve.relevance_cutoff_replay import (  # noqa: PLC0415
+            replay_relevance_cutoff,
+        )
+
+        cutoff_report = replay_relevance_cutoff(
+            get_event_log(),
+            config=cutoff_config,
+            days=days,
+            evidence_exempt=evidence_exempt,
+        )
+        if output_format == "json":
+            print(json.dumps(cutoff_report.model_dump()))
+            return
+        _render_relevance_cutoff_replay(cutoff_report)
+        return
+    if feedback_prior:
+        conflicts = [
+            flag
+            for flag, given in (
+                ("--authority-rank", authority_rank),
+                ("--class-prior", class_prior),
+                ("--graph-selection", graph_selection is not None),
+                ("--excerpt-max-chars", excerpt_max_chars is not None),
+                ("--body-items", body_items is not None),
+                ("--max-items", max_items is not None),
+                ("--no-refill", no_refill),
+                ("--entity-requires-description", entity_requires_description),
+                ("--min-distinct-words", min_distinct_words is not None),
+            )
+            if given
+        ]
+        if conflicts:
+            prior_refusal = (
+                "--feedback-prior cannot be combined with "
+                f"{escape(', '.join(conflicts))}"
+            )
+            # The exit sits below the format branch
+            # (``tests/unit/test_format_exit_parity_rule.py``).
+            if output_format == "json":
+                emit_json({"status": "error", "message": prior_refusal})
+            else:
+                console.print(f"[red]{prior_refusal}[/red]", soft_wrap=True)
+            raise typer.Exit(code=2)
+        _replay_feedback_prior_command(
+            days=days, output_format=output_format, no_meta_trace=no_meta_trace
+        )
+        return
     if authority_rank:
         conflicts = [
             flag
@@ -1810,6 +1959,78 @@ def _replay_authority_rank_command(
     _render_authority_rank_replay(report)
 
 
+def _replay_feedback_prior_command(
+    *, days: int, output_format: str, no_meta_trace: bool
+) -> None:
+    """The ``--feedback-prior`` arm of ``analyze replay``."""
+    from trellis.retrieve.pack_replay import (  # noqa: PLC0415
+        replay_feedback_prior,
+    )
+
+    event_log = get_event_log()
+    with wrap_cli_meta_analysis(
+        agent_suffix="analyze",
+        analyzer_name="cli.analyze.replay-feedback-prior",
+        disabled=no_meta_trace,
+    ) as _meta_record:
+        report = replay_feedback_prior(event_log, days=days)
+        if _meta_record.enabled and report.attributed_packs > 0:
+            _meta_record.produced_finding(
+                f"pack-replay-feedback-prior-report-d{days}",
+                finding_type="FeedbackPriorReplayReport",
+            )
+    if output_format == "json":
+        print(json.dumps(report.model_dump()))
+        return
+    _render_feedback_prior_replay(report)
+
+
+def _render_feedback_prior_replay(report: Any) -> None:
+    """Render a FeedbackPriorReplayReport."""
+    console.print(
+        f"[bold]Feedback-Prior Replay[/bold] (last {report.window_days} days, "
+        f"n={report.attributed_packs} attributed packs, evidence window "
+        f"{report.evidence_window_days} days)"
+    )
+    console.print(
+        f"  replayed: {report.replayed_packs}   "
+        f"not re-runnable: {report.unmodelled_packs}"
+    )
+    console.print(
+        f"  coverage:            {report.servings_with_evidence}/{report.servings} "
+        f"servings, {report.packs_with_evidence} pack(s); "
+        f"{report.candidates_with_evidence} unserved candidate(s)"
+    )
+    console.print(
+        f"  packs re-ordered:    {report.packs_order_changed}   "
+        f"servings up/down: {report.servings_moved_up}/{report.servings_moved_down}"
+    )
+    console.print(
+        f"  servings demoted/promoted: {report.servings_demoted}/"
+        f"{report.servings_promoted}"
+    )
+    console.print(
+        f"  helpful body +/-:    {report.helpful_gained_body}/"
+        f"{report.helpful_lost_body}   dropped: {report.helpful_dropped}"
+    )
+    console.print(
+        f"  unhelpful body +/-:  {report.unhelpful_gained_body}/"
+        f"{report.unhelpful_lost_body}   dropped: {report.unhelpful_dropped}"
+    )
+    console.print(
+        f"  unjudged dropped:    {report.unjudged_dropped}   "
+        f"newly served: {report.newly_served} [dim](never judged)[/dim]"
+    )
+    console.print(
+        f"  tokens:              {report.tokens_before:,} -> "
+        f"{report.tokens_after:,} ({report.token_delta:+,})"
+    )
+    if report.notes:
+        console.print()
+        for note in report.notes:
+            console.print(f"  [dim]{escape(note)}[/dim]")
+
+
 def _render_authority_rank_replay(report: Any) -> None:
     """Render an AuthorityRankReplayReport."""
     console.print(
@@ -1948,6 +2169,91 @@ def _render_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{note}[/dim]")
+
+
+def _relevance_cutoff_refusal(
+    *, relevance_cutoff: bool, conflicts: list[str]
+) -> str | None:
+    """Why ``--relevance-cutoff`` cannot run as invoked, or ``None``."""
+    if not relevance_cutoff:
+        return (
+            "--semantic-min, --semantic-ratio and --evidence-exempt need "
+            "--relevance-cutoff"
+        )
+    if conflicts:
+        return (
+            f"--relevance-cutoff cannot be combined with {escape(', '.join(conflicts))}"
+        )
+    return None
+
+
+def _relevance_cutoff_replay_config(
+    *, semantic_min: float | None, semantic_ratio: float | None
+) -> Any:
+    """The cutoff config to replay: flags over env, mode as resolved.
+
+    Raises ``ValueError`` for an out-of-range ratio.
+    """
+    from trellis.retrieve.relevance_cutoff import (  # noqa: PLC0415
+        RelevanceCutoffConfig,
+        resolve_relevance_cutoff_config,
+    )
+
+    settings_values = load_settings_values(_get_registry().stores_dir)
+    resolved = resolve_relevance_cutoff_config(settings=settings_values)
+    return RelevanceCutoffConfig(
+        mode=resolved.mode,
+        semantic_min=semantic_min
+        if semantic_min is not None
+        else resolved.semantic_min,
+        semantic_ratio=(
+            semantic_ratio if semantic_ratio is not None else resolved.semantic_ratio
+        ),
+    )
+
+
+def _render_relevance_cutoff_replay(report: Any) -> None:
+    """Render a RelevanceCutoffReplayReport."""
+    console.print(
+        f"[bold]Relevance-Cutoff Replay[/bold] (last {report.window_days} days, "
+        f"n={report.attributed_packs} attributed packs)"
+    )
+    console.print(f"  config: [cyan]{escape(report.applied_config)}[/cyan]")
+    console.print(f"  status: {escape(report.status)}")
+    console.print()
+    console.print(f"  priced servings:    {report.priced_servings}")
+    console.print(f"  unpriced servings:  {report.unpriced_servings}")
+    console.print(f"  cut servings:       {report.cut_servings}")
+    console.print(
+        f"  helpful removed:    {report.helpful_removed} "
+        f"({report.helpful_tokens_removed:,} tokens)"
+    )
+    console.print(
+        f"  unhelpful removed:  {report.unhelpful_removed} "
+        f"({report.unhelpful_tokens_removed:,} tokens)"
+    )
+    console.print(
+        f"  unjudged removed:   {report.unjudged_removed} "
+        f"({report.unjudged_tokens_removed:,} tokens)"
+    )
+    console.print(f"  tokens removed:     {report.tokens_removed:,}")
+    console.print(f"  kept by min_keep:   {report.kept_by_min_keep}")
+    if report.evidence_exempt:
+        console.print(f"  evidence state:     {escape(report.evidence_state)}")
+        console.print(
+            f"  exempt restored:    {report.exempt_restored_servings} "
+            f"(helpful {report.exempt_restored_helpful}, "
+            f"unhelpful {report.exempt_restored_unhelpful}, "
+            f"unjudged {report.exempt_restored_unjudged}; "
+            f"{report.exempt_restored_tokens:,} tokens)"
+        )
+        console.print(
+            f"  newly cut by min_keep order: {report.exempt_newly_cut_servings}"
+        )
+    if report.notes:
+        console.print()
+        for note in report.notes:
+            console.print(f"  [dim]{escape(note)}[/dim]")
 
 
 def _render_class_prior_replay(report: Any) -> None:
@@ -2246,6 +2552,24 @@ def memory_yield(
         "--no-meta-trace",
         help="Skip recording this run as a meta-Activity (Item 6 Phase 2).",
     ),
+    capture_breakdown: bool = typer.Option(
+        False,
+        "--capture-breakdown",
+        help=(
+            "Add a block splitting worker:session-capture documents by session "
+            "kind (subagent / top-level) and near-duplication, with the cross."
+        ),
+    ),
+    capture_threshold: float = typer.Option(
+        DEFAULT_CAPTURE_THRESHOLD,
+        "--capture-threshold",
+        help="Cosine floor of the breakdown's near-duplicate predicate.",
+    ),
+    capture_max_docs: int = typer.Option(
+        DEFAULT_CAPTURE_MAX_DOCS,
+        "--capture-max-docs",
+        help="Most capture documents probed for duplication, newest first.",
+    ),
 ) -> None:
     """Per creation path: documents created, served, graded, never served.
 
@@ -2257,13 +2581,20 @@ def memory_yield(
     A separate trace block counts traces recorded in the window, credited
     through the two forms whose id names the trace (its trace-summary:
     document and its trace: Activity node), broken down by outcome.status.
-    Held-out packs are dropped and counted. Read-only.
+    Held-out packs are dropped and counted. With --capture-breakdown, a
+    further block splits the worker:session-capture documents by session kind
+    (metadata.subagent, else an agent- session id) and by whether the
+    near-duplicates embedding predicate pairs them with another capture
+    document in the window (vector store read only), plus the cross.
+    Read-only.
     """
     from trellis.analyze.memory_yield import summarize_memory_yield  # noqa: PLC0415
 
+    _check_capture_options(capture_threshold, capture_max_docs)
     document_store = get_document_store()
     event_log = get_event_log()
     trace_store = get_trace_store()
+    vector_store = _get_registry().knowledge.vector_store if capture_breakdown else None
     with wrap_cli_meta_analysis(
         agent_suffix="analyze",
         analyzer_name="cli.analyze.memory_yield",
@@ -2275,6 +2606,10 @@ def memory_yield(
             trace_store=trace_store,
             days=days,
             limit=limit,
+            capture_breakdown=capture_breakdown,
+            vector_store=vector_store,
+            capture_threshold=capture_threshold,
+            capture_max_docs=capture_max_docs,
         )
         if _meta_record.enabled and report.totals.created > 0:
             _meta_record.produced_finding(
@@ -2283,7 +2618,7 @@ def memory_yield(
             )
 
     if output_format == "json":
-        emit_json(report.model_dump())
+        emit_json(report.dump())
         return
 
     console.print(f"[bold]Memory Yield by Creation Path[/bold] (last {days} days)")
@@ -2316,6 +2651,72 @@ def memory_yield(
         console.print(f"  [dim]note: {escape(statement)}[/dim]")
     if report.traces is not None:
         _print_trace_yield(report.traces)
+    if report.capture_breakdown is not None:
+        _print_capture_breakdown(report.capture_breakdown)
+
+
+def _check_capture_options(threshold: float, max_docs: int) -> None:
+    """Reject a capture threshold or bound the predicate cannot use, as usage."""
+    if not (math.isfinite(threshold) and 0.0 < threshold <= 1.0):
+        msg = f"must be finite, greater than 0 and at most 1, got {threshold}"
+        raise typer.BadParameter(msg, param_hint="--capture-threshold")
+    if max_docs < 1:
+        msg = f"must be at least 1, got {max_docs}"
+        raise typer.BadParameter(msg, param_hint="--capture-max-docs")
+
+
+def _print_capture_breakdown(block: CaptureBreakdown) -> None:
+    """The memory-yield capture block: counts and fixed labels only."""
+    console.print()
+    console.print(
+        f"[bold]Session-capture breakdown[/bold] ({escape(block.path)}; a second view)"
+    )
+    basis = ", ".join(
+        f"{escape(name)} {count}" for name, count in block.session_kind_basis.items()
+    )
+    for title, rows in (
+        ("by session kind", block.by_session_kind),
+        ("by duplication", block.by_duplication),
+    ):
+        console.print(f"  [bold]{title}[/bold]")
+        for row in [*rows, block.totals]:
+            console.print(
+                f"    {escape(row.group)}: created {row.created}, served "
+                f"{row.served} ({row.servings} servings), helpful "
+                f"{row.graded_helpful} ({row.helpful_servings} servings), "
+                f"unhelpful {row.graded_unhelpful} ({row.unhelpful_servings} "
+                f"servings), mixed {row.mixed}, never served {row.never_served}; "
+                f"tokens served {row.tokens_served:g}"
+            )
+    console.print("  [bold]cross[/bold]")
+    for cell in block.cross:
+        console.print(
+            f"    {escape(cell.session_kind)} x {escape(cell.duplication)}: "
+            f"created {cell.created}, served {cell.served}, helpful servings "
+            f"{cell.helpful_servings}, unhelpful servings {cell.unhelpful_servings}"
+        )
+    dup = block.duplication
+    console.print(
+        f"  [dim]session kind read from: {basis or 'none'}. Duplication: cosine "
+        f">= {dup.threshold:g}, top-{dup.neighbors} probes; {dup.probed} of "
+        f"{dup.population} probed ({dup.over_bound} over --capture-max-docs "
+        f"{dup.max_docs}), {dup.embedded} embedded, {dup.no_embedding} without "
+        f"an embedding, {dup.neighbor_queries_failed} failed probe(s), "
+        f"{dup.probes_saturated} saturated probe(s); {dup.pairs} "
+        f"pair(s) ({dup.pairs_same_session} same session, "
+        f"{dup.pairs_cross_session} cross session, {dup.pairs_unknown_session} "
+        f"unknown); {dup.clusters} cluster(s), largest {dup.largest_cluster}: "
+        f"{dup.clusters_same_session} same session "
+        f"({dup.members_in_same_session_clusters} members), "
+        f"{dup.clusters_cross_session} cross session "
+        f"({dup.members_in_cross_session_clusters} members), "
+        f"{dup.clusters_unknown_session} unknown "
+        f"({dup.members_in_unknown_session_clusters} members).[/dim]"
+    )
+    if dup.no_vector_store:
+        console.print("  [yellow]no vector store[/yellow]: every document unchecked")
+    for statement in block.limits:
+        console.print(f"  [dim]note: {escape(statement)}[/dim]")
 
 
 def _print_trace_yield(traces: TraceYield) -> None:

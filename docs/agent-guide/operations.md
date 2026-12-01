@@ -241,7 +241,7 @@ no secret.
   document involved. `item_count` and `item_ids` can therefore name ids the answer never
   listed; they never name an id outside the pack. `get_items` names the ids
   its formatter reports it served (`note_served_items`). `get_file_context`,
-  `get_lessons`, `get_graph` and `query_observations` do not name ids and record `item_count: null`.
+  `get_lessons`, `get_graph`, `find_entity` and `query_observations` do not name ids and record `item_count: null`.
 
 A call with no key id records nothing: auth mode `off`, an anonymous call, the legacy shared
 secret, and stdio.
@@ -3560,6 +3560,7 @@ hold the excerpt and carry no label (#1080):
 | `GET /graph/history` (a node's versions) | 404, as a missing entity; every version is judged, and one barred version bars the history |
 | MCP `get_items` | reported `not found`, as a missing id |
 | MCP `get_graph` | `entity not found` for the root; a withheld neighbour is left out with the edges that touch it, and so is a node it alone joined to the root within `depth` (#1264) |
+| MCP `find_entity` | left out of the list and not counted, by the same predicate as `GET /graph/search` |
 | MCP `get_file_context` | left out of the path's documents and entities |
 | MCP `search` | left out; counted on the pack's `Withheld` line |
 | `POST /packs`, `POST /packs/sectioned` | withheld at the collect seam, so every strategy is covered, and recorded in `rejected_items` and the pack's withheld line under reason `sensitivity`; a builder wired with no document store withholds it as `sensitivity_unreadable` |
@@ -3856,6 +3857,7 @@ Every `PackBuilder` build with an `event_log` configured emits one `PACK_ASSEMBL
 | `rejected_items[]` | `{item_id, item_type, relevance_score, reason, strategy_source, estimated_tokens}`. `estimated_tokens` is the budget walk's charge for the item and is set only on the two budget cuts, `max_items` and `token_budget`; it is `null` on every other reason and absent from an event written before the field existed (read both as unpriced, never zero). A `max_items` row never reaches the walk, so `budget_trace[]` lists it nowhere and this is the only record of its cost; it is priced as the walk would have charged it (the excerpt, or the index line in `index_mode`), not as a graduated-disclosure pointer, since disclosure runs after the cut. A sectioned pack emits no `rejected_items[]` payload. Known `reason` values: `dedup`, `archived`, `noise`, `structural_filter`, `meta_activity_filter`, `max_items`, `token_budget`, `session_dedup`, `semantic_dedup`, `content_floor`, `superseded`, `class_prior` — `archived` and `noise` are the collect-seam gates #404 started recording; `superseded` is the pairwise gate below; `class_prior` is `class_prior_mode="withhold"` dropping an imported-conversation-document candidate, a class-level prior rather than a per-item judgment (`trellis.retrieve.class_prior`), off by default. Withholds conversation parent documents; their chunks are untouched unless `TRELLIS_CLASS_PRIOR_SCOPE=parents_and_chunks` (env-only, default `parents`; an unrecognised value degrades to `parents` with a `class_prior_scope_env_unrecognised` warning), which also withholds a chunk whose *parent* carries a configured form. Only a chunk id (`<parent>#chunk-N`) resolves through a parent, by the same `ParentVerdictCache.resolve` call the archived and noise gates make (the item's `parent_doc_id`, else the id's own prefix for a vector snapshot that predates that key), so it adds no document-store read and a plain item that merely names a parent is not withheld; an unresolvable parent serves the item. The rejection reason and the `withholding` summary are the same, and the summary does not tell a chunk from a parent. On a sectioned pack this gate's rejections have no single section to be blamed on, so they are not copied into any `PackSection.retrieval_report` — they land in `SectionedPack.metadata["withholding"]` instead, same as the other pool-level gates. Rows are per **(strategy, item)**, so one id retrieved by two axes and gated on both appears twice; the `withholding` summary counts distinct ids and is the per-item number. |
 | `class_prior` | `{mode, forms, axes}`, plus `scope` only when it is not the default `parents` (absent reads as `parents`, which covers every row written before #986) (`trellis.retrieve.class_prior.class_prior_telemetry`) — the gate's own *configuration*, not its outcome; the outcome is the `class_prior` rows above and in `withholding`. `forms`/`axes` are sorted lists (JSON has no frozenset). Emitted on every flat and sectioned build, including `mode: "off"`, so a reader can tell whether the gate was on for this pack without re-deriving it from env/settings state that may have since changed. |
 | `authority_rank` | `{mode, weights, boosted_count}`, present **only** when `authority_rank_mode` is `on` (`trellis.retrieve.authority_rank`); an off build, the default, writes no such key and no item carries `score_breakdown["authority_boost"]`, so its event is byte-identical to one written before the knob existed. When on, each boosted item's `score_breakdown["authority_boost"]` is its multiplier, `1 +` the largest weight among the signals it carries. Two signals carry a default weight of `0.15`: `precedent_form` (`document_form` `precedent` *and* an id in the reserved `precedent://learning/` namespace) and `curated_node` (`node_role` `curated`, which any entity create reaches by naming that role with a non-null `generation_spec`, so it too is writer-reachable through the empty policy gate). `reference_form` and `high_signal` (`signal_quality` `high`) are recognised but weigh `0` by default; only a config built in code can weight them, and nothing reads weights from env or settings. An item whose signals all weigh `0`, or whose score is not above `0`, is left untouched: no multiply, no key, not counted. It is applied after rank fusion and before the sort, on flat, sectioned and public-only builds, and never lowers a score; the public-only projection strips `authority_boost` with `original_score`. `boosted_count` counts candidates touched at that seam, served or not. A held-out pack's telemetry is replaced wholesale, so it carries no block. With the flag on, a held-out pack's `withheld_from` rows record the boosted would-be pack, so turning it on during a holdout changes what the holdout records. Emitted on both pack kinds. |
+| `feedback_prior` | `{mode, state, window_days, strength, k, fetch_weight, evidence_items, adjusted_count, promoted_count, demoted_count}`, present **only** when `feedback_prior_mode` is `shadow` or `on` (`trellis.retrieve.feedback_prior`); an off build, the default, reads no evidence and writes no such key, so its event is byte-identical to one written before the knob existed. Evidence per `item_id` is counted in distinct packs over the last `window_days` (90): `helpful`, `unhelpful` and `fetched` (a `PACK_ITEMS_FETCHED` served id), once per `(pack, item)`, helpful winning over unhelpful and a graded item's fetch not counted again; only items the named pack served count, and held-out packs and the feedback naming them are dropped. The multiplier is `1 + strength*(pos - unhelpful)/(pos + unhelpful + k)` with `pos = helpful + fetch_weight*fetched` (code defaults `0.5`, `2.0`, `1.0`), so it lies strictly between `1 - strength` and `1 + strength`, is exactly `1.0` with no evidence, and an item whose factor is exactly `1.0` (no evidence, or `pos == unhelpful`) is untouched, carries no key and is not counted in `adjusted_count`. It falls below `1.0` only when `unhelpful >= 2` (the code constant `MIN_UNHELPFUL_CITATIONS`, never the demotion gate's env-tunable threshold) **and** `unhelpful > pos`, a rule stricter than the demotion gate's (`trellis.classify.demotion_gate`), since `pos` counts weighted fetches as well as helpful citations. A would-be demotion short of that is exactly `1.0` and the item is untouched (no keys), so one unhelpful grade never demotes; promotion has no such floor. A score not above `0` is never scaled. Each adjusted item carries `score_breakdown` `feedback_prior_helpful` / `_unhelpful` / `_fetched`, plus `feedback_prior` (the applied multiplier) when `on` or `feedback_prior_shadow` (recorded, not applied: no score or order changes) when `shadow`. It is applied after rank fusion beside the authority boost, on flat and sectioned builds only. A public-only pack is never adjusted, in any mode: that path reads no evidence and changes no score, order or key, and `PUBLIC_PACK_SERVED` carries no block, because the evidence is how non-public callers graded items and the served order alone would disclose it. The public-only projection still strips the five keys as defence in depth. Evidence is read in process from a bounded EventLog scan cached for 600 s; a failed read gives `state` `evidence_unavailable`, a scan that hit its cap `evidence_truncated`, an unexpected failure `error`, and in each case the pack serves unadjusted. A held-out pack's telemetry is replaced wholesale, so it carries no block. Emitted on both pack kinds. |
 | `content_floor` | `{mode, min_distinct_words, penalty, exempt_item_types, penalized_count, penalized_item_ids, excluded_count, excluded_item_ids}`. Emitted even when nothing tripped, so "floor ran, nothing thin" is distinguishable from "floor never ran". |
 | `index_mode` | `true` when the pack was assembled for the one-line-per-item index rendering (`get_context(index=True)` / `search(index=True)`, #305) instead of excerpt bodies. Always present on packs built after #305; read it with a `False` default. **Branch on it before aggregating token numbers** — see the two rows below. |
 | `retrieval_phase` | `"pre_work"`, `"mid_task"`, `"post_hoc"`, or `null` when the caller stated none. Always present on packs built after this field was added; `null` is not "unknown", it is "not stated". A `post_hoc` pack — most often a stop hook retrieving after the work is already done — is a hindsight relevance check, not a pack that could have changed the outcome; exclude it before grading retrieval against a holdout. |
@@ -3927,7 +3929,7 @@ Three properties worth knowing:
 
 A third gate runs **after** collection, over the whole pool (#613): an item whose `Lifecycle` is `superseded` is withheld under reason `superseded` only when the `superseded_by` it names is itself a candidate — by `item_id`, or as a graph node whose `evidence_ref` property is that document id. With the successor absent the loser is served as before (recency-demoted, fetchable); a malformed stamp never hides; a supersession cycle is served whole with one `supersession_cycle_kept` warning. The gate runs before the budget walk, so a successor that is a candidate but is then cut by `max_items` / `max_tokens` (or by the rendered pack's own token budget) leaves neither version served; the withholding note still counts the loser under `superseded`.
 
-The stamp's first deterministic producer is an explicit declaration by the agent that wrote the replacement (#613). `save_memory(content, supersedes=T)` marks document `T` superseded by the memory it stores — or, on an exact-content hit, by the document that already holds that content. `save_knowledge(name, content=… or evidence_ref=…, supersedes=N)` marks entity `N` **and** `N`'s evidence document superseded by the *new entity's evidence document*, because that document id is what a pack carries for the new version and what the gate matches. Both stamps are governed writes: `evidence.ingest` for a document (metadata-only — the content goes back unchanged, the write clock is kept, nothing is re-embedded, and the lifecycle is mirrored onto the vector row) and `entity.update` for a node, each with `requested_by` set to the calling surface (`mcp:save_memory` / `mcp:save_knowledge`). Every check runs before the first write, and a refusal writes nothing and says so: an id that is not a document (`save_memory`) or not an entity (`save_knowledge`), an archived target (the stamp replaces the whole `lifecycle` value, so stamping would un-archive it), a target already superseded by something else, a self-reference, a revert that would close a cycle the gate keeps whole, and — for `save_memory` only — a target that is part of a chunked document (its chunks are separate rows the gate would keep serving) or content that near-duplicates a memory other than the target. A `save_memory` target under the `trace-summary:` prefix is refused on the id alone, before any lookup, so the answer is the same whether or not the row exists: that namespace belongs to the trace embed worker (#1076). `save_knowledge` does not refuse over `N`'s evidence document: one that is missing, chunked, archived, already superseded by something else, or under the `trace-summary:` prefix (read on the id alone, so the trace embed worker's summary is left whether or not the row exists; the write guard still refuses a caller's stamp on it, #1076) is left unchanged and named in the reply, and `N` is still stamped. On `save_knowledge` the stamps go on once the new evidence document exists and before the entity is created, so a failure never leaves a new entity beside an old version that is still served. The stamps carry no idempotency key and check state instead: re-sending a call writes nothing already in place, finishes a call that failed partway, and re-applies a stamp an operator has undone. An explicit `supersedes=` bypasses the reconcile-on-write judge (`TRELLIS_ENABLE_RECONCILE_ON_WRITE`), since the caller has already said what the write replaces. The parameter is MCP-only; REST, the CLI and the SDK have no equivalent yet. `supersedes=` is the only way a caller replaces a document through `save_memory`: its `metadata` argument may not carry `lifecycle` or `evidence_ref`, whatever the value, because the pack builder withholds items by id and either key would act on an item other than the memory (a `lifecycle` withholds every item under the document's id, a graph node's included; an `evidence_ref` makes the document the successor another item's `superseded_by` resolves to). That is an `INVALID_PARAMS` before anything is read or written (the same strict rule as `POST /documents`), with `data.field` naming the key, and it is judged on the caller's metadata alone: the stamp `supersedes=` writes, the `reconciliation`, `updates_doc_id` and `supersedes_doc_id` keys a reconcile verdict adds, and `save_knowledge`'s `evidence_ref` on its own node are not the caller's `metadata` and are untouched.
+The stamp's first deterministic producer is an explicit declaration by the agent that wrote the replacement (#613). `save_memory(content, supersedes=T)` marks document `T` superseded by the memory it stores — or, on an exact-content hit, by the document that already holds that content. `save_knowledge(name, content=… or evidence_ref=…, supersedes=N)` marks entity `N` **and** `N`'s evidence document superseded by the *new entity's evidence document*, because that document id is what a pack carries for the new version and what the gate matches. Both stamps are governed writes: `evidence.ingest` for a document (metadata-only — the content goes back unchanged, the write clock is kept, nothing is re-embedded, and the lifecycle is mirrored onto the vector row) and `entity.update` for a node, each with `requested_by` set to the calling surface (`mcp:save_memory` / `mcp:save_knowledge`). Every check runs before the first write, and a refusal writes nothing and says so: an id that is not a document (`save_memory`) or not an entity (`save_knowledge`), an archived target (the stamp replaces the whole `lifecycle` value, so stamping would un-archive it), a target already superseded by something else, a self-reference, a revert that would close a cycle the gate keeps whole, and — for `save_memory` only — a target that is part of a chunked document (its chunks are separate rows the gate would keep serving) or content that near-duplicates a memory other than the target. A `save_memory` target under the `trace-summary:` prefix is refused on the id alone, before any lookup, so the answer is the same whether or not the row exists: that namespace belongs to the trace embed worker (#1076). `save_knowledge` does not refuse over `N`'s evidence document: one that is missing, chunked, archived, already superseded by something else, or under the `trace-summary:` prefix (read on the id alone, so the trace embed worker's summary is left whether or not the row exists; the write guard still refuses a caller's stamp on it, #1076) is left unchanged and named in the reply, and `N` is still stamped. On `save_knowledge` the stamps go on once the new evidence document exists and before the entity is created, so a failure never leaves a new entity beside an old version that is still served. The stamps carry no idempotency key and check state instead: re-sending a call writes nothing already in place, finishes a call that failed partway, and re-applies a stamp an operator has undone. An explicit `supersedes=` bypasses the reconcile-on-write judge (`TRELLIS_ENABLE_RECONCILE_ON_WRITE`), since the caller has already said what the write replaces. The parameter is MCP-only; REST, the CLI and the SDK have no equivalent yet. `supersedes=` is the only way a caller replaces a document through `save_memory`: its `metadata` argument may not carry `lifecycle` or `evidence_ref`, whatever the value, because the pack builder withholds items by id and either key would act on an item other than the memory (a `lifecycle` withholds every item under the document's id, a graph node's included; an `evidence_ref` makes the document the successor another item's `superseded_by` resolves to), nor `correction_proposal_id` or `correction_of`, which only `trellis curate corrections apply` writes. That is an `INVALID_PARAMS` before anything is read or written (the same strict rule as `POST /documents`), with `data.field` naming the key, and it is judged on the caller's metadata alone: the stamp `supersedes=` writes, the `reconciliation`, `updates_doc_id` and `supersedes_doc_id` keys a reconcile verdict adds, and `save_knowledge`'s `evidence_ref` on its own node are not the caller's `metadata` and are untouched.
 
 Undoing a stamp:
 
@@ -4377,7 +4379,8 @@ never served. It decides nothing; a path with many writes and few helpful
 servings is where trimming would pay.
 
 ```bash
-trellis analyze memory-yield [--days N] [--limit N] [--format text|json] [--no-meta-trace]
+trellis analyze memory-yield [--days N] [--limit N] [--format text|json] [--no-meta-trace] \
+    [--capture-breakdown [--capture-threshold F] [--capture-max-docs N]]
 ```
 
 | Option | Default | Description |
@@ -4385,6 +4388,9 @@ trellis analyze memory-yield [--days N] [--limit N] [--format text|json] [--no-m
 | `--days` | `30` | Window for document creation and for every event scan |
 | `--limit` | `5000` | Max events scanned per event type; truncation is reported in `scan` |
 | `--no-meta-trace` | off | Skip the meta-trace; the run then writes nothing |
+| `--capture-breakdown` | off | Add the `capture_breakdown` block (below); off, the output is unchanged and the key is absent |
+| `--capture-threshold` | `0.90` | Cosine floor of the breakdown's near-duplicate predicate |
+| `--capture-max-docs` | `5000` | Most session-capture documents probed for duplication, newest first |
 
 The universe is document-store parent rows whose `created_at` is in the window;
 a `<parent>#chunk-N` serving is credited to its parent. The path is the
@@ -4414,6 +4420,41 @@ entity nodes are not credited to traces. The block is not added to `totals`:
 already owns, and only the rest leave `limits.unattributed_servings`. A trace
 recorded before the window is out of scope even when its summary was written
 inside it.
+
+The opt-in `capture_breakdown` block is a second view of the
+`worker:session-capture` row (its `totals` equal that row; a capture whose
+creation event fell outside the scan sits under `source_system:claude-code` and
+is not in it). It carries the per-path counts split two ways, plus the 3x3
+`cross` (created, served, servings, helpful/unhelpful servings and grades):
+
+- `by_session_kind`: `subagent`, `top_level`, `unknown`. Read from the capture
+  worker's `metadata.subagent`; a document without it falls back to whether
+  `metadata.session_id` begins `agent-` (the sub-agent transcript name);
+  `session_kind_basis` counts which field decided. Document text is never read.
+- `by_duplication`: `near_duplicate`, `singleton`, `unchecked`.
+  `embedding_close_pairs` shares the pair predicate (`_candidate_pairs`:
+  stored-embedding cosine at or above `--capture-threshold`, one top-20 `query`
+  per document) with `trellis analyze near-duplicates`, but loads vectors in
+  its own loop (one `get` per id, no archived/superseded/noise filter), so
+  unlike near-duplicates the population includes archived, superseded and
+  noise documents. It is restricted to the capture documents in the window, so
+  a neighbour from another path never makes a capture a duplicate. The newest
+  `--capture-max-docs` (at least 1) are probed. `unchecked` means the partners
+  are unknown: no vector store, no usable embedding, the document's own
+  neighbour query raised (`neighbor_queries_failed`), or beyond the bound. A
+  document whose query raised is still `near_duplicate` when another
+  document's probe paired it. `duplication` reports `probed`, `over_bound`
+  (both 0 without a vector store), `no_embedding`, `neighbor_queries_failed`
+  and `probes_saturated`. Counts are a lower bound: a `singleton` may have a
+  missed partner because each probe is top-k, or because the partner is older
+  than the newest `--capture-max-docs`. `--capture-threshold` must be finite
+  with 0 < t <= 1; a bad value or bound exits 2 in either format.
+  `duplication` also counts pairs and connected-component clusters whose
+  members share one `metadata.session_id` (`same_session`), name several
+  (`cross_session`), or include a member with none (`unknown_session`).
+
+The block reads the vector store (`get` and `query` only) and emits counts and
+fixed labels, never ids, titles or session ids.
 
 ### `trellis analyze pack-scenario`
 
@@ -4840,10 +4881,184 @@ a newly served item is unjudged; a newly admitted item past the body line is
 counted a pointer; served token cost after re-pricing is not reported; and
 sectioned packs are not replayed. It combines with no other option (exit `2`).
 
+**Feedback-prior arm.** `trellis analyze replay --feedback-prior [--days N]
+[--format text|json]` prices turning on `feedback_prior_mode`
+(`TRELLIS_FEEDBACK_PRIOR_MODE`, settings key `feedback_prior_mode`, values
+`off`/`shadow`/`on`, default **off**, risk `caution`), the post-fusion
+multiplier described under `feedback_prior` in the `PACK_ASSEMBLED` table.
+Over the same flat, attributed, non-holdout packs and the same reproduction
+checks as the authority-rank arm (plus `already_adjusted` for a pack built
+with either prior on), it multiplies every candidate in the recorded pool by
+its factor, served or not, because the prior keys on `item_id` alone. **No
+leakage:** each pack is scored only on verdicts and fetches recorded strictly
+before its own `PACK_ASSEMBLED` and inside the 90-day window before it, never
+on its own grades, while the outcome counts use its own grades. It reports
+coverage (`servings_with_evidence` of `servings`, `packs_with_evidence`,
+`candidates_with_evidence`), `packs_order_changed`, `servings_moved_up` /
+`servings_moved_down`, `servings_demoted` / `servings_promoted` (served
+`(pack_id, item_id)` pairs whose factor is below / above `1.0`, the ratio to
+read before enabling), `helpful_` and `unhelpful_gained_body` /
+`_lost_body` / `_dropped` (disjoint: `_lost_body` is a body that became a
+pointer, `_dropped` a serving no longer admitted at all, from a body or a
+pointer), `unjudged_dropped`, `newly_served`, and
+`tokens_before` / `tokens_after` / `token_delta` (a body at its walk charge, a
+pointer at its recorded or label cost), so cost reads beside benefit. A newly
+served item is unjudged, and a capped evidence scan is named in `notes`. It
+combines with no other option (exit `2`).
+
 ```bash
 trellis analyze replay --entity-requires-description [--class-prior] [--days N] [--format text|json]
 trellis analyze replay --min-distinct-words N [--entity-requires-description] [--class-prior]
 ```
+
+**Relevance cutoff (`--relevance-cutoff`).** Prices the default-off collect-seam
+gate in `trellis.retrieve.relevance_cutoff`:
+
+```bash
+trellis analyze replay --relevance-cutoff [--semantic-min F] [--semantic-ratio R] [--days N] [--format text|json]
+```
+
+*Native scores.* Each candidate's `score_breakdown` carries `native_<strategy>`,
+the score its strategy produced before fusion: for `semantic` the vector store's
+similarity (higher is closer; its range depends on the backend), for `keyword`
+the absolute BM25-style rank (a corpus statistic), and for any other strategy its
+`relevance_score` at the collect seam. A non-finite score (NaN, inf) is never
+recorded; the key is omitted. Dedup merges every copy's keys onto the
+winner, and RRF and MMR keep them beside their own keys, so an item two
+strategies returned carries both. They reach `PACK_ASSEMBLED.injected_items[]`
+inside `score_breakdown` and each `rejected_items[]` row as `native_scores`. They
+are telemetry: nothing reads them to score, order or render, and the public path
+drops them.
+
+*The gate.* `relevance_cutoff_mode` (`TRELLIS_RELEVANCE_CUTOFF_MODE`, settings
+key `relevance_cutoff_mode`) is `off` (default), `shadow` or `on`; an
+unrecognised value warns and resolves to `off`. Floors are env-only and have no
+default: `TRELLIS_RELEVANCE_CUTOFF_SEMANTIC_MIN` (absolute) and
+`TRELLIS_RELEVANCE_CUTOFF_SEMANTIC_RATIO` (0-1, a fraction of the pool's best
+`native_semantic`); with both set the higher floor wins, and with neither the
+block reads `status: "unconfigured"` and nothing is cut. The ratio floor applies
+only when the best finite `native_semantic` is above zero (ArcadeDB with a
+non-cosine similarity returns `-distance`, always `<= 0`); otherwise it is
+skipped and the block reads `ratio_skipped: "non_positive_best"` (or
+`"no_semantic_score"`). An item with no finite semantic score is never cut. An item is cut only when
+every strategy that returned it is a configured axis (today only `semantic`) and
+it is below the floor; at least three candidates always survive (`min_keep`).
+The gate runs after noise, archived, supersession and the class prior, on flat
+and sectioned packs. It does not run on public-only packs (`_build_public`):
+they are uncut under every mode and their event has no `relevance_cutoff` block. `on` records each cut as `below_relevance_cutoff` (with
+`estimated_tokens`), counted by the pack's withheld line, and lists the cut items
+in `pack.metadata["relevance_cutoff"]["cut_items"]` so a later section can offer
+them as nearby. `shadow` cuts nothing. Both add a `relevance_cutoff` block to
+`PACK_ASSEMBLED` (`cut_count`, `cut_tokens`, `threshold`, `best_semantic`,
+`kept_by_min_keep`); `off` adds no key. A held-out pack stays blind, as with the
+class prior; its event keeps only the configuration (`mode`, `semantic_min`,
+`semantic_ratio`), never the outcome or an item id. The ratio floor is
+discontinuous at a best of exactly `0`: skipped there, applied in full for any
+positive best. An item another strategy returned counts as returned by it even
+when that strategy's score was non-finite (no native key), by its declared
+`source_strategy` / `strategy_source`.
+
+*The evidence exemption.* `relevance_cutoff_evidence_exempt`
+(`TRELLIS_RELEVANCE_CUTOFF_EVIDENCE_EXEMPT`, settings key of the same name) is
+`off` (default) or `on`, resolved env > settings > `off`; an unrecognised value
+warns and resolves to `off`. With the cutoff in `shadow` or `on`, an item the
+floor fails is kept when the feedback prior's evidence ledger (the same reader
+as `feedback_prior_mode`, whatever that mode is: helpful citations plus
+weighted fetches against unhelpful ones, 90 days, held-out packs dropped)
+holds net positive evidence for it: positive evidence above unhelpful (an
+unhelpful grade counts against it), from at least two distinct packs
+(`MIN_POSITIVE_PACKS`; a pack that graded the item helpful and also fetched it
+counts once), so a single fetch never exempts (`evidence_exempts` in
+`trellis.retrieve.relevance_cutoff`). The evidence is global: it is not tied
+to the intent of the pack being built. The ledger is read at most once per pack
+build, shared with the prior, and only when something failed the floor. The
+order is: the floor picks the failing ids, exempted ids are then kept and count
+toward `min_keep` first, and `min_keep` restores the best of the rest. An
+exempted item is not in `cut_items`, not recorded as `below_relevance_cutoff`
+and never listed in the nearby section. The `PACK_ASSEMBLED.relevance_cutoff`
+block gains `evidence_exempt` (`state`, `count`, `item_ids`, and per id the
+`helpful` / `unhelpful` / `fetched` counts); in `shadow` it names what `on`
+would exempt, and `cut_items` is then what `on` would still cut. A failed or
+capped evidence read exempts nothing and says so in `state`. A held-out pack
+keeps only the configuration, gaining `evidence_exempt_mode: "on"`. Public-only
+packs are never gated, so the setting changes nothing there. Off adds no key and
+reads no evidence. `trellis analyze replay --relevance-cutoff --evidence-exempt`
+prices it: each pack is judged only on evidence recorded before its own
+assembly, within 90 days and excluding its own grades and fetches, and the
+report adds `exempt_restored_servings` (split helpful / unhelpful / unjudged by
+that pack's own verdict, with tokens) and `exempt_newly_cut_servings` (a
+serving the `min_keep` order now cuts). Like the live provider, it counts a
+grade or fetch only when that pack's own `PACK_ASSEMBLED` also falls inside
+the 90 days, and it reads the evidence under the live scan limit (20,000
+events). A truncated evidence read is reported in `evidence_state` and leaves
+those counts at zero. The replay cannot price the self-feeding effect: it sees
+only the fetches made while the exemption was off, and an exempted item, once
+served, invites more.
+
+*The nearby section.* `nearby_section` (`TRELLIS_NEARBY_SECTION`, settings key
+`nearby_section`) is `off` (default) or `on`; an unrecognised value warns and
+resolves to `off`. It renders only when the cutoff ran in `on` and cut
+something; otherwise no key is added to the pack, its markdown or
+`PACK_ASSEMBLED`, so `off` (or `on` without a cut) is byte-identical to a build
+without it. The cut items are grouped by `content_tags.domain`, else
+`source_system`, else item type; largest group first, ties by label. Only what
+the pack could have served is listed: a cut item that the structural filter,
+the meta-activity filter or session dedup would have rejected is left out, as
+is an id containing a backtick or a non-printable character or longer than 128
+characters; the block counts these per reason in `not_listed`
+(`structural_filter`, `meta_activity_filter`, `session_dedup`,
+`unlistable_id`). The cutoff's own `cut_items` and `rejected_items` are
+unchanged. Labels and titles are put on one line and stripped of backticks; `\ * [ ] < >` are backslash-escaped, as is `_` where it could open or close emphasis (so `pack_builder.py` keeps its spelling), and the text is cut
+to 60 characters. At most 5 groups and 5 ids per group are listed, and the
+whole section stays within 200 estimated tokens: when the first group alone is
+over, its trailing ids (then its titles) are dropped until it fits, keeping at
+least one id. What a cap left out is counted. After the items and before the
+advisories, the pack formatters render:
+
+```
+## Nearby (below the relevance cutoff, not shown)
+- **domain: billing**: 3 items, ~240 tok: "Invoice retry"; "Dunning rules". `id1` `id2` `id3`
+- **source: wiki**: 1 item, ~80 tok. `id4`
+*Open a group with one call: `get_items(item_ids=[<a group's ids>], pack_id="<pack id>")`.*
+```
+
+The block (`groups[]` with `label`, `count`, `estimated_tokens`, `titles`,
+`item_ids`, `ids_left_out`; plus `item_count`, `estimated_tokens`,
+`listed_item_ids`, `groups_left_out`, `items_left_out`, `not_listed`,
+`section_tokens`, and the rendered text at `markdown`) is at
+`pack.metadata["nearby"]` on flat and sectioned packs. `PACK_ASSEMBLED.nearby`
+records the same block without `markdown`. The server renders the text once;
+the core formatters (MCP, CLI) and the SDK formatters (`trellis_sdk._format`,
+used by `TrellisClient`, `AsyncTrellisClient`, the hooks and the skills) all
+print that `markdown` string. The REST pack responses (`POST /packs`,
+`POST /packs/sectioned`) carry the block as a top-level `nearby` field (the
+same keys, `null` when the pack has none), which is where the SDK reads it;
+`trellis retrieve pack --format json` emits the same `nearby` key and the text
+mode prints the section after the items. The
+section is not charged to `max_tokens`, like the advisories. A
+`PACK_ITEMS_FETCHED` naming the pack and a listed id joins as fetch evidence for
+`feedback_prior_mode` (verdicts still join only to served items), and
+`analyze value` counts it as `fetch_joined_nearby` rather than
+`item_not_served`. Exclusions: a public-only pack is never cut, so it never
+carries the section; a held-out pack's metadata and event are replaced, so
+neither carries the section or a listed id; and while the holdout is live a
+served pack with no items (session dedup can empty one) drops the block from
+its metadata, markdown and event, so it reads like a held-out pack.
+
+*The replay.* Floors come from the flags, else the env vars. Per served
+`(pack_id, item_id)` the report counts `helpful_removed`, `unhelpful_removed`
+and `unjudged_removed` with their tokens and `tokens_removed`. Each pack's pool
+is its served rows plus the rejected rows that carry `native_scores` and whose
+reason arises at or after the cutoff stage (`POOL_REJECTION_REASONS`: the cutoff,
+dedup, semantic dedup, structural and meta-activity filters, session dedup,
+content floor, `max_items`, `token_budget`). Rows removed earlier (noise,
+lifecycle, sensitivity, class prior) never reached the live gate and are left
+out; an unknown reason is left out and counted as `excluded_unknown_reason`.
+A rejected row without native scores cannot join, so a ratio floor can sit lower
+than live. `kept_by_min_keep` counts served items `min_keep` restored. A pack with no native score on any row predates
+them and counts as `unpriced_servings`. Refill is not modelled: tokens are gross.
+It combines with no other arm, and `--semantic-*` without `--relevance-cutoff`
+is refused (exit `2` under every `--format`).
 
 **Substance arms.** Two removal-only arms price withholding title-only stubs:
 
@@ -5979,6 +6194,69 @@ coverage after the rejoin, and raise `trellis analyze holdout --limit` if it was
 
 ---
 
+### `trellis-session-capture eval-judge`
+
+An offline comparison of judge configurations ("arms") on the same transcripts. Each transcript is parsed with the sweep's own `parse_session`, judged with `distill_session` (same prompt builder, same context-window pre-flight, same parser) and passed through the sweep's own candidate gates (`gate_candidate`: secret scan, injection guard, worthiness). It stops there: no `MutationExecutor`, no document, event, vector or watermark write, and no store is opened.
+
+```bash
+trellis-session-capture eval-judge \
+  --transcripts /path/to/transcripts \
+  --arms arms.yaml \
+  --output /scratch/judge-eval-1 \
+  [--gold gold.jsonl] [--max-transcripts 50] [--timeout 60] \
+  [--include-ephemeral] [--egress-labels]
+```
+
+The arm file (YAML or JSON) is `{"arms": [...]}`; unknown keys are refused:
+
+```yaml
+arms:
+  - name: small-8k            # file-name safe; used in summary-<name>.json
+    model: some-model
+    base_url: http://127.0.0.1:11434/v1   # OpenAI-compatible endpoint
+    api_key_env: JUDGE_KEY    # the NAME of the variable; the key is never in the file
+    salient_chars: 8000       # default 8000, the sweep's default
+    context_tokens: 4096      # default 4096, the sweep's default
+    prompt_variant: default   # "default" (the production prompt) or "verbatim_evidence" (eval-only)
+    max_tokens: 1200          # completion cap, default 1200, the sweep's; also reserved out of context_tokens
+    local: false              # same meaning as llm.local in config.yaml
+    provider: openai          # "openai" (default) or "anthropic" (needs the llm-anthropic extra; base_url is then the Messages endpoint)
+    reasoning_effort: high    # optional, default unset; passed to the client as llm.reasoning_effort
+    input_usd_per_mtok: 1.0   # optional price per million prompt tokens
+    output_usd_per_mtok: 5.0  # optional price per million completion tokens
+```
+
+**Reasoning effort.** Unset, the request is exactly what it was before the field existed. Set on an `openai` arm, it is sent verbatim as `reasoning_effort` on `chat.completions.create`; the endpoint decides which values it accepts. Set on an `anthropic` arm, the request carries `thinking: {type: adaptive}` and `output_config: {effort: <value>}` (documented values `low`, `medium`, `high`, `xhigh`, `max`) and no `budget_tokens`, because the fixed-budget form is deprecated on the 4.6 models and rejected on later ones. Adaptive thinking draws from `max_tokens`, so raise `max_tokens` (and `context_tokens` with it) to cover thinking and answer; it needs a 4.6 or later model, so set `model` too. Only the text blocks of a reply are parsed; thinking blocks are dropped. In `config.yaml` the same key, `llm.reasoning_effort`, is read from the parent `llm:` block only; a tier neither sets nor inherits it.
+
+**Cost.** When both prices are set the arm summary carries `estimated_cost_usd`: prompt tokens times the input price plus completion tokens times the output price, per million, over calls that reported usage. Cache discounts are not modelled. Without both prices it is `null`. Prices are never part of the arm fingerprint, so changing one does not block a resume.
+
+A reasoning model can spend the whole completion cap thinking and reply with no content; such a call is still `outcome: malformed` (production parses it the same way), but its row carries `empty_content: true` and `parse_error: "empty_content: the reply had no content"`, and the summary counts `empty_content_replies`. Raise `max_tokens` (and `context_tokens` with it) for such an arm. Each judge call gets a freshly built client, because each runs under its own event loop.
+
+The key is read from the named environment variable by the registry's own client builder and is never logged or written. An endpoint that needs no key still needs the variable set to some value; an unset one exits `1` naming the variable, as does a missing provider extra or an unusable route. A missing `--transcripts` directory exits `1`. The output directory is refused (exit `1`) when it is inside a git work tree, because the rows hold distilled memory text from private transcripts; a directory it creates is `0700` and every file it creates is `0600`.
+
+**Differences from the sweep, on purpose.** Every non-empty transcript is judged (the sweep's clean-session sampling would compare arms on different inputs). Like the sweep, a transcript from a throwaway project directory (`is_ephemeral_project`) is skipped, recorded as `outcome: skipped_ephemeral`; `--include-ephemeral` judges them too.
+
+**Egress: two rules.** Each call row records which one decided (`egress_rule`) and, when withheld, why (`egress_reason`).
+
+- `strict` (the default): no store is opened. A transcript that named any pack is treated as served `restricted` content and is withheld from an arm whose route is not `local: true` (`outcome: egress_withheld`, `egress_reason: pack_named`, nothing sent). Stricter than the sweep: a remote arm sees only transcripts that named no pack.
+- `labels` (`--egress-labels`): the sweep's own rule. The configured stores are opened as the sweep opens them (`StoreRegistry.from_config_dir()`) and only read: each named pack's `PACK_ASSEMBLED` event and the labels of the documents it served, through the same function the sweep calls. A served document labelled above `internal` withholds the transcript from a non-local arm (`egress_reason: label_withheld`); any read that fails withholds it too (`egress_reason: unreadable`), on any arm, as the sweep holds such a session. Stricter than the sweep in two places, on any arm, because the opened stores may not be the deployment that served the transcript's packs: a named pack whose `PACK_ASSEMBLED` event the opened event log does not hold withholds the transcript (`egress_reason: pack_unrecorded`; the sweep skips such a pack), and so does a pack line that did not parse (`egress_reason: pack_unparsed`). The command exits `1` when the resolved config directory (`TRELLIS_CONFIG_DIR`, default `~/.trellis`) has no `config.yaml`, checked before anything is opened or created, or when the configured stores cannot be opened. No executor, no event, no write.
+
+**Output.** `calls.jsonl` holds one row per transcript and arm (outcome, `unavailable_reason`, `egress_rule`, `egress_reason`, latency, prompt and completion tokens when the endpoint reported them, `reasoning_tokens` (the reasoning or thinking share of the completion tokens, `null` when not reported; the summary sums it over the calls that reported it), an `attempt_id` and an `arm_fingerprint`). `candidates.jsonl` holds one row per proposed candidate: its fields, its call's `attempt_id`, the deciding `gate` (`accepted`, `secret_scan`, `injection`, `worthiness`) and `worthiness` outcome, `evidence_check`, `evidence_grounded`, `evidence_in_window` and `within_arm_duplicate`. A candidate a secret scan blocked (`redacted: true`) keeps only its matched class labels and its booleans; title, memory, evidence, `memory_type` and `signal` are written as `null`. The eval scans `memory_type` and `signal` as well as the rendered memory (`eval_field_scan_classes`); `gate` stays the production gate's verdict. `summary-<arm>.json` holds the per-arm totals, and the same JSON is printed on stdout. A rerun skips every (transcript, arm) pair already in `calls.jsonl`, failures included; delete a row to retry it. A candidate row counts only if its `attempt_id` matches its pair's call row, so rows of an interrupted attempt are ignored. Resuming an arm whose model, `base_url`, `local`, `salient_chars`, `context_tokens`, `prompt_variant`, `max_tokens`, `provider` or `reasoning_effort` changed exits `1` naming the arm: use a new arm name or a new output directory. Each call row also records the run settings `egress_rule` and `include_ephemeral`, and resuming with a different egress rule or `--include-ephemeral` setting than the rows already in the directory exits `1` naming the setting. The output directory is made (or tightened) to `0700` and every file in it to `0600`, including ones already there; an `--output` that is present but not a directory (a file, a dangling link) exits `1`. When `--gold` is given, the `intersection` block carries a `reason` when no transcript was completed by every arm. A failed or timed-out call is recorded and the run continues.
+
+**Prompt variants.** `default` is the production prompt, byte for byte. `verbatim_evidence` is eval-only: the same prompt with the `attributed` rule and the `evidence` field changed to require an exact, contiguous quote copied character-for-character from the session text (20 to 300 characters, no paraphrase, no ellipsis, no added citation), and to omit a candidate that has none. It is derived from the production prompt by string replacement that fails at import if the replaced text is gone, so it cannot silently equal `default`. The sweep never uses it.
+
+**What the metrics mean, and what they do not.**
+
+- `evidence_check_meaningful`: `true` only when the arm's prompt variant asks for evidence as a verbatim quote (today only `verbatim_evidence`). **`evidence_check`, `grounded_rate`, `accepted_grounded_rate`, `evidence_too_short` and `evidence_in_window_rate` are only meaningful when it is `true`**: the `default` prompt asks for evidence as "a path, a command, a date", not a quote, so a model that follows it reads as ungrounded and the check measures nothing.
+
+- `grounded_rate`: the share of candidates whose `evidence` string appears verbatim, whitespace-normalised, in the parsed conversation. It detects fabricated evidence. **Grounded is not the same as useful**: a grounded memory can be trivial, and a good memory whose evidence is paraphrased reads as ungrounded. Empty evidence counts as not grounded. Evidence under 20 characters, whitespace-normalised, is `evidence_check: evidence_too_short` with `evidence_grounded: null` (a word or two appears in almost any conversation); it counts as not grounded and is totalled in `evidence_too_short`.
+- `evidence_in_window_rate`: the share whose evidence appears in the elided window the judge was actually shown. Grounded but not in the window means the quote came from text the judge never saw. That is worth reading, not proof of a defect.
+- `duplicate_rate`: the share of candidates whose normalised title and memory exactly repeat an earlier candidate for the same transcript and arm. It does not catch paraphrases or duplicates across transcripts.
+- `candidates_accepted`, `rejected_by_gate`: what the production gates would have let through. The gates are deterministic floors, not a quality grade.
+- `failures`, `timeouts`, `mean_latency_s`, `prompt_tokens`, `completion_tokens`: cost and reliability. `mean_latency_s` covers calls the judge answered (`candidates`, `empty`, `malformed`); `failed_calls_mean_latency_s` covers sent calls that failed or timed out; token totals cover only the calls in `calls_reporting_usage`.
+
+**Gold.** `--gold` takes JSONL rows `{"transcript_id": ..., "text": ..., "evidence": ...}` (`evidence` optional). `transcript_id` is the transcript's path relative to `--transcripts`, as written in the rows. Accepted candidates are matched one-to-one and greedily to gold rows of the same transcript: an evidence-quote containment (either way, normalised, the contained side at least 20 characters) counts as a match, else normalised token Jaccard of title plus memory against the gold text at or above 0.5. `precision` is matched over accepted, `recall` is matched over gold rows, both over the transcripts the judge answered (`candidates`, `empty`, `malformed`). A transcript it did not answer (withheld, skipped, timed out, failed, too large) is not a miss: it is counted in `transcripts_not_judged_by_outcome` and its gold rows in `gold_rows_excluded_not_judged`. Arms that withheld or failed on different transcripts are then scored on different sets, so the printed report adds `intersection`: precision and recall per arm over only the transcripts every arm answered, with their count. Misses go to `unmatched-candidates-<arm>.jsonl` and `unmatched-gold-<arm>.jsonl` for a human to read. No model grades anything. A low precision can mean the gold set is incomplete rather than that the judge is wrong.
+
 ## API Authentication
 
 The REST API authenticates with scoped API keys (roadmap item E.5, issue #191).
@@ -6215,7 +6493,9 @@ is not drawn into the holdout, and it neither reads nor writes session dedup, so
 by. It emits no `PACK_ASSEMBLED`, so it is outside holdout, attribution, promotion
 and every other reader of that event. It emits `PUBLIC_PACK_SERVED`
 (`pack.public_served`) instead, with exactly `pack_id`, `served_item_ids`, `count` and
-`key_id`, so what the key read is still audited. The key cannot write a feedback
+`key_id`, so what the key read is still audited. The feedback prior never runs on
+this path, whatever `feedback_prior_mode` says, so the event never carries a
+`feedback_prior` block. The key cannot write a feedback
 row for its pack (its scope satisfies `read` and nothing else, so `POST
 /packs/{pack_id}/feedback` and MCP `record_feedback` refuse it), which is why no
 reader waits for one. `get_items` still emits `pack.items_fetched`, as it does for
@@ -6515,7 +6795,7 @@ above its own clearance, and cannot touch a document it may not read.**
   `lifecycle` or `evidence_ref` key in `metadata` is also a 422, whatever its
   value and the caller: the pack builder withholds by id, so a `lifecycle` would
   withhold every item under this document's id (a graph node's included) and an
-  `evidence_ref` the item whose successor it names. Supersede with MCP `save_memory(supersedes=...)`; the
+  `evidence_ref` the item whose successor it names. `correction_proposal_id` and `correction_of` are refused the same way: only `trellis curate corrections apply` writes them. Supersede with MCP `save_memory(supersedes=...)`; the
   refusal names the writer for each key. The handler does not hold this rule:
   `evidence.ingest` takes the keys from `save_memory(supersedes=)`, so each
   agent-facing door holds it. MCP `save_memory` holds the same strict rule on
@@ -7097,8 +7377,10 @@ Start with `trellis-mcp`. The server is a package: `mcp/server.py` is the entry 
 | `save_memory` | `content`, `metadata?`, `doc_id?`, `supersedes?` | Confirmation with doc_id. `supersedes` names a document this memory replaces. Tags the document inline when `TRELLIS_ENABLE_CLASSIFY_ON_INGEST=1` (see "Document → content tags"), embeds it when `TRELLIS_ENABLE_EMBED_ON_INGEST=1`. A `doc_id` that names a redacted document is refused (`redaction_tombstone_overwrite`) with nothing written: an agent's save is not the owner's decision to bring a redacted id back, and `save_memory` has no parameter for it. The error names the ways that can: `trellis ingest evidence --reingest-redacted`, `execute_mutation` with `evidence.reingest_redacted=true`, or `reingest_redacted: true` in the body of `POST /api/v1/evidence` or `POST /api/v1/documents`. |
 | `get_lessons` | `domain?`, `limit?`, `max_tokens?` | Markdown list of precedents, excluding demoted/archived ones |
 | `get_graph` | `entity_id`, `depth?`, `max_tokens?` | Markdown subgraph. Renders each node's `document_ids` as copy-pastable evidence pointers — an `Evidence documents` section for the root entity, an inline `docs:` suffix per neighbor — so entity → evidence is followable with `get_items`. |
+| `find_entity` | `query`, `node_type?`, `limit?` (1-100, default 10), `max_tokens?` (default 1500) | Markdown list, one line per entity: id in backticks, type, name and a short `description`/`summary`, then a hint that `get_graph(entity_id)` walks from an id. A case-insensitive substring of the name, id or type, matched and withheld as `GET /graph/search` does (the shared code is `trellis.retrieve.node_search`): a withheld entity is neither listed nor counted. No match is a stated answer; a blank query is an invalid-params error. Refused to an external key, as `get_graph` is. Lines that do not fit `max_tokens` are dropped whole and counted. |
 | `get_items` | `item_ids`, `pack_id?`, `max_tokens?` | Markdown bodies for known ids (max 50), resolved against the document store, the graph, then the trace store. Items over budget are omitted whole with their ids listed for a follow-up call — never truncated; unknown ids are listed as not found. Emits `PACK_ITEMS_FETCHED` with the served ids; pass the `pack_id` that surfaced them to keep the fetch attributable. |
 | `record_feedback` | `trace_id?`, `pack_id?`, `success?`, `rating?`, `notes?`, `helpful_item_ids?`, `unhelpful_item_ids?`, `followed_advisory_ids?` | Confirmation |
+| `propose_correction` | `item_id`, `corrected_content`, `reason`, `pack_id?`, `evidence_uri?` | Confirmation with the proposal id. Records a proposal only: the item stays served unchanged and the corrected text is never served (it lives only in the `CORRECTION_PROPOSED` event, Operational Plane) until a reviewer runs `trellis curate corrections apply`. Needs the `ingest` scope, so an `external` key is refused. Refused with a named `reason` and nothing written for a blank field, a NUL byte or lone surrogate in any field, a `reason` over 2000 characters, a `pack_id` or `evidence_uri` over 2048, a target that is missing or above the caller's clearance (answered alike), a chunked document, an archived or superseded target, identical or near-identical text, or a secret-scan match in `corrected_content`, `reason` or `evidence_uri`. The proposal carries the target's sensitivity label. The same text for the same item returns the same id. |
 | `search` | `query`, `limit?`, `max_tokens?`, `index?`, `retrieval_phase?` | Markdown search results |
 | `get_file_context` | `paths`, `include_unconfirmed?`, `max_tokens?` | Markdown context per file path (#307): documents that name the path — as their own `metadata.source_path` (exact, or a `/`-boundary suffix match so absolute paths find stored relpaths) **or** as a member of `metadata.files_touched`, the repo paths a trace's tool calls demonstrably modified (#549) — plus graph entities doc-linked to them. Each document reports `matched_via`, and a `files_touched` hit renders annotated: a record of *changing* the file is a different claim from the file's own documentation. Every item carries store timestamps and each path a `Newest memory` line so a client can staleness-gate against the file's mtime. Unconfirmed extraction mints are excluded unless `include_unconfirmed=true` (#301). |
 
@@ -7129,7 +7411,7 @@ All read tools track token usage in the event log for observability.
 Reading a full pack to decide which items were worth reading is the expensive way round. Three layers let the model filter ids before paying for bodies:
 
 1. **Index** — `get_context(intent, index=True)` (or `search(query, index=True)`) renders one line per item: `- `item_id` (type, ~N tok) Title`. No excerpt bodies, so the same `max_tokens` surveys far more items. The label is the item's `title` metadata when it has one, otherwise the head of its excerpt; `~N tok` is what serving that item in a full pack *would* have cost.
-2. **Traverse** — `get_graph(entity_id)` renders each node's `document_ids` as evidence pointers, so an interesting entity leads to the documents that attest it.
+2. **Traverse** — `get_graph(entity_id)` renders each node's `document_ids` as evidence pointers, so an interesting entity leads to the documents that attest it. With a name but no id, `find_entity(query)` looks the id up.
 3. **Fetch** — `get_items(item_ids=[...], pack_id=...)` returns the bodies actually wanted.
 
 The index is a **real pack**, not a preview: same `pack_id`, same `PACK_ASSEMBLED` telemetry (per-item hashes, `injected_items`, session dedup), so `record_feedback(pack_id=..., helpful_item_ids=[...])` attributes exactly as it does for a full pack. Only the budget charge and the rendering differ — the payload carries `index_mode: true` so analysis can tell the two serve shapes apart, and an index serve counts as a serve for session dedup (`refresh=True` is still the re-injection escape hatch).
