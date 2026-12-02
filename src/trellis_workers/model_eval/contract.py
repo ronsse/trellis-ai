@@ -1,0 +1,219 @@
+"""The stage contract: what a pipeline stage supplies to be evaluated offline.
+
+A **stage** is one model-backed step of a pipeline (the session-capture judge
+is the first). It plugs into the shared loop of
+:mod:`trellis_workers.model_eval.runner` as three parts:
+
+* a :class:`SampleBuilder`, which yields :class:`EvalCase` objects, each with
+  a stable ``case_id`` (the resume key, so it must not change between runs);
+* a :class:`StageRunner`, which executes one arm on one case and returns a
+  :class:`CallResult`: a named outcome, a :class:`CallUsage` and the stage's
+  own call-row columns plus optional detail rows;
+* a :class:`Scorer`, which turns what is on disk (optionally with a labels
+  file the stage defines) into per-arm metrics.
+
+An **arm** (:class:`EvalArm`) is a named model configuration. The shared
+type carries only what every stage needs (a name usable as a file name, a
+concurrency limit and optional prices); a chat stage adds its prompt, its
+completion cap and its reasoning effort on a subclass, and an embeddings
+stage adds none of them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Protocol, TypeVar
+
+from pydantic import Field, field_validator
+
+from trellis.core.base import TrellisModel
+
+#: Outcome names a new stage should use where they fit, so summaries read
+#: alike across stages. A stage may name more (the capture judge keeps its
+#: own, which predate this module); a runner never leaves the outcome unset.
+OUTCOME_OK = "ok"
+#: The model replied with nothing usable (no content, no vector).
+OUTCOME_EMPTY = "empty"
+#: The call was made and failed (transport error, timeout, refusal).
+OUTCOME_FAILED = "failed"
+#: The case was kept off the arm's route and never sent.
+OUTCOME_WITHHELD = "withheld"
+#: The case had nothing to evaluate and no call was made.
+OUTCOME_SKIPPED = "skipped"
+
+#: The call-row columns every stage writes, whatever its own columns.
+#: ``cost_usd`` is written only when the provider reported a cost, so a stage
+#: that never reports one keeps the rows it wrote before this module existed.
+CORE_CALL_COLUMNS: tuple[str, ...] = (
+    "arm",
+    "attempt_id",
+    "arm_fingerprint",
+    "outcome",
+    "latency_s",
+    "prompt_tokens",
+    "completion_tokens",
+    "reasoning_tokens",
+)
+COST_COLUMN = "cost_usd"
+
+_ARM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+#: Arm fields that never change what a call asks, so never fingerprinted.
+_UNFINGERPRINTED = frozenset(
+    {"name", "concurrency", "input_usd_per_mtok", "output_usd_per_mtok"}
+)
+
+
+class EvalConfigError(ValueError):
+    """The arm file, gold file or output directory cannot be used."""
+
+
+class EvalArm(TrellisModel):
+    """One named model configuration, the part every stage shares.
+
+    Subclass it for a stage's own fields. Override :meth:`fingerprint_fields`
+    when some fields must stay out of the fingerprint (a key's variable name)
+    or when an older output directory must keep resuming.
+    """
+
+    name: str
+    #: Calls of this arm in flight at once. ``1`` (the default for every arm)
+    #: runs the whole eval serially, in case order. Never fingerprinted.
+    concurrency: int = Field(default=1, gt=0)
+    #: Optional prices in USD per million prompt / completion tokens. Never
+    #: fingerprinted: they change only a summary's ``estimated_cost_usd``.
+    input_usd_per_mtok: float | None = Field(default=None, ge=0)
+    output_usd_per_mtok: float | None = Field(default=None, ge=0)
+
+    @field_validator("name")
+    @classmethod
+    def _name_is_a_file_name(cls, value: str) -> str:
+        if not _ARM_NAME_RE.match(value):
+            msg = "arm name must be 1-64 chars of letters, digits, '.', '_', '-'"
+            raise ValueError(msg)
+        return value
+
+    def fingerprint_fields(self) -> dict[str, Any]:
+        """The fields a call depends on; by default all but name, limit, prices."""
+        return {
+            key: value
+            for key, value in self.model_dump(mode="json").items()
+            if key not in _UNFINGERPRINTED
+        }
+
+    def fingerprint(self) -> str:
+        """A digest of :meth:`fingerprint_fields`; a resume refuses a change."""
+        blob = json.dumps(self.fingerprint_fields(), sort_keys=True).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()[:16]
+
+
+ArmT = TypeVar("ArmT", bound=EvalArm)
+ArmT_contra = TypeVar("ArmT_contra", bound=EvalArm, contravariant=True)
+
+
+@dataclass(frozen=True)
+class EvalCase:
+    """One input to evaluate. ``case_id`` is stable across runs."""
+
+    case_id: str
+    #: Whatever the stage's runner needs to prepare the case (a path, a row).
+    source: Any = None
+
+
+@dataclass(frozen=True)
+class CallUsage:
+    """What one call cost. ``None`` means not reported, never zero."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    #: An inclusive share of ``completion_tokens``.
+    reasoning_tokens: int | None = None
+    #: Wall time of the call; ``None`` when no call was made.
+    latency_s: float | None = None
+    #: A provider-reported cost; summaries otherwise estimate from prices.
+    cost_usd: float | None = None
+
+
+@dataclass
+class CallResult:
+    """One arm on one case: a named outcome, usage and the stage's columns."""
+
+    outcome: str
+    usage: CallUsage = field(default_factory=CallUsage)
+    #: The stage's own call-row columns. A key of
+    #: :data:`CORE_CALL_COLUMNS`, the case key or a run setting is refused.
+    columns: dict[str, Any] = field(default_factory=dict)
+    #: Detail rows for the stage's ``rows_file`` (candidates, scores). ``None``
+    #: writes nothing; an empty list still touches the file.
+    rows: list[dict[str, Any]] | None = None
+
+
+class SampleBuilder(Protocol):
+    """Yields the cases to evaluate, in a stable order."""
+
+    def cases(self) -> list[EvalCase]: ...
+
+
+class StageRunner(Protocol[ArmT_contra]):
+    """Executes one arm on one case. Never writes to a store.
+
+    The loop calls :meth:`prepare` once per case (only when some arm still
+    needs it), then, per pending arm, :meth:`build_client` when
+    :meth:`needs_client` says a call will be made, then :meth:`run`. A failed
+    or empty reply is a named outcome, not an exception; an exception is
+    reserved for a configuration the whole run cannot go on with, raised as
+    :class:`EvalConfigError`.
+    """
+
+    def prepare(self, case: EvalCase) -> Any: ...
+
+    def needs_client(self, prepared: Any) -> bool: ...
+
+    def build_client(self, arm: ArmT_contra) -> Any: ...
+
+    def run(
+        self,
+        arm: ArmT_contra,
+        case: EvalCase,
+        prepared: Any,
+        client: Any,
+        *,
+        attempt_id: str,
+    ) -> CallResult: ...
+
+
+class Scorer(Protocol[ArmT_contra]):
+    """Turns the rows on disk, and optional labels, into per-arm metrics."""
+
+    def score(
+        self, out_dir: Path, arms: Sequence[ArmT_contra], labels: Any = None
+    ) -> dict[str, Any]: ...
+
+
+@dataclass
+class EvalStage:
+    """A stage's three parts and the names its files and rows use."""
+
+    #: The stage's name in log events.
+    name: str
+    builder: SampleBuilder
+    runner: StageRunner[Any]
+    scorer: Scorer[Any]
+    #: The call-row column holding ``case_id`` (``transcript_id`` for capture).
+    case_key: str = "case_id"
+    calls_file: str = "calls.jsonl"
+    #: Where :attr:`CallResult.rows` go; ``None`` when the stage has none.
+    rows_file: str | None = None
+    #: ``per_call`` builds a client for every call; ``per_arm`` builds one per
+    #: arm and reuses it. Pick ``per_call`` when a client holds state bound to
+    #: one event loop and each call runs its own ``asyncio.run``.
+    client_scope: Literal["per_call", "per_arm"] = "per_call"
+    #: What the outputs hold, for the refusal of a git work tree.
+    private_data: str = "eval inputs and outputs"
+    #: Appended to the changed-arm refusal: which fields the fingerprint covers.
+    fingerprint_hint: str = ""

@@ -1,0 +1,3 @@
+{"evidence": "", "text": "Run migrate before boot", "transcript_id": "p.jsonl"}
+{"evidence": "the boot probe failed with a missing-table error", "text": "Run migrate before boot or the probe fails", "transcript_id": "s1.jsonl"}
+{"evidence": "", "text": "Something nobody proposed", "transcript_id": "s2.jsonl"}
