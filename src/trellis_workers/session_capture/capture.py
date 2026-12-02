@@ -476,7 +476,16 @@ def run_capture(
             )
             if survivors is None:
                 # Judge unavailable — leave un-watermarked so a later run
-                # retries.
+                # retries. An unparsed reply is retried too, but each one is
+                # a paid call, so only ``MAX_MALFORMED_RETRIES`` times.
+                _note_malformed_retry(
+                    watermark,
+                    path,
+                    pre_read_stat,
+                    report,
+                    live=report.sessions_judge_malformed > malformed_before
+                    and not dry_run,
+                )
                 continue
 
             session_records = [
@@ -570,6 +579,30 @@ def _plan_judge(
     if no_new_turn and not dry_run and pre_read_stat is not None:
         watermark.record(path, stat=pre_read_stat)
     return None
+
+
+def _note_malformed_retry(
+    watermark: WatermarkStore,
+    path: Path,
+    pre_read_stat: os.stat_result | None,
+    report: CaptureReport,
+    *,
+    live: bool,
+) -> None:
+    """Count an unparsed reply on a session judged before; give up at the limit.
+
+    Giving up moves the cursor and keeps the progress, so the unread turns
+    are judged when the file next changes rather than on every sweep. Not
+    *live* (the judge was unavailable, or a dry run) counts nothing.
+    """
+    if not live:
+        return
+    retries = watermark.note_malformed(path)
+    if retries >= incremental.MAX_MALFORMED_RETRIES and pre_read_stat is not None:
+        watermark.record(path, stat=pre_read_stat)
+        report.sessions_judge_malformed_gave_up += 1
+        logger.warning("distill_malformed_retries_exhausted", retries=retries)
+    watermark.save()
 
 
 def _judged_progress(

@@ -412,6 +412,39 @@ class TestUnparsedReply:
         assert again.sessions_judged_incremental == 1
         assert "NEW-MATERIAL" in _user_prompt(retry, 0)
 
+    def test_a_reply_that_never_parses_stops_costing_a_call_a_night(
+        self, setup: tuple[MagicMock, Path, Path, Path]
+    ) -> None:
+        registry, root, wm, path = setup
+        _sweep(registry, root, wm, FakeLLMClient([candidates_json()]))
+        night_one = WatermarkStore(wm).progress(path)
+        write_transcript(path, _grown())
+        client = FakeLLMClient(["not json {{"] * 5)
+
+        reports = [_sweep(registry, root, wm, client) for _ in range(5)]
+
+        assert len(client.calls) == 3
+        assert [r.sessions_judge_malformed_gave_up for r in reports] == [0, 0, 1, 0, 0]
+        assert reports[2].to_payload()["sessions_judge_malformed_gave_up"] == 1
+        assert reports[4].sessions_skipped_watermark == 1
+        # Progress is kept, so the unread turns are judged once the file changes.
+        assert WatermarkStore(wm).progress(path) == night_one
+        write_transcript(path, _grown(_NEW + " and more"))
+        retry = FakeLLMClient([candidates_json()])
+        assert _sweep(registry, root, wm, retry).sessions_judged_incremental == 1
+        assert "NEW-MATERIAL" in _user_prompt(retry, 0)
+
+    def test_a_parsed_reply_clears_the_malformed_count(
+        self, setup: tuple[MagicMock, Path, Path, Path]
+    ) -> None:
+        registry, root, wm, path = setup
+        _sweep(registry, root, wm, FakeLLMClient([candidates_json()]))
+        write_transcript(path, _grown())
+        _sweep(registry, root, wm, FakeLLMClient(["not json {{"]))
+        _sweep(registry, root, wm, FakeLLMClient(["not json {{"]))
+        _sweep(registry, root, wm, FakeLLMClient([candidates_json()]))
+        assert "judge_malformed_retries" not in wm.read_text()
+
     @pytest.mark.parametrize("reply", ["not json {{", "   "])
     def test_a_malformed_first_judge_records_no_progress(
         self, setup: tuple[MagicMock, Path, Path, Path], reply: str

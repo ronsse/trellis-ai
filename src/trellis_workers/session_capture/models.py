@@ -460,6 +460,10 @@ class CaptureReport:
     #: They remain judged and are watermarked, preserving the retry posture,
     #: but are distinct from a valid empty judgment.
     sessions_judge_malformed: int = 0
+    #: Sessions judged before whose reply failed to parse on enough consecutive
+    #: sweeps that the cursor moved anyway; their unread turns wait for the
+    #: file to change.
+    sessions_judge_malformed_gave_up: int = 0
     #: Sessions that raised mid-sweep — a fault in reading, recording the
     #: pack join, distilling, gating, reconciling or hashing one session,
     #: caught at ``run_capture``'s per-session boundary so it cannot end the
@@ -623,6 +627,7 @@ class CaptureReport:
             "sessions_judge_reset": self.sessions_judge_reset,
             "sessions_skipped_little_new": self.sessions_skipped_little_new,
             "turns_truncated": self.turns_truncated,
+            "sessions_judge_malformed_gave_up": self.sessions_judge_malformed_gave_up,
             "judge_calls_with_usage": self.judge_calls_with_usage,
             "judge_input_tokens": self.judge_input_tokens,
             "judge_output_tokens": self.judge_output_tokens,

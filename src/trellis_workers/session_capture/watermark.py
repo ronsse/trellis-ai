@@ -35,6 +35,7 @@ logger = structlog.get_logger(__name__)
 
 _PROGRESS_TURNS = "judged_turns"
 _PROGRESS_FINGERPRINT = "judged_fingerprint"
+_MALFORMED_RETRIES = "judge_malformed_retries"
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,23 @@ class WatermarkStore:
             cursor[_PROGRESS_FINGERPRINT] = previous[_PROGRESS_FINGERPRINT]
         self._cursors[key] = cursor
         self._dirty = True
+
+    def note_malformed(self, file_path: Path) -> int:
+        """Count one unparsed judge reply against *file_path*'s cursor.
+
+        Returns the count so far, ``0`` when the path has no cursor. The count
+        lives beside ``(mtime, size)`` and is dropped by the next
+        :meth:`record`, so it measures consecutive failures on one state of
+        the file.
+        """
+        cursor = self._cursors.get(str(file_path))
+        if cursor is None:
+            return 0
+        seen = cursor.get(_MALFORMED_RETRIES)
+        count = seen + 1 if isinstance(seen, int) and not isinstance(seen, bool) else 1
+        cursor[_MALFORMED_RETRIES] = count
+        self._dirty = True
+        return count
 
     def save(self) -> None:
         """Atomically persist the cursor map (temp file + rename)."""

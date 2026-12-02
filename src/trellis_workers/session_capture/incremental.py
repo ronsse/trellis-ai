@@ -58,6 +58,12 @@ DEFAULT_PRIOR_CONTEXT_CHARS = 1500
 #: the sweep's clock.
 IDLE_JUDGE_AFTER_SECONDS = 12 * 60 * 60
 
+#: Consecutive sweeps a session judged before may answer with a reply that does
+#: not parse before its cursor moves anyway. Its progress still does not, so the
+#: unread turns are judged when the file next changes; without the limit a
+#: reply that never parses would cost one judge call a night for good.
+MAX_MALFORMED_RETRIES = 3
+
 #: ``reason`` of the marker that opens a prior-context tail cut from its head.
 PRIOR_CONTEXT_ELISION_REASON = "prior_context"
 

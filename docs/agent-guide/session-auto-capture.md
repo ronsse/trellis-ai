@@ -91,12 +91,18 @@ The rules:
   short remainder is judged, so a finished session's last turns are read. A
   change that adds no turn at all is never judged; its cursor moves.
 - Progress counts only the turns shown to the judge in full; a turn cut by the
-  cap is offered again next time. The one exception keeps progress moving:
+  cap is offered again the next time the session is judged, which is the next
+  time its file changes. A session that never changes again keeps its unread
+  turns unread: one sweep reads at most one cap's worth, as it did before
+  progress was tracked. The one exception keeps progress moving:
   when not even the first unread turn fits, it is counted read, its tail past
   the cap is lost, and the sweep counts it in `turns_truncated`.
 - A reply that does not parse (`sessions_judge_malformed`) never records
   progress. For a session judged before, its cursor does not move either, so
-  the next sweep asks again; a never-judged session is watermarked as before.
+  the next sweep asks again, at most three sweeps running; then the cursor
+  moves, the progress stays, and the sweep counts it in
+  `sessions_judge_malformed_gave_up`. A never-judged session is watermarked
+  as before.
 - Progress is saved with the cursor after the session's memories are
   written, so a crash re-judges the new material rather than losing it.
 - Transcript text that contains an `already_captured` tag has its `<`
