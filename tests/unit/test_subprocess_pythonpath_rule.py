@@ -646,6 +646,9 @@ def test_the_derived_builder_set_is_exactly_the_real_ones() -> None:
         # only adds a timeout around the first and returns its result.
         "_run_hook_process",
         "_run_before_a_deadline",
+        # tests/unit/cli/test_curate_corrections.py: launches a lock-holding
+        # child with the pinned env inline and yields the process.
+        "_held_by_another_process",
     }
 
 

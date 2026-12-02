@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ from typer.testing import CliRunner
 
 import trellis_cli.curate_corrections as corrections_mod
 from tests.cli_output import plain
+from tests.integration._live_server import repo_src_pythonpath
 from trellis.core.hashing import content_hash
 from trellis.feedback.corrections import (
     PROPOSE_CORRECTION_SURFACE,
@@ -558,6 +560,7 @@ def _held_by_another_process(path: Path) -> Iterator[subprocess.Popen[str]]:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        env={**os.environ, "PYTHONPATH": repo_src_pythonpath()},
     )
     try:
         assert proc.stdout is not None
