@@ -194,6 +194,11 @@ def test_stated_limits_of_the_exemption() -> None:
         "SLACK_BOT_TOKEN=monkey-dragon-letmein",
         "ENCRYPTION_KEY=Welcome2024",
         "PGPASSWORD=sunshine-princess",
+        "DB_PASSWD=CorrectHorseBatteryStaple",
+        "DB_CREDS=CorrectHorseBatteryStaple",
+        "JWT_SIGNING=CorrectHorseBatteryStaple",
+        "--from-literal=DB_PASSWORD=Winter2024",
+        "--build-arg=NPM_TOKEN=monkey-dragon-letmein",
     ],
 )
 def test_credential_named_assignment_is_never_exempt(line: str) -> None:
@@ -224,7 +229,12 @@ def test_only_a_ulid_shape_is_exempt_among_26_char_ids() -> None:
     rng = random.Random(1329)  # noqa: S311 - a fixed test population
     base32 = string.ascii_uppercase + "234567"
     crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-    for prefix, alphabet, length in (("", base32, 26), ("09", crockford, 24)):
+    for prefix, alphabet, length in (
+        ("", base32, 26),
+        ("09", crockford, 24),
+        ("05", crockford, 24),
+        ("01U", string.ascii_uppercase, 23),  # U is not a ULID letter
+    ):
         tokens = [
             prefix + "".join(rng.choice(alphabet) for _ in range(length))
             for _ in range(2000)
