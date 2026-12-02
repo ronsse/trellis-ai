@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +16,7 @@ from typer.testing import CliRunner
 
 import trellis_cli.curate_corrections as corrections_mod
 from tests.cli_output import plain
+from tests.integration._live_server import repo_src_pythonpath
 from trellis.core.hashing import content_hash
 from trellis.feedback.corrections import (
     PROPOSE_CORRECTION_SURFACE,
@@ -534,3 +540,179 @@ class TestOwnershipComesFromTheEventLog:
         )
         assert body["proposal"]["status"] == "pending"
         assert body["proposal"]["apply_started_successor_ids"] == [successor]
+
+
+_HOLDER = """
+import fcntl, sys
+handle = open(sys.argv[1], "a")
+fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+@contextmanager
+def _held_by_another_process(path: Path) -> Iterator[subprocess.Popen[str]]:
+    """A separate process holding ``path``'s lock until the block exits."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(  # noqa: S603  (fixed argv, test-only)
+        [sys.executable, "-c", _HOLDER, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": repo_src_pythonpath()},
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "held"
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+
+
+class TestOneApplyAtATime:
+    """A concurrent ``apply`` of one proposal is refused before it reads."""
+
+    def test_a_second_process_is_refused_alike_and_writes_nothing(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        docs = registry.knowledge.document_store
+        lock = corrections_mod._lock_path(registry, pid)
+        with _held_by_another_process(lock):
+            text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_IDEMPOTENCY
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["refusal"] == "apply_in_progress"
+        assert "another apply" in plain(text.output)
+        assert docs.count() == 1
+        assert _apply_started_events(registry) == []
+        assert declared_successor(docs.get(TARGET)["metadata"]) is None
+        assert _status(pid) == "pending"
+
+    def test_a_reject_during_an_apply_is_refused_alike(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        with _held_by_another_process(corrections_mod._lock_path(registry, pid)):
+            text, js = _both("reject", pid, "--reason", "no")
+        assert text.exit_code == js.exit_code == EXIT_IDEMPOTENCY
+        assert json.loads(js.output)["refusal"] == "apply_in_progress"
+        assert _status(pid) == "pending"
+
+    def test_an_unopenable_lock_file_is_a_refusal_not_a_traceback(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _propose(registry)
+        blocker = corrections_mod._lock_path(registry, pid).parent
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text("a file where the lock directory should be")
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["refusal"] == "lock_unavailable"
+        assert _status(pid) == "pending"
+
+    def test_the_lock_is_per_proposal(self, registry: StoreRegistry) -> None:
+        pid = _propose(registry)
+        other = corrections_mod._lock_path(registry, "corr-some-other-proposal")
+        assert other != corrections_mod._lock_path(registry, pid)
+        with _held_by_another_process(other):
+            result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+
+    def test_a_holder_that_dies_leaves_no_stale_lock(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        with _held_by_another_process(corrections_mod._lock_path(registry, pid)) as p:
+            p.kill()
+            p.wait(timeout=10)
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        assert _status(pid) == "applied"
+
+    def test_the_lock_is_released_after_a_refusal(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import trellis.mcp.supersession as supersession_mod
+
+        pid = _propose(registry)
+        real = supersession_mod.supersede_document
+        monkeypatch.setattr(
+            supersession_mod, "supersede_document", lambda *a, **k: "store down"
+        )
+        assert _run("apply", pid).exit_code == EXIT_STORE
+        monkeypatch.setattr(supersession_mod, "supersede_document", real)
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+
+
+class TestTheSuccessorKeepsTheTargetsShape:
+    """Title, uri, domain and content tags carry over; the label rule is unchanged."""
+
+    def _apply(self, registry: StoreRegistry) -> dict[str, Any]:
+        pid = _propose(registry)
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        successor = registry.knowledge.document_store.get(
+            json.loads(result.output)["successor_id"]
+        )
+        return dict(successor["metadata"])
+
+    def test_title_uri_domain_and_tags_carry_over(
+        self, registry: StoreRegistry
+    ) -> None:
+        registry.knowledge.document_store.put(
+            TARGET,
+            T_TEXT,
+            {
+                "title": "Calibration",
+                "uri": "https://example.invalid/rig/calibration",
+                "domain": "lab",
+                "content_tags": {
+                    "domain": ["lab"],
+                    "content_type": "procedure",
+                    "scope": "project",
+                    "signal_quality": "noise",
+                },
+            },
+        )
+        meta = self._apply(registry)
+        assert meta["title"] == "Calibration"
+        assert meta["uri"] == "https://example.invalid/rig/calibration"
+        assert meta["domain"] == "lab"
+        tags = meta["content_tags"]
+        assert tags["domain"] == ["lab"]
+        assert tags["content_type"] == "procedure"
+        assert tags["scope"] == "project"
+        # A verdict on the old text does not hide its correction.
+        assert tags.get("signal_quality", "standard") != "noise"
+
+    def test_the_label_still_comes_only_from_the_target(
+        self, registry: StoreRegistry
+    ) -> None:
+        registry.knowledge.document_store.put(
+            TARGET,
+            T_TEXT,
+            {
+                "title": "Calibration",
+                "domain": "lab",
+                "data_classification": {"sensitivity": "confidential"},
+            },
+        )
+        meta = self._apply(registry)
+        assert meta["data_classification"]["sensitivity"] == "confidential"
+        assert meta["title"] == "Calibration"
+        assert LIFECYCLE_KEY not in meta
+
+    def test_a_target_without_them_gains_none(self, registry: StoreRegistry) -> None:
+        registry.knowledge.document_store.put(TARGET, T_TEXT, {})
+        meta = self._apply(registry)
+        assert "title" not in meta
+        assert "uri" not in meta
+        assert "domain" not in meta
