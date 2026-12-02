@@ -479,17 +479,22 @@ class CaptureReport:
     sessions_with_memory: int = 0
     #: Sessions judged before whose judge read only the turns added since
     #: (:mod:`~trellis_workers.session_capture.incremental`), counted only
-    #: when the judge answered this sweep; a session whose judge call failed
-    #: is not counted and stays un-watermarked.
+    #: when the judge's reply parsed; a session whose judge call failed or
+    #: whose reply was malformed is not counted and stays un-watermarked.
     sessions_judged_incremental: int = 0
     #: Sessions judged before whose recorded turns no longer match the
     #: transcript (it shrank, or was rewritten), so they were judged in full.
     sessions_judge_reset: int = 0
-    #: Sessions judged before that grew by less conversation than is worth a
-    #: judge call. Watermarked with their progress unchanged, so the material
-    #: is judged once the session grows further. Not a sampling decision and
-    #: not folded into ``sessions_sampled_out``.
+    #: Sessions judged before that were not judged this sweep because they
+    #: added no turn, or grew by less conversation than is worth a judge call
+    #: while their file is still active. Their progress is unchanged; one that
+    #: added a turn is left un-watermarked, so the next sweep plans it again
+    #: (no judge cost) and judges it once it grows or goes idle. Not a
+    #: sampling decision and not folded into ``sessions_sampled_out``.
     sessions_skipped_little_new: int = 0
+    #: Judged sessions whose first unread turn did not fit the salient cap on
+    #: its own, so it was counted read with its tail past the cap unshown.
+    turns_truncated: int = 0
     #: Distillation judge calls that reported token usage, and the sums of
     #: what they reported. Reconcile judge calls are not included. No price
     #: is known to the sweep, so no cost is estimated; tokens are the cost.
@@ -617,6 +622,7 @@ class CaptureReport:
             "sessions_judged_incremental": self.sessions_judged_incremental,
             "sessions_judge_reset": self.sessions_judge_reset,
             "sessions_skipped_little_new": self.sessions_skipped_little_new,
+            "turns_truncated": self.turns_truncated,
             "judge_calls_with_usage": self.judge_calls_with_usage,
             "judge_input_tokens": self.judge_input_tokens,
             "judge_output_tokens": self.judge_output_tokens,

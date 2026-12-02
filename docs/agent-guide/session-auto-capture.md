@@ -83,12 +83,26 @@ The rules:
 - A transcript that shrank, or whose judged turns no longer match (compaction
   rewrote it), is judged in full and counted as `sessions_judge_reset`; it is
   never skipped.
-- Growth of less than 500 characters of conversation is not judged; the
-  session is counted as `sessions_skipped_little_new`, its cursor moves and its
-  progress stays, so the material is judged with the next growth.
-- Progress counts only the turns the judge actually saw under the cap, and it
-  is saved with the cursor after the session's memories are written, so a
-  crash re-judges the new material rather than losing it.
+- Growth of less than 500 characters of conversation is not judged while the
+  file is still active; the session is counted as
+  `sessions_skipped_little_new`, its progress stays and its cursor does not
+  move, so the next sweep plans it again at no judge cost. Once the file has
+  not been written to for 12 hours (its mtime against the sweep's clock) the
+  short remainder is judged, so a finished session's last turns are read. A
+  change that adds no turn at all is never judged; its cursor moves.
+- Progress counts only the turns shown to the judge in full; a turn cut by the
+  cap is offered again next time. The one exception keeps progress moving:
+  when not even the first unread turn fits, it is counted read, its tail past
+  the cap is lost, and the sweep counts it in `turns_truncated`.
+- A reply that does not parse (`sessions_judge_malformed`) never records
+  progress. For a session judged before, its cursor does not move either, so
+  the next sweep asks again; a never-judged session is watermarked as before.
+- Progress is saved with the cursor after the session's memories are
+  written, so a crash re-judges the new material rather than losing it.
+- Transcript text that contains an `already_captured` tag has its `<`
+  replaced by `‹`, so it cannot close the read-only block. The incremental
+  prompt's longer conversation label and its signals line, which says the
+  signals describe the whole session, are charged against the cap.
 
 No migration is needed: the progress keys are added to the existing version-1
 watermark file and older readers ignore them. On the first sweep after an

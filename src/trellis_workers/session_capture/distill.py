@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -421,24 +422,75 @@ def render_tool_summary(digest: SessionDigest, *, max_chars: int | None = None) 
     return rendered[:budget] if len(rendered) > budget else rendered
 
 
+#: An ``<already_captured>`` / ``</already_captured>`` tag inside transcript
+#: text, any case, spaces allowed after the ``<`` and ``/``.
+_BLOCK_TAG = re.compile(r"<(\s*/?\s*already_captured)", re.IGNORECASE)
+
+#: Conversation label of an incremental prompt, charged against the cap.
+_INCREMENTAL_LABEL = (
+    "Conversation since the last capture (natural-language turns only; "
+    "extract memories only from this part):"
+)
+
+#: Qualifier on an incremental prompt's signals line: the signals are the
+#: whole session's, not only the new turns'. Charged against the cap.
+_INCREMENTAL_SIGNALS_NOTE = " (whole session, including the already-captured part)"
+
+
+def neutralise_block_tags(text: str) -> str:
+    """*text* with any ``already_captured`` tag's ``<`` made inert.
+
+    The replacement is one character for one, so every length the cap
+    arithmetic computed from the raw text still holds.
+    """
+    return _BLOCK_TAG.sub("\u2039\\1", text)
+
+
 def _prior_context_block(prior_context: str | None) -> str:
     """The read-only block of already-judged text; ``""`` when there is none."""
     if prior_context is None:
         return ""
+    body = neutralise_block_tags(prior_context)
     return (
         "Earlier in this session (ALREADY CAPTURED on a previous pass; "
         "read-only context, do NOT extract memories from it):\n"
-        f"<already_captured>\n{prior_context}\n</already_captured>\n\n"
+        f"<already_captured>\n{body}\n</already_captured>\n\n"
+    )
+
+
+def _incremental_overhead(prior_context: str | None) -> int:
+    """Characters an incremental prompt adds beyond a full one's lines."""
+    if prior_context is None:
+        return 0
+    return (
+        len(_prior_context_block(prior_context))
+        + len(_INCREMENTAL_LABEL)
+        + len(_INCREMENTAL_SIGNALS_NOTE)
     )
 
 
 def _salient_budget(
-    digest: SessionDigest, *, salient_chars: int | None, prior_block: str
+    digest: SessionDigest, *, salient_chars: int | None, prior_context: str | None
 ) -> int:
-    """Characters of conversation the prompt carries after its other lines."""
+    """Characters of conversation the prompt carries after its other lines.
+
+    The tool line is charged, and so is everything an incremental prompt adds
+    (the read-only block, its longer conversation label and the signals
+    note); the full prompt's own fixed lines are not, as before.
+    """
     tool_line = _TOOL_LINE_LABEL + render_tool_summary(digest)
     cap = max_salient_chars() if salient_chars is None else salient_chars
-    return max(0, cap - len(tool_line) - len(prior_block))
+    return max(0, cap - len(tool_line) - _incremental_overhead(prior_context))
+
+
+@dataclass(frozen=True)
+class TurnsRead:
+    """How many of a digest's turns a judge prompt showed."""
+
+    #: Turns counted as read, in order from the first.
+    count: int
+    #: ``True`` when the one turn counted did not fit and was cut.
+    truncated: bool = False
 
 
 def turns_read(
@@ -446,29 +498,30 @@ def turns_read(
     *,
     prior_context: str | None = None,
     salient_chars: int | None = None,
-) -> int:
-    """How many of *digest*'s turns the judge prompt shows, at least in part.
+) -> TurnsRead:
+    """How many of *digest*'s turns the judge prompt shows in full.
 
     The prompt keeps the head of the conversation up to the salient budget
-    (:func:`build_distill_messages`), so the turns past it were never read.
-    A turn cut part-way counts as read: counting it unread would show the
-    same turn again on every later pass and, for a first turn longer than
-    the budget, never advance at all.
+    (:func:`build_distill_messages`), so a turn cut by it, and every turn
+    after, is unread and offered again on a later pass. One exception keeps
+    progress moving: when not even the first turn fits, it alone counts as
+    read and is reported ``truncated`` (its tail past the cap is lost).
     """
     budget = _salient_budget(
-        digest,
-        salient_chars=salient_chars,
-        prior_block=_prior_context_block(prior_context),
+        digest, salient_chars=salient_chars, prior_context=prior_context
     )
     offset = 0
     read = 0
     for turn in digest.turns:
-        if offset >= budget:
+        end = offset + len(render_turn(turn))
+        if end > budget:
             break
         read += 1
         # Each turn's line plus the newline that joins it to the next.
-        offset += len(render_turn(turn)) + 1
-    return read
+        offset = end + 1
+    if read == 0 and digest.turns:
+        return TurnsRead(count=1, truncated=True)
+    return TurnsRead(count=read)
 
 
 def build_distill_messages(
@@ -534,18 +587,19 @@ def build_distill_messages(
     tool_line = _TOOL_LINE_LABEL + render_tool_summary(digest)
     prior_block = _prior_context_block(prior_context)
     salient_budget = _salient_budget(
-        digest, salient_chars=salient_chars, prior_block=prior_block
+        digest, salient_chars=salient_chars, prior_context=prior_context
     )
     salient = elide_text(digest.salient_text, salient_budget)
     signals = f"has_error={digest.has_error} has_correction={digest.has_correction}"
-    conversation_label = (
-        "Conversation (natural-language turns only):"
-        if prior_context is None
-        else "Conversation since the last capture (natural-language turns only; "
-        "extract memories only from this part):"
-    )
+    conversation_label = "Conversation (natural-language turns only):"
+    signals_note = ""
+    if prior_context is not None:
+        conversation_label = _INCREMENTAL_LABEL
+        signals_note = _INCREMENTAL_SIGNALS_NOTE
+        # New turns may quote a block tag too; one closing tag must remain.
+        salient = neutralise_block_tags(salient)
     user = (
-        f"Session signals: {signals}\n"
+        f"Session signals{signals_note}: {signals}\n"
         f"{tool_line}\n\n"
         f"{prior_block}"
         f"{conversation_label}\n{salient}\n\n"

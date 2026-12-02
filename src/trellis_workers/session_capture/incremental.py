@@ -19,8 +19,11 @@ the judge reads this time:
 * **incremental** — the session grew: the judge reads the turns after the
   recorded ones, with a bounded tail of the earlier text as read-only context.
 * **too_little_new** — the session grew by less than ``min_new_chars`` of
-  conversation: nothing is judged now and the progress stays where it was, so
-  the next growth is judged together with this one.
+  conversation and its file is still active (written to within
+  :data:`IDLE_JUDGE_AFTER_SECONDS`), or it added no turn at all: nothing is
+  judged now and the progress stays where it was. A short remainder of a
+  session that has gone idle is judged anyway (**incremental**), so the last
+  turns of a finished session are never left unread.
 """
 
 from __future__ import annotations
@@ -48,6 +51,12 @@ DEFAULT_MIN_NEW_CHARS = 500
 #: context, ahead of the new turns. Charged against the same salient cap as the
 #: new turns, so the prompt never grows past what a full judge could send.
 DEFAULT_PRIOR_CONTEXT_CHARS = 1500
+
+#: A session whose file has not been written to for this long is treated as
+#: finished: a remainder shorter than ``min_new_chars`` is judged rather than
+#: held for growth that will not come. Measured from the file's mtime against
+#: the sweep's clock.
+IDLE_JUDGE_AFTER_SECONDS = 12 * 60 * 60
 
 #: ``reason`` of the marker that opens a prior-context tail cut from its head.
 PRIOR_CONTEXT_ELISION_REASON = "prior_context"
@@ -122,8 +131,14 @@ def plan_judge(
     *,
     min_new_chars: int = DEFAULT_MIN_NEW_CHARS,
     prior_context_chars: int = DEFAULT_PRIOR_CONTEXT_CHARS,
+    idle: bool = False,
 ) -> JudgePlan:
-    """Decide what the judge reads of *digest*, given its recorded progress."""
+    """Decide what the judge reads of *digest*, given its recorded progress.
+
+    *idle* says the session's file has not changed for
+    :data:`IDLE_JUDGE_AFTER_SECONDS`; a short remainder is then judged. A
+    session with no turn past the recorded ones is never judged.
+    """
     if progress is None:
         return JudgePlan(JudgeMode.FULL)
     judged = progress.turns
@@ -132,7 +147,8 @@ def plan_judge(
     ):
         return JudgePlan(JudgeMode.RESET)
     new_text = slice_digest(digest, judged).salient_text
-    if len(new_text) < min_new_chars:
+    no_new_turn = judged == len(digest.turns)
+    if no_new_turn or (len(new_text) < min_new_chars and not idle):
         return JudgePlan(JudgeMode.TOO_LITTLE_NEW, start=judged)
     prior = _tail(_salient_before(digest, judged), prior_context_chars)
     return JudgePlan(JudgeMode.INCREMENTAL, start=judged, prior_context=prior)

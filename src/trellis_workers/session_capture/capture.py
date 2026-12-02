@@ -45,8 +45,9 @@ written before a payload key existed.
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -335,6 +336,7 @@ def run_capture(
     judge_completion_tokens: int | None = None,
     min_new_chars: int = incremental.DEFAULT_MIN_NEW_CHARS,
     prior_context_chars: int = incremental.DEFAULT_PRIOR_CONTEXT_CHARS,
+    clock: Callable[[], float] = time.time,
 ) -> CaptureReport:
     """Run one capture sweep and return its :class:`CaptureReport`.
 
@@ -349,7 +351,9 @@ def run_capture(
     A session judged on an earlier sweep has only the turns added since judged,
     with at most ``prior_context_chars`` of the earlier text as read-only
     context, and is skipped while it has grown by less than ``min_new_chars``
-    (see :mod:`~trellis_workers.session_capture.incremental`).
+    and its file was written to within
+    :data:`~trellis_workers.session_capture.incremental.IDLE_JUDGE_AFTER_SECONDS`
+    of ``clock()`` (see :mod:`~trellis_workers.session_capture.incremental`).
     """
     if checkpoint_every < 1:
         msg = f"checkpoint_every must be at least 1, got {checkpoint_every}"
@@ -444,23 +448,31 @@ def run_capture(
                 dry_run=dry_run,
                 min_new_chars=min_new_chars,
                 prior_context_chars=prior_context_chars,
+                now=clock(),
             )
             if plan is None:
                 continue
-            survivors = _capture_session(
-                registry,
-                incremental.slice_digest(digest, plan.start),
-                report=report,
-                discards=session_discards,
-                llm_client=llm_client,
-                source_system=source_system,
-                id_prefix=id_prefix,
-                reconcile_enabled=reconcile_enabled,
-                dry_run=dry_run,
-                hidden_doc_ids=writes.flushed_doc_ids,
-                judge_system_prompt=judge_system_prompt,
-                judge_completion_tokens=judge_completion_tokens,
-                prior_context=plan.prior_context,
+            # The malformed count is read before the judge runs (left to right).
+            malformed_before, survivors = (
+                report.sessions_judge_malformed,
+                (
+                    _capture_session(
+                        registry,
+                        incremental.slice_digest(digest, plan.start),
+                        report=report,
+                        discards=session_discards,
+                        llm_client=llm_client,
+                        source_system=source_system,
+                        id_prefix=id_prefix,
+                        reconcile_enabled=reconcile_enabled,
+                        dry_run=dry_run,
+                        hidden_doc_ids=writes.flushed_doc_ids,
+                        judge_system_prompt=judge_system_prompt,
+                        judge_completion_tokens=judge_completion_tokens,
+                        prior_context=plan.prior_context,
+                        retry_malformed=plan.mode is not JudgeMode.FULL,
+                    )
+                ),
             )
             if survivors is None:
                 # Judge unavailable — leave un-watermarked so a later run
@@ -487,7 +499,7 @@ def run_capture(
                 session_records,
                 survivors,
                 session_discards,
-                _judged_progress(report, digest, plan),
+                _judged_progress(report, digest, plan, malformed_before),
             )
         )
         if not dry_run and len(pending) >= checkpoint_every:
@@ -530,23 +542,32 @@ def _plan_judge(
     dry_run: bool,
     min_new_chars: int,
     prior_context_chars: int,
+    now: float,
 ) -> incremental.JudgePlan | None:
     """What the judge reads of *digest*; ``None`` when it reads nothing now.
 
-    ``None`` is a session judged before that grew too little to be worth a
-    call. It is counted and its cursor moves, but its progress does not, so
-    the next growth is judged together with this one.
+    ``None`` is a session judged before that added no turn, or grew too
+    little to be worth a call while its file is still active. Its progress
+    does not move. With no new turn its cursor moves (there is nothing to
+    judge until it changes); with a short new remainder the cursor stays, so
+    the next sweep plans it again and judges it once it grows or goes idle.
     """
+    idle = (
+        pre_read_stat is not None
+        and now - pre_read_stat.st_mtime >= incremental.IDLE_JUDGE_AFTER_SECONDS
+    )
     plan = incremental.plan_judge(
         digest,
         watermark.progress(path),
         min_new_chars=min_new_chars,
         prior_context_chars=prior_context_chars,
+        idle=idle,
     )
     if plan.mode is not JudgeMode.TOO_LITTLE_NEW:
         return plan
     report.sessions_skipped_little_new += 1
-    if not dry_run and pre_read_stat is not None:
+    no_new_turn = plan.start >= len(digest.turns)
+    if no_new_turn and not dry_run and pre_read_stat is not None:
         watermark.record(path, stat=pre_read_stat)
     return None
 
@@ -555,13 +576,20 @@ def _judged_progress(
     report: CaptureReport,
     digest: SessionDigest,
     plan: incremental.JudgePlan,
+    malformed_before: int,
 ) -> JudgeProgress | None:
     """Count a judged session's mode and say how far the judge has now read it.
+
+    ``None`` (progress untouched) when the judge's reply did not parse,
+    i.e. ``sessions_judge_malformed`` rose past *malformed_before*: a reply
+    that could not be read is not a reading of the turns.
 
     The progress is recorded with the cursor at the checkpoint, after the
     session's memories are written, so a crash before then re-judges rather
     than loses.
     """
+    if report.sessions_judge_malformed > malformed_before:
+        return None
     if plan.mode is JudgeMode.INCREMENTAL:
         report.sessions_judged_incremental += 1
     elif plan.mode is JudgeMode.RESET:
@@ -570,7 +598,9 @@ def _judged_progress(
         incremental.slice_digest(digest, plan.start),
         prior_context=plan.prior_context,
     )
-    return incremental.progress_after(digest, plan, read)
+    if read.truncated:
+        report.turns_truncated += 1
+    return incremental.progress_after(digest, plan, read.count)
 
 
 def _record_pack_join(
@@ -1073,8 +1103,15 @@ def _capture_session(
     judge_system_prompt: str | None = None,
     judge_completion_tokens: int | None = None,
     prior_context: str | None = None,
+    retry_malformed: bool = False,
 ) -> list[CandidateMemory] | None:
     """Distil, gate, and reconcile one session; ``None`` if the judge is down.
+
+    With ``retry_malformed`` (a session judged on an earlier sweep), a reply
+    that does not parse also returns ``None``: counted as malformed, nothing
+    read, so neither progress nor cursor moves and the next sweep asks again.
+    A never-judged session keeps the long-standing posture: watermarked, and
+    (see :func:`_judged_progress`) no progress recorded.
 
     ``dry_run`` reaches ``adjudicate`` so the verdict events are withheld too
     (#408). It is a required keyword the whole way down: the parameter was
@@ -1122,6 +1159,8 @@ def _capture_session(
             session_id=digest.session_id,
             parse_error=distill_result.parse_error,
         )
+        if retry_malformed:
+            return None
 
     report.sessions_triggered += 1
     candidates = list(distill_result.candidates)
