@@ -191,7 +191,9 @@ def _run(
     out: Path,
     *extra: str,
 ) -> dict[str, str]:
-    transcripts, arms, gold = _fixture(tmp_path) if not out.exists() else _paths(tmp_path)
+    transcripts, arms, gold = (
+        _fixture(tmp_path) if not out.exists() else _paths(tmp_path)
+    )
     code = worker_main(
         [
             "eval-judge",
@@ -228,8 +230,7 @@ def _assert_golden(name: str, produced: dict[str, str]) -> None:
             (target / file_name).write_text(text, encoding="utf-8")
         pytest.skip(f"regenerated {target}")
     expected = {
-        path.name: path.read_text(encoding="utf-8")
-        for path in sorted(target.iterdir())
+        path.name: path.read_text(encoding="utf-8") for path in sorted(target.iterdir())
     }
     assert sorted(produced) == sorted(expected)
     for file_name, text in expected.items():
@@ -253,3 +254,38 @@ def test_eval_judge_include_ephemeral_matches_the_golden_files(
 ) -> None:
     produced = _run(tmp_path, capsys, tmp_path / "out", "--include-ephemeral")
     _assert_golden("include_ephemeral", produced)
+
+
+def _without_latency(text: str) -> list[dict[str, Any]]:
+    rows = [json.loads(line) for line in text.splitlines() if line]
+    for row in rows:
+        row.pop("latency_s", None)
+    return sorted(rows, key=lambda r: json.dumps(r, sort_keys=True))
+
+
+@pytest.mark.usefixtures("_deterministic")
+def test_concurrent_arms_write_the_same_rows_in_completion_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _transcripts, arms_file, _gold = _fixture(tmp_path)
+    spec = json.loads(arms_file.read_text())
+    for arm in spec["arms"]:
+        arm["concurrency"] = 3
+    arms_file.write_text(json.dumps(spec))
+    out = tmp_path / "out"
+    out.mkdir(mode=0o700)  # so _run reuses the fixture written above
+    produced = _run(tmp_path, capsys, out)
+    expected = GOLDEN_DIR / "first_run"
+    # The concurrency limit is not fingerprinted, and the attempt ids are
+    # drawn on the calling thread in case order, so only row order and the
+    # latencies (wall time on worker threads) may differ.
+    for name in ("calls.jsonl", "candidates.jsonl"):
+        assert _without_latency(produced[name]) == _without_latency(
+            (expected / name).read_text(encoding="utf-8")
+        )
+    report = json.loads(produced["stdout.json"])
+    golden = json.loads((expected / "stdout.json").read_text(encoding="utf-8"))
+    for summary in (*report["arms"].values(), *golden["arms"].values()):
+        summary.pop("mean_latency_s")
+        summary.pop("failed_calls_mean_latency_s")
+    assert report == golden

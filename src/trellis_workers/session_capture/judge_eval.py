@@ -45,12 +45,16 @@ fabrication detector, not a usefulness score. A grounded memory can be
 useless, and a paraphrased evidence line from a good memory reads as
 ungrounded. Evidence shorter than :data:`MIN_EVIDENCE_CHARS` is reported as
 ``evidence_too_short``, neither grounded nor ungrounded.
+
+It is the first stage of :mod:`trellis_workers.model_eval`: the transcript
+directory is its sample builder, :func:`judge_transcript` its runner and
+:func:`write_summaries` its scorer, driven by the shared loop
+(:func:`~trellis_workers.model_eval.runner.run_stage`).
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -72,6 +76,25 @@ from trellis.llm.egress import EgressGate, EgressVerdict, may_reach_route
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
+from trellis_workers.model_eval import files as eval_files
+from trellis_workers.model_eval.contract import (
+    CORE_CALL_COLUMNS,
+    CallResult,
+    CallUsage,
+    EvalArm,
+    EvalCase,
+    EvalConfigError,
+    EvalStage,
+)
+from trellis_workers.model_eval.files import read_jsonl, write_private
+from trellis_workers.model_eval.runner import run_stage
+from trellis_workers.model_eval.summary import (
+    estimated_cost_usd,
+    mean,
+    outcome_counts,
+    rate,
+    usage_totals,
+)
 from trellis_workers.session_capture import distill
 from trellis_workers.session_capture.capture import (
     GATE_SECRET_SCAN,
@@ -177,18 +200,20 @@ PARSE_ERROR_EMPTY_CONTENT = "empty_content: the reply had no content"
 #: a route that is not local.
 _UNREAD_SERVED_LABEL: Sensitivity = "restricted"
 
-_ARM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _NON_WORD_RE = re.compile(r"[^\w]+")
 
+#: Whether a path is in a git work tree; kept here for existing callers.
+inside_git_work_tree = eval_files.inside_git_work_tree
 
-class EvalConfigError(ValueError):
-    """The arm file, gold file or output directory cannot be used."""
 
+class JudgeArm(EvalArm):
+    """One judge configuration to evaluate.
 
-class JudgeArm(TrellisModel):
-    """One judge configuration to evaluate."""
+    ``name``, ``concurrency`` and the optional prices
+    (``input_usd_per_mtok``, ``output_usd_per_mtok``) come from
+    :class:`~trellis_workers.model_eval.contract.EvalArm`.
+    """
 
-    name: str
     model: str
     base_url: str
     #: Name of the environment variable holding the endpoint's key. The key
@@ -211,18 +236,17 @@ class JudgeArm(TrellisModel):
     #: on OpenAI, as adaptive thinking plus ``output_config.effort`` on
     #: Anthropic (see each provider's client docstring). Unset sends neither.
     reasoning_effort: str | None = Field(default=None, min_length=1)
-    #: Optional prices in USD per million prompt / completion tokens. Never
-    #: fingerprinted: they change only the summary's ``estimated_cost_usd``.
-    input_usd_per_mtok: float | None = Field(default=None, ge=0)
-    output_usd_per_mtok: float | None = Field(default=None, ge=0)
 
-    @field_validator("name")
-    @classmethod
-    def _name_is_a_file_name(cls, value: str) -> str:
-        if not _ARM_NAME_RE.match(value):
-            msg = "arm name must be 1-64 chars of letters, digits, '.', '_', '-'"
-            raise ValueError(msg)
-        return value
+    def fingerprint_fields(self) -> dict[str, Any]:
+        """:data:`_FINGERPRINT_FIELDS`, plus the newer fields when not default.
+
+        Never the key's variable name, the prices or the concurrency limit.
+        """
+        fields = {name: getattr(self, name) for name in _FINGERPRINT_FIELDS}
+        for name, default in _FINGERPRINT_FIELDS_IF_SET.items():
+            if getattr(self, name) != default:
+                fields[name] = getattr(self, name)
+        return fields
 
     @field_validator("prompt_variant")
     @classmethod
@@ -297,12 +321,6 @@ def load_gold(path: Path) -> dict[str, list[GoldMemory]]:
     return gold
 
 
-def inside_git_work_tree(path: Path) -> bool:
-    """Whether *path* (resolved) is in, or is, a git work tree."""
-    resolved = path.resolve()
-    return any(path_is_present(p / ".git") for p in (resolved, *resolved.parents))
-
-
 # ---------------------------------------------------------------------------
 # Deterministic text checks
 # ---------------------------------------------------------------------------
@@ -356,12 +374,7 @@ def quote_in(quote: str, text: str) -> bool | None:
 
 def arm_fingerprint(arm: JudgeArm) -> str:
     """A digest of the arm fields a call depends on, never its key's variable."""
-    fields = {name: getattr(arm, name) for name in _FINGERPRINT_FIELDS}
-    for name, default in _FINGERPRINT_FIELDS_IF_SET.items():
-        if getattr(arm, name) != default:
-            fields[name] = getattr(arm, name)
-    blob = json.dumps(fields, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()[:16]
+    return arm.fingerprint()
 
 
 # ---------------------------------------------------------------------------
@@ -502,14 +515,16 @@ def judge_transcript(
     local: bool,
     timeout: float,
     stores: StoreRegistry | None = None,
+    attempt_id: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run one arm's judge and the production gates on one transcript.
 
     Returns the call row and the candidate rows, which share one
     ``attempt_id``. Nothing is written anywhere. *stores* selects the
-    ``labels`` egress rule; ``None`` is the ``strict`` rule.
+    ``labels`` egress rule; ``None`` is the ``strict`` rule. *attempt_id*
+    is the shared loop's; a fresh one is drawn when it is not given.
     """
-    call = _call_row(transcript_id, arm)
+    call = _call_row(transcript_id, arm, attempt_id)
     call["egress_rule"] = EGRESS_RULE_STRICT if stores is None else EGRESS_RULE_LABELS
     if digest.is_empty:
         call["outcome"] = OUTCOME_SKIPPED_EMPTY
@@ -600,12 +615,14 @@ def judge_transcript(
     return call, rows
 
 
-def _call_row(transcript_id: str, arm: JudgeArm) -> dict[str, Any]:
-    """A call row with every field present and a fresh ``attempt_id``."""
+def _call_row(
+    transcript_id: str, arm: JudgeArm, attempt_id: str | None = None
+) -> dict[str, Any]:
+    """A call row with every field present; a fresh ``attempt_id`` if none given."""
     return {
         "transcript_id": transcript_id,
         "arm": arm.name,
-        "attempt_id": uuid.uuid4().hex,
+        "attempt_id": uuid.uuid4().hex if attempt_id is None else attempt_id,
         "arm_fingerprint": arm_fingerprint(arm),
         "model": arm.model,
         "outcome": None,
@@ -626,60 +643,6 @@ def _call_row(transcript_id: str, arm: JudgeArm) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path_is_present(path):
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            # A line torn by an interrupted run; the call it belonged to has
-            # no call row yet, so it is re-run.
-            logger.warning("judge_eval_torn_row_skipped", file=path.name)
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
-def _open_private(path: Path, flags: int) -> int:
-    """``os.open``, creating *path* 0600 and tightening an existing file to it."""
-    fd = os.open(path, flags | os.O_CREAT, 0o600)
-    os.fchmod(fd, 0o600)
-    return fd
-
-
-def _write_private(path: Path, text: str) -> None:
-    """Replace *path*'s content with *text*, creating it 0600."""
-    fd = _open_private(path, os.O_WRONLY | os.O_TRUNC)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
-
-
-def _ends_torn(path: Path) -> bool:
-    """Whether *path* is non-empty and its last byte is not a newline."""
-    if not path_is_present(path) or path.stat().st_size == 0:
-        return False
-    with path.open("rb") as handle:
-        handle.seek(-1, os.SEEK_END)
-        return handle.read(1) != b"\n"
-
-
-def _append_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
-    # A line torn by an interrupted run must not swallow the next row.
-    torn = _ends_torn(path)
-    fd = _open_private(path, os.O_WRONLY | os.O_APPEND)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        if torn:
-            handle.write("\n")
-        for row in rows:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
-        handle.flush()
 
 
 def _key(row: Mapping[str, Any]) -> tuple[str, str]:
@@ -704,49 +667,126 @@ def _build_client(
     return client
 
 
-def _refuse_changed_arms(
-    recorded: Iterable[Mapping[str, Any]], arms: list[JudgeArm]
-) -> None:
-    """Refuse to resume onto call rows made under a different arm config."""
-    current = {arm.name: arm_fingerprint(arm) for arm in arms}
-    changed = sorted(
-        {
-            str(row.get("arm"))
-            for row in recorded
-            if str(row.get("arm")) in current
-            and row.get("arm_fingerprint") != current[str(row.get("arm"))]
-        }
-    )
-    if changed:
-        names = ", ".join(repr(name) for name in changed)
-        msg = (
-            f"arm {names} was recorded in this output directory with a different "
-            "config (model, base_url, local, salient_chars, context_tokens, "
-            "prompt_variant, max_tokens, provider or reasoning_effort); use a "
-            "new arm name or a new output "
-            "directory"
+#: What the changed-arm refusal says the fingerprint covers.
+_FINGERPRINT_HINT = (
+    " (model, base_url, local, salient_chars, context_tokens, prompt_variant, "
+    "max_tokens, provider or reasoning_effort)"
+)
+
+#: Call-row keys the shared loop writes itself: the core columns, the case key
+#: and the two run settings.
+_LOOP_COLUMNS = frozenset(
+    {*CORE_CALL_COLUMNS, "transcript_id", "egress_rule", "include_ephemeral"}
+)
+
+#: What :meth:`CaptureJudgeRunner.prepare` returns for a transcript from a
+#: throwaway project directory: never parsed, never sent.
+_EPHEMERAL = object()
+
+
+class TranscriptSamples:
+    """Sample builder: every session under a directory, ids relative to it."""
+
+    def __init__(self, transcripts_dir: Path, max_transcripts: int | None) -> None:
+        self.transcripts_dir = transcripts_dir
+        self._max = max_transcripts
+
+    def cases(self) -> list[EvalCase]:
+        paths = discover_sessions(self.transcripts_dir)
+        if self._max is not None:
+            paths = paths[: self._max]
+        return [
+            EvalCase(path.relative_to(self.transcripts_dir).as_posix(), path)
+            for path in paths
+        ]
+
+
+class CaptureJudgeRunner:
+    """Runner: the production judge and gates on one transcript, one arm."""
+
+    def __init__(
+        self,
+        transcripts_dir: Path,
+        *,
+        build: Callable[[JudgeArm], LLMClient | None],
+        locality: Mapping[str, bool],
+        timeout: float,
+        include_ephemeral: bool,
+        stores: StoreRegistry | None,
+    ) -> None:
+        self._dir = transcripts_dir
+        self._build = build
+        self._locality = locality
+        self._timeout = timeout
+        self._include_ephemeral = include_ephemeral
+        self._stores = stores
+
+    def prepare(self, case: EvalCase) -> Any:
+        path = Path(case.source)
+        if not self._include_ephemeral and is_ephemeral_project(path, self._dir):
+            # The sweep skips these unread; so does the eval, on the record.
+            return _EPHEMERAL
+        return parse_session(path)
+
+    def needs_client(self, prepared: Any) -> bool:
+        return prepared is not _EPHEMERAL and not prepared.is_empty
+
+    def build_client(self, arm: JudgeArm) -> LLMClient:
+        return _build_client(self._build, arm)
+
+    def run(
+        self,
+        arm: JudgeArm,
+        case: EvalCase,
+        prepared: Any,
+        client: Any,
+        *,
+        attempt_id: str,
+    ) -> CallResult:
+        if prepared is _EPHEMERAL:
+            call = _call_row(case.case_id, arm, attempt_id)
+            call["outcome"] = OUTCOME_SKIPPED_EPHEMERAL
+            return _as_result(call, None)
+        call, rows = judge_transcript(
+            prepared,
+            case.case_id,
+            arm,
+            client,
+            local=self._locality[arm.name],
+            timeout=self._timeout,
+            stores=self._stores,
+            attempt_id=attempt_id,
         )
-        raise EvalConfigError(msg)
+        return _as_result(call, rows)
 
 
-def _refuse_changed_settings(
-    recorded: Iterable[Mapping[str, Any]], settings: Mapping[str, Any]
-) -> None:
-    """Refuse to resume onto call rows made under different run settings.
+def _as_result(
+    call: Mapping[str, Any], rows: list[dict[str, Any]] | None
+) -> CallResult:
+    """A :func:`judge_transcript` call row as the shared loop's result."""
+    return CallResult(
+        outcome=str(call["outcome"]),
+        usage=CallUsage(
+            prompt_tokens=call["prompt_tokens"],
+            completion_tokens=call["completion_tokens"],
+            reasoning_tokens=call["reasoning_tokens"],
+            latency_s=call["latency_s"],
+        ),
+        columns={k: v for k, v in call.items() if k not in _LOOP_COLUMNS},
+        rows=rows,
+    )
 
-    A row that does not record a setting (written before it was recorded)
-    neither matches nor conflicts.
-    """
-    for name, current in settings.items():
-        seen = {row.get(name) for row in recorded if row.get(name) is not None}
-        if seen - {current}:
-            prior = ", ".join(sorted(repr(value) for value in seen))
-            msg = (
-                f"run setting {name!r} is {current!r}, but this output directory "
-                f"holds rows recorded with {prior}; use the same setting or a new "
-                "output directory"
-            )
-            raise EvalConfigError(msg)
+
+class CaptureJudgeScorer:
+    """Scorer: :func:`write_summaries`, with the gold file as labels."""
+
+    def score(
+        self,
+        out_dir: Path,
+        arms: Sequence[JudgeArm],
+        labels: Mapping[str, list[GoldMemory]] | None = None,
+    ) -> dict[str, Any]:
+        return write_summaries(out_dir, list(arms), gold=labels)
 
 
 def run_eval(
@@ -770,6 +810,13 @@ def run_eval(
     *stores*, opened by the caller for reads only, selects the ``labels``
     egress rule; ``None`` keeps the ``strict`` one.
 
+    A fresh client per call, never one reused across calls: distill_session
+    runs each call under its own asyncio.run, which closes its loop, and a
+    pooled connection a client kept from the previous call is bound to that
+    closed loop, so every second call would fail as model_error. The first
+    build of an arm is also its validation: a missing key exits 1 before that
+    arm is ever called.
+
     Raises:
         EvalConfigError: the transcript directory is missing, the output
             directory is inside a git work tree, an arm's client cannot be
@@ -783,78 +830,30 @@ def run_eval(
     if not transcripts_dir.is_dir():
         msg = f"transcript directory {transcripts_dir} does not exist"
         raise EvalConfigError(msg)
-    if inside_git_work_tree(out_dir):
-        msg = (
-            f"refusing output directory {out_dir}: it is inside a git work tree, "
-            "and transcripts and distilled memories are private data"
-        )
-        raise EvalConfigError(msg)
-    if not path_is_present(out_dir):
-        out_dir.mkdir(parents=True, mode=0o700)
-    elif not out_dir.is_dir():
-        msg = f"output path {out_dir} is not a directory (or is a dangling link)"
-        raise EvalConfigError(msg)
-    out_dir.chmod(0o700)
-    calls_path = out_dir / CALLS_FILE
-    candidates_path = out_dir / CANDIDATES_FILE
-    recorded = _read_jsonl(calls_path)
-    _refuse_changed_arms(recorded, arms)
     settings: dict[str, Any] = {
         "egress_rule": EGRESS_RULE_STRICT if stores is None else EGRESS_RULE_LABELS,
         "include_ephemeral": include_ephemeral,
     }
-    _refuse_changed_settings(recorded, settings)
-    done = {_key(row) for row in recorded}
-
-    paths = discover_sessions(transcripts_dir)
-    if max_transcripts is not None:
-        paths = paths[:max_transcripts]
-    locality = {arm.name: is_local(arm) for arm in arms}
-
-    for path in paths:
-        transcript_id = path.relative_to(transcripts_dir).as_posix()
-        pending = [arm for arm in arms if (transcript_id, arm.name) not in done]
-        if not pending:
-            continue
-        if not include_ephemeral and is_ephemeral_project(path, transcripts_dir):
-            # The sweep skips these unread; so does the eval, on the record.
-            for arm in pending:
-                call = _call_row(transcript_id, arm)
-                call.update(settings)
-                call["outcome"] = OUTCOME_SKIPPED_EPHEMERAL
-                _append_jsonl(calls_path, [call])
-            continue
-        digest = parse_session(path)
-        for arm in pending:
-            # A fresh client per call, never one reused across calls:
-            # distill_session runs each call under its own asyncio.run, which
-            # closes its loop, and a pooled connection a client kept from the
-            # previous call is bound to that closed loop, so every second call
-            # would fail as model_error. The first build of an arm is also its
-            # validation: a missing key exits 1 before that arm is ever called.
-            client = None if digest.is_empty else _build_client(build, arm)
-            call, rows = judge_transcript(
-                digest,
-                transcript_id,
-                arm,
-                client,
-                local=locality[arm.name],
-                timeout=timeout,
-                stores=stores,
-            )
-            call.update(settings)
-            # Candidates first: the call row is what marks the pair done, and
-            # its attempt_id is what makes these rows count.
-            _append_jsonl(candidates_path, rows)
-            _append_jsonl(calls_path, [call])
-            logger.info(
-                "judge_eval_call",
-                arm=arm.name,
-                outcome=call["outcome"],
-                candidates=call["candidates"],
-            )
-
-    return write_summaries(out_dir, arms, gold=gold)
+    stage = EvalStage(
+        name="judge_eval",
+        builder=TranscriptSamples(transcripts_dir, max_transcripts),
+        runner=CaptureJudgeRunner(
+            transcripts_dir,
+            build=build,
+            locality={arm.name: is_local(arm) for arm in arms},
+            timeout=timeout,
+            include_ephemeral=include_ephemeral,
+            stores=stores,
+        ),
+        scorer=CaptureJudgeScorer(),
+        case_key="transcript_id",
+        calls_file=CALLS_FILE,
+        rows_file=CANDIDATES_FILE,
+        client_scope="per_call",
+        private_data="transcripts and distilled memories",
+        fingerprint_hint=_FINGERPRINT_HINT,
+    )
+    return run_stage(stage, list(arms), out_dir, settings=settings, labels=gold)
 
 
 # ---------------------------------------------------------------------------
@@ -862,12 +861,8 @@ def run_eval(
 # ---------------------------------------------------------------------------
 
 
-def _rate(numerator: int, denominator: int) -> float | None:
-    return None if denominator == 0 else round(numerator / denominator, 4)
-
-
-def _mean(values: Sequence[float]) -> float | None:
-    return round(sum(values) / len(values), 4) if values else None
+_rate = rate
+_mean = mean
 
 
 def _completed(call: Mapping[str, Any]) -> bool:
@@ -929,17 +924,11 @@ def _summarise_arm(
     calls: list[dict[str, Any]],
     candidates: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    outcomes: dict[str, int] = {}
-    for call in calls:
-        label = _outcome_label(call)
-        outcomes[label] = outcomes.get(label, 0) + 1
+    outcomes = outcome_counts(calls, _outcome_label)
     asked = [c for c in calls if c.get("latency_s") is not None]
     latencies = [float(c["latency_s"]) for c in asked if _completed(c)]
     failed_latencies = [float(c["latency_s"]) for c in asked if not _completed(c)]
-    usage = [c for c in calls if c.get("prompt_tokens") is not None]
-    prompt_tokens = sum(int(c["prompt_tokens"]) for c in usage)
-    completion_tokens = sum(int(c.get("completion_tokens") or 0) for c in usage)
-    reasoning = [c for c in calls if c.get("reasoning_tokens") is not None]
+    totals = usage_totals(calls)
     accepted = [c for c in candidates if c.get("accepted")]
     rejected: dict[str, int] = {}
     for row in candidates:
@@ -961,7 +950,7 @@ def _summarise_arm(
         "evidence_check_meaningful": arm.prompt_variant in QUOTE_EVIDENCE_VARIANTS,
         "local": arm.local,
         "transcripts": len(calls),
-        "outcomes": dict(sorted(outcomes.items())),
+        "outcomes": outcomes,
         "judge_calls": len(asked),
         "failures": sum(
             1 for c in calls if c.get("unavailable_reason") == "model_error"
@@ -991,33 +980,16 @@ def _summarise_arm(
         # Completed calls only; a timeout's latency is the timeout, not the judge.
         "mean_latency_s": _mean(latencies),
         "failed_calls_mean_latency_s": _mean(failed_latencies),
-        "calls_reporting_usage": len(usage),
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        # An inclusive share of completion_tokens; null when no call reported it.
-        "reasoning_tokens": (
-            sum(int(c["reasoning_tokens"]) for c in reasoning) if reasoning else None
+        # reasoning_tokens is an inclusive share of completion_tokens; null
+        # when no call reported it.
+        **totals,
+        "estimated_cost_usd": estimated_cost_usd(
+            arm, totals["prompt_tokens"], totals["completion_tokens"]
         ),
-        "calls_reporting_reasoning_tokens": len(reasoning),
-        "estimated_cost_usd": _estimated_cost(arm, prompt_tokens, completion_tokens),
     }
 
 
-def _estimated_cost(
-    arm: JudgeArm, prompt_tokens: int, completion_tokens: int
-) -> float | None:
-    """The arm's token totals at its stated prices; ``None`` unless both are set.
-
-    Prompt and completion tokens only: a provider's cache discounts are not
-    modelled, and reasoning tokens are already inside ``completion_tokens``.
-    """
-    if arm.input_usd_per_mtok is None or arm.output_usd_per_mtok is None:
-        return None
-    cost = (
-        prompt_tokens * arm.input_usd_per_mtok
-        + completion_tokens * arm.output_usd_per_mtok
-    ) / 1_000_000
-    return round(cost, 6)
+_estimated_cost = estimated_cost_usd
 
 
 def _gold_match(
@@ -1075,7 +1047,7 @@ def _gold_block(
         (f"unmatched-candidates-{arm.name}.jsonl", lone_candidates),
         (f"unmatched-gold-{arm.name}.jsonl", lone_gold),
     ):
-        _write_private(
+        write_private(
             out_dir / name,
             "".join(json.dumps(row, sort_keys=True) + "\n" for row in payload),
         )
@@ -1140,12 +1112,12 @@ def write_summaries(
     gold: Mapping[str, list[GoldMemory]] | None = None,
 ) -> dict[str, Any]:
     """Summarise every row on disk, per arm, and write ``summary-<arm>.json``."""
-    calls_by_key = {_key(row): row for row in _read_jsonl(out_dir / CALLS_FILE)}
+    calls_by_key = {_key(row): row for row in read_jsonl(out_dir / CALLS_FILE)}
     # A candidate row counts only if its attempt_id is the one on its pair's
     # call row. Anything else is residue of an interrupted attempt (rows
     # written, call row not), whatever the attempt that replaced it produced.
     latest: dict[tuple[str, str, int], dict[str, Any]] = {}
-    for row in _read_jsonl(out_dir / CANDIDATES_FILE):
+    for row in read_jsonl(out_dir / CANDIDATES_FILE):
         call = calls_by_key.get(_key(row))
         if call is not None and row.get("attempt_id") == call.get("attempt_id"):
             latest[(*_key(row), int(row.get("candidate_index", 0)))] = row
@@ -1160,7 +1132,7 @@ def write_summaries(
         summary = _summarise_arm(arm, calls, candidates)
         if gold is not None:
             summary["gold"] = _gold_block(arm, calls, candidates, gold, out_dir)
-        _write_private(
+        write_private(
             out_dir / f"summary-{arm.name}.json",
             json.dumps(summary, indent=2, sort_keys=True) + "\n",
         )

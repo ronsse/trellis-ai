@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from trellis.llm.types import LLMResponse, TokenUsage
+from trellis_workers.model_eval import runner as eval_runner
 from trellis_workers.session_capture import distill, judge_eval
 from trellis_workers.session_capture.__main__ import main as worker_main
 from trellis_workers.session_capture.judge_eval import (
@@ -469,7 +470,7 @@ def test_candidate_rows_of_a_crashed_attempt_are_not_counted_after_a_rerun(
 ) -> None:
     transcripts, out = _dirs(tmp_path)
     write_transcript(transcripts / "s1.jsonl", _plain("sess-1"))
-    real_append = judge_eval._append_jsonl
+    real_append = eval_runner.append_jsonl
 
     def crash_on_call_row(path: Path, rows: Any) -> None:
         if path.name == judge_eval.CALLS_FILE:
@@ -477,7 +478,7 @@ def test_candidate_rows_of_a_crashed_attempt_are_not_counted_after_a_rerun(
             raise RuntimeError(msg)
         real_append(path, rows)
 
-    monkeypatch.setattr(judge_eval, "_append_jsonl", crash_on_call_row)
+    monkeypatch.setattr(eval_runner, "append_jsonl", crash_on_call_row)
     three = [
         good_candidate(title=f"Distinct lesson number {i} about deploys")
         for i in range(3)
@@ -489,7 +490,7 @@ def test_candidate_rows_of_a_crashed_attempt_are_not_counted_after_a_rerun(
         )
     assert len(_rows(out / judge_eval.CANDIDATES_FILE)) == 3
 
-    monkeypatch.setattr(judge_eval, "_append_jsonl", real_append)
+    monkeypatch.setattr(eval_runner, "append_jsonl", real_append)
     second = UsageClient([candidates_json(good_candidate(evidence=_QUOTE))])
     report = run_eval(
         transcripts, [_arm()], out, client_factory=_factory(second), local_of=_remote

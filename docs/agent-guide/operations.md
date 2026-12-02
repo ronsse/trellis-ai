@@ -6196,6 +6196,8 @@ coverage after the rejoin, and raise `trellis analyze holdout --limit` if it was
 
 ### `trellis-session-capture eval-judge`
 
+The first stage of the shared model-eval harness; to add another stage see [model-eval-stages.md](model-eval-stages.md).
+
 An offline comparison of judge configurations ("arms") on the same transcripts. Each transcript is parsed with the sweep's own `parse_session`, judged with `distill_session` (same prompt builder, same context-window pre-flight, same parser) and passed through the sweep's own candidate gates (`gate_candidate`: secret scan, injection guard, worthiness). It stops there: no `MutationExecutor`, no document, event, vector or watermark write, and no store is opened.
 
 ```bash
