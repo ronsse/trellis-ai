@@ -168,8 +168,8 @@ EGRESS_REASON_PACK_NAMED = "pack_named"
 EGRESS_REASON_LABEL = "label_withheld"
 EGRESS_REASON_UNREADABLE = "unreadable"
 #: ``labels`` rule only: a named pack has no ``PACK_ASSEMBLED`` event in the
-#: opened event log, or a pack line did not parse. Stricter than the sweep,
-#: which skips such a pack.
+#: opened event log (stricter than the sweep, which skips such a pack), or a
+#: pack line did not parse (which the sweep withholds too).
 EGRESS_REASON_PACK_UNRECORDED = "pack_unrecorded"
 EGRESS_REASON_PACK_UNPARSED = "pack_unparsed"
 
@@ -452,13 +452,13 @@ def _labels_withholding_reason(
 ) -> str | None:
     """The ``labels`` rule: the sweep's own check, failing closed.
 
-    Stricter than the sweep in two places. The sweep skips a named pack whose
-    ``PACK_ASSEMBLED`` event the log does not hold, and does not look at pack
-    lines that did not parse; either then reads as permission. Here the
-    opened stores may not be the deployment that served the transcript's
-    packs (an unconfigured registry opens empty stores), so a pack the log
-    does not know withholds the transcript (``pack_unrecorded``), as does any
-    unparsed pack line (``pack_unparsed``), on every arm.
+    Stricter than the sweep in one place: the sweep skips a named pack whose
+    ``PACK_ASSEMBLED`` event the log does not hold, which then reads as
+    permission. Here the opened stores may not be the deployment that served
+    the transcript's packs (an unconfigured registry opens empty stores), so a
+    pack the log does not know withholds the transcript (``pack_unrecorded``)
+    on every arm. An unparsed pack line (``pack_unparsed``) withholds it here
+    as it does in the sweep; it is named before any store is read.
     """
     if digest.pack_ids_unparsed:
         return EGRESS_REASON_PACK_UNPARSED
@@ -495,7 +495,10 @@ def _eval_field_scan(candidate: Any) -> list[str]:
     """Secret classes in the model-authored fields the production scan omits.
 
     Eval only: production scans the rendered memory alone, which carries
-    ``signal`` but not ``memory_type``; both are scanned here.
+    ``signal`` but not ``memory_type``. ``memory_type`` is constrained to
+    :data:`~trellis_workers.session_capture.distill.MEMORY_TYPES` at parse
+    time, so it cannot carry model text; it is scanned here only as a
+    backstop. ``signal`` is the field this scan exists for.
     """
     hits: set[str] = set()
     for value in (candidate.memory_type, candidate.signal):

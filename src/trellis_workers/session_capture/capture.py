@@ -1038,9 +1038,18 @@ def _session_egress_verdict(
     not judged ``internal``. A store that could not answer holds the session
     instead (``UNREADABLE``), un-watermarked and counted like the fault it is.
 
+    A retrieval result whose pack line did not parse
+    (:attr:`~trellis_workers.session_capture.models.SessionDigest.pack_ids_unparsed`)
+    is the same permanent fact as an event with no readable item list: the
+    session was served something nothing can name, so it is withheld (and
+    stamped ``restricted`` on a local route), never read as a session that was
+    served no pack.
+
     A pack whose event the log no longer holds names nothing to read and is
     skipped.
     """
+    if digest.pack_ids_unparsed:
+        return _on_route(egress, EgressVerdict.WITHHELD, "restricted", unreadable=False)
     verdict = EgressVerdict.PERMITTED
     inherited: Sensitivity | None = None
     unreadable = False

@@ -47,7 +47,9 @@ instance are set up here.
    gains one only when its transcript next changes.
 3. **Trigger** deterministically: sessions with errors or user corrections are
    capture-mandatory (failure-bias); clean sessions are sampled ~1-in-N.
-4. **Distil** triggered sessions with the local model. The judge prompt carries
+4. **Distil** triggered sessions with the judge model (the `session_capture`
+   route: the parent `llm:` block, or a tier such as `capture_judge` — see
+   below). The judge prompt carries
    skip discipline: routine operational steps (a clean install, a bare
    listing, a status check that found nothing) are refused at the source, a
    skip is the empty array rather than prose, and the judge records what the
@@ -155,7 +157,9 @@ successful injection's damage to junk, not leakage.
   whose served packs named a document labelled above `internal` is not
   distilled: it is counted as `sessions_skipped_egress_withheld`, not treated
   as a judge outage, and stays un-watermarked so a sweep over a local route
-  distils it. A store that could not answer is `sessions_skipped_egress_unreadable`
+  distils it. A retrieval result whose pack line did not parse counts as served
+  content that cannot be judged: the session is withheld, and on a local route
+  its memories are stamped `restricted`. A store that could not answer is `sessions_skipped_egress_unreadable`
   instead: a warning, a failed run under `TRELLIS_CAPTURE_STRICT`. See
   [Keeping labelled content off a hosted model](operations.md#keeping-labelled-content-off-a-hosted-model).
 - **A memory carries the label of what its session was served.** Whatever the
@@ -192,6 +196,7 @@ always emit the JSON `CaptureReport` on stdout.
 | `TRELLIS_DISTILL_MODEL` | `hermes3:8b` | Model id label recorded in training events. |
 | `TRELLIS_CAPTURE_STRICT` | `1` | When truthy (the default), a sweep that left any session unjudged, in which a session raised, or that kept a session off the route because a store could not be asked whether it may leave the host (`sessions_skipped_egress_unreadable`), exits non-zero. Set `0`/`false`/`no`/`off` to report the counts and exit `0` instead — those sessions stay un-watermarked and are retried next sweep. A sweep with *no* judge at all always fails, strict or not. |
 | `TRELLIS_CAPTURE_MAX_SALIENT_CHARS` | `8000` | Cap on conversation text sent to the judge. **Coupled to the judge endpoint's context window — read the warning below before raising it.** |
+| `TRELLIS_CAPTURE_JUDGE_CONTEXT_TOKENS` | `4096` | The judge endpoint's context window, as declared to the pre-flight check. Trellis cannot read it from the server, so raise it only after raising the server's window. |
 | `TRELLIS_CAPTURE_PROMPT_VARIANT` | *(unset)* | Judge system prompt, by name (`default`, `verbatim_evidence`). Unset sends the production prompt. An unknown name fails the sweep before any session is judged. |
 | `TRELLIS_CAPTURE_COMPLETION_TOKENS` | `1200` | Judge completion budget (`max_tokens`), also reserved out of the declared window by the pre-flight check. A set value that is not a positive integer fails the sweep before any session is judged. |
 | `TRELLIS_ENABLE_RECONCILE_ON_WRITE` | *(unset)* | When truthy, near-duplicate captures are adjudicated (ADD/UPDATE/SUPERSEDE/NOOP) instead of piling up. Off by default. |
@@ -246,14 +251,20 @@ and nothing else was protecting it. To capture more per session:
 
 1. Raise the **server** window first — `OLLAMA_CONTEXT_LENGTH` on the Ollama
    service, or a Modelfile `PARAMETER num_ctx`.
-2. Then raise `TRELLIS_CAPTURE_MAX_SALIENT_CHARS`.
+2. Declare it with `TRELLIS_CAPTURE_JUDGE_CONTEXT_TOKENS`.
+3. Then raise `TRELLIS_CAPTURE_MAX_SALIENT_CHARS`.
 
-If step 1 is skipped or insufficient, `distill_session` detects the shortfall
-from the response's own `usage.prompt_tokens`, logs `distill_prompt_truncated`
-with both counts and the remedy, and treats the session as a judge outage —
-it is left un-watermarked and retried rather than written. Under the default
-strict mode that also makes the sweep exit non-zero, so the misconfiguration
-surfaces instead of quietly filling memory with fiction.
+Before each call, `distill_session` estimates the prompt (about four
+characters a token) plus the completion budget against the declared window.
+A prompt that does not fit is never sent: the sweep logs
+`distill_prompt_exceeds_window` with both counts and the remedy, and treats
+the session as a judge outage (`prompt_too_large`) — it is left
+un-watermarked and retried rather than written. Under the default strict mode
+that also makes the sweep exit non-zero, so the misconfiguration surfaces
+instead of quietly filling memory with fiction. The check is made before the
+call because the response cannot answer it: Ollama's `usage.prompt_tokens`
+counts only newly evaluated tokens. It guards the declared window only, so a
+declared value larger than the server's real one defeats it.
 
 ### Choosing the judge's prompt and completion budget
 

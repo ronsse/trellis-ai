@@ -624,6 +624,12 @@ def _without_nul(value: Any) -> Any:
     return value.replace("\x00", "") if isinstance(value, str) else value
 
 
+#: The two ``memory_type`` values the prompt offers. Anything else the judge
+#: returns is read as ``semantic``, so the stored field never carries model
+#: text that no gate scanned (only the rendered memory is secret-scanned).
+MEMORY_TYPES: frozenset[str] = frozenset({"semantic", "procedural"})
+
+
 def _coerce_candidate(item: Any, session_id: str) -> CandidateMemory | None:
     """Build a candidate from one model item; ``None`` if unusable."""
     if not isinstance(item, dict):
@@ -643,7 +649,7 @@ def _coerce_candidate(item: Any, session_id: str) -> CandidateMemory | None:
     return CandidateMemory(
         title=title.strip(),
         memory=memory.strip(),
-        memory_type=memory_type if isinstance(memory_type, str) else "semantic",
+        memory_type=memory_type if memory_type in MEMORY_TYPES else "semantic",
         signal=signal if isinstance(signal, str) else "unknown",
         evidence=evidence.strip() if isinstance(evidence, str) else "",
         non_derivable=bool(item.get("non_derivable")),

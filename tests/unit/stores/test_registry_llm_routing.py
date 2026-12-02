@@ -172,7 +172,9 @@ class TestMalformedRouting:
 
 
 class TestBuildLog:
-    def test_it_names_the_consumer_and_tier_and_masks_the_key(self, tmp_path, recorder):
+    def test_it_names_the_consumer_and_tier_and_logs_no_key_material(
+        self, tmp_path, recorder
+    ):
         registry = _registry(
             tmp_path,
             {**_PARENT, "tiers": {"deep": _DEEP}, "routes": {"reconcile": "deep"}},
@@ -184,5 +186,5 @@ class TestBuildLog:
         assert built[0]["consumer"] == "reconcile"
         assert built[0]["tier"] == "deep"
         assert built[0]["model"] == "deep"
-        assert built[0]["masked_key"] == "***0002"
-        assert "sk-tier-0002" not in repr(logs)
+        assert "masked_key" not in built[0]
+        assert "0002" not in repr(logs)

@@ -446,7 +446,9 @@ def _pack_records(session_id: str, pack_id: str) -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.parametrize("field", ["signal", "memory_type"])
+# ``memory_type`` is constrained to two values at parse time, so only ``signal``
+# can carry model text into a candidate (``test_distill`` pins the constraint).
+@pytest.mark.parametrize("field", ["signal"])
 def test_a_secret_in_any_model_field_nulls_every_model_string(
     tmp_path: Path, field: str
 ) -> None:

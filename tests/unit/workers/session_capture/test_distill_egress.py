@@ -261,6 +261,26 @@ def test_a_pack_with_no_readable_item_record_is_withheld_and_never_sent(
     assert report.warnings == []
 
 
+#: Header-labelled but not a ULID, so the parser counts it as unparsed.
+_UNPARSABLE_PACK_ID = "not-a-pack-id"
+
+
+def test_a_session_whose_only_pack_line_did_not_parse_is_withheld(
+    tmp_path: Path,
+) -> None:
+    """An unparsed pack line names something served; it is not "no pack"."""
+    registry = _registry(tmp_path)
+    root, judge = tmp_path / "projects", _Recorder()
+    _session(root, _UNPARSABLE_PACK_ID)
+
+    report = _sweep(registry, root, tmp_path / "wm.json", judge)
+
+    assert report.pack_ids_unparsed == 1
+    assert judge.prompts == []
+    assert report.sessions_skipped_egress_withheld == 1
+    assert report.sessions_skipped_egress_unreadable == 0
+
+
 @pytest.mark.parametrize(
     "stored",
     [
