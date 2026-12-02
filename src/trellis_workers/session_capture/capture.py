@@ -77,7 +77,13 @@ from trellis.schemas.classification import (
     sensitivity_rank,
 )
 from trellis.stores.base.event_log import EventType
-from trellis_workers.session_capture import distill, gating, reconcile_pass
+from trellis_workers.session_capture import (
+    distill,
+    gating,
+    incremental,
+    reconcile_pass,
+)
+from trellis_workers.session_capture.incremental import JudgeMode
 from trellis_workers.session_capture.models import (
     CandidateMemory,
     CaptureReport,
@@ -90,7 +96,7 @@ from trellis_workers.session_capture.transcripts import (
     parent_session_id,
     parse_session,
 )
-from trellis_workers.session_capture.watermark import WatermarkStore
+from trellis_workers.session_capture.watermark import JudgeProgress, WatermarkStore
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -99,6 +105,7 @@ if TYPE_CHECKING:
 
     from trellis.ingest_corpus.models import CorpusSyncReport
     from trellis.llm import LLMClient
+    from trellis.llm.types import TokenUsage
     from trellis.schemas.classification import Sensitivity
     from trellis.stores.registry import StoreRegistry
 
@@ -138,6 +145,8 @@ class _PendingSession:
     records: list[SyncRecord]
     survivors: list[CandidateMemory]
     discards: list[CandidateMemory]
+    #: How far the judge has now read the session; recorded with its cursor.
+    progress: JudgeProgress | None = None
 
 
 @dataclass
@@ -324,6 +333,8 @@ def run_capture(
     checkpoint_every: int = DEFAULT_CHECKPOINT_EVERY,
     judge_system_prompt: str | None = None,
     judge_completion_tokens: int | None = None,
+    min_new_chars: int = incremental.DEFAULT_MIN_NEW_CHARS,
+    prior_context_chars: int = incremental.DEFAULT_PRIOR_CONTEXT_CHARS,
 ) -> CaptureReport:
     """Run one capture sweep and return its :class:`CaptureReport`.
 
@@ -334,6 +345,11 @@ def run_capture(
     ``system_prompt`` / ``max_tokens``; ``None`` is the production prompt and
     the default completion budget. A dry run writes nothing durable, so it has one
     pass at the end whatever this is.
+
+    A session judged on an earlier sweep has only the turns added since judged,
+    with at most ``prior_context_chars`` of the earlier text as read-only
+    context, and is skipped while it has grown by less than ``min_new_chars``
+    (see :mod:`~trellis_workers.session_capture.incremental`).
     """
     if checkpoint_every < 1:
         msg = f"checkpoint_every must be at least 1, got {checkpoint_every}"
@@ -417,9 +433,23 @@ def run_capture(
                     watermark.record(path, stat=pre_read_stat)
                 continue
 
+            # Judge only what the judge has not read: a session that grew
+            # since an earlier sweep is judged from where that sweep stopped.
+            plan = _plan_judge(
+                digest,
+                path,
+                watermark,
+                report,
+                pre_read_stat=pre_read_stat,
+                dry_run=dry_run,
+                min_new_chars=min_new_chars,
+                prior_context_chars=prior_context_chars,
+            )
+            if plan is None:
+                continue
             survivors = _capture_session(
                 registry,
-                digest,
+                incremental.slice_digest(digest, plan.start),
                 report=report,
                 discards=session_discards,
                 llm_client=llm_client,
@@ -430,6 +460,7 @@ def run_capture(
                 hidden_doc_ids=writes.flushed_doc_ids,
                 judge_system_prompt=judge_system_prompt,
                 judge_completion_tokens=judge_completion_tokens,
+                prior_context=plan.prior_context,
             )
             if survivors is None:
                 # Judge unavailable — leave un-watermarked so a later run
@@ -451,7 +482,12 @@ def run_capture(
 
         pending.append(
             _PendingSession(
-                path, pre_read_stat, session_records, survivors, session_discards
+                path,
+                pre_read_stat,
+                session_records,
+                survivors,
+                session_discards,
+                _judged_progress(report, digest, plan),
             )
         )
         if not dry_run and len(pending) >= checkpoint_every:
@@ -482,6 +518,59 @@ def run_capture(
     _emit_sweep_completed(registry, report, source_system=source_system)
     logger.info("capture_sweep_complete", **report.to_payload())
     return report
+
+
+def _plan_judge(
+    digest: SessionDigest,
+    path: Path,
+    watermark: WatermarkStore,
+    report: CaptureReport,
+    *,
+    pre_read_stat: os.stat_result | None,
+    dry_run: bool,
+    min_new_chars: int,
+    prior_context_chars: int,
+) -> incremental.JudgePlan | None:
+    """What the judge reads of *digest*; ``None`` when it reads nothing now.
+
+    ``None`` is a session judged before that grew too little to be worth a
+    call. It is counted and its cursor moves, but its progress does not, so
+    the next growth is judged together with this one.
+    """
+    plan = incremental.plan_judge(
+        digest,
+        watermark.progress(path),
+        min_new_chars=min_new_chars,
+        prior_context_chars=prior_context_chars,
+    )
+    if plan.mode is not JudgeMode.TOO_LITTLE_NEW:
+        return plan
+    report.sessions_skipped_little_new += 1
+    if not dry_run and pre_read_stat is not None:
+        watermark.record(path, stat=pre_read_stat)
+    return None
+
+
+def _judged_progress(
+    report: CaptureReport,
+    digest: SessionDigest,
+    plan: incremental.JudgePlan,
+) -> JudgeProgress | None:
+    """Count a judged session's mode and say how far the judge has now read it.
+
+    The progress is recorded with the cursor at the checkpoint, after the
+    session's memories are written, so a crash before then re-judges rather
+    than loses.
+    """
+    if plan.mode is JudgeMode.INCREMENTAL:
+        report.sessions_judged_incremental += 1
+    elif plan.mode is JudgeMode.RESET:
+        report.sessions_judge_reset += 1
+    read = distill.turns_read(
+        incremental.slice_digest(digest, plan.start),
+        prior_context=plan.prior_context,
+    )
+    return incremental.progress_after(digest, plan, read)
 
 
 def _record_pack_join(
@@ -983,6 +1072,7 @@ def _capture_session(
     hidden_doc_ids: AbstractSet[str] = frozenset(),
     judge_system_prompt: str | None = None,
     judge_completion_tokens: int | None = None,
+    prior_context: str | None = None,
 ) -> list[CandidateMemory] | None:
     """Distil, gate, and reconcile one session; ``None`` if the judge is down.
 
@@ -1016,7 +1106,9 @@ def _capture_session(
         digest,
         system_prompt=judge_system_prompt,
         max_tokens=judge_completion_tokens,
+        prior_context=prior_context,
     )
+    _add_judge_usage(report, distill_result.usage)
     if distill_result.outcome is distill.DistillOutcome.UNAVAILABLE:
         report.sessions_judge_unavailable += 1
         report.warnings.append(
@@ -1063,6 +1155,19 @@ def _capture_session(
     for candidate in survivors:
         candidate.reconciliation = MARKER_PENDING
     return survivors
+
+
+def _add_judge_usage(report: CaptureReport, usage: TokenUsage | None) -> None:
+    """Sum one distillation call's reported token usage into the report."""
+    if usage is None:
+        return
+    report.judge_calls_with_usage += 1
+    report.judge_input_tokens += usage.prompt_tokens
+    report.judge_output_tokens += usage.completion_tokens
+    if usage.reasoning_tokens is not None:
+        report.judge_reasoning_tokens = (
+            report.judge_reasoning_tokens or 0
+        ) + usage.reasoning_tokens
 
 
 def _write_records(
@@ -1327,7 +1432,7 @@ def _advance(
             fail(session, exc)
     for session in complete:
         if id(session) not in errored and session.stat is not None:
-            watermark.record(session.path, stat=session.stat)
+            watermark.record(session.path, stat=session.stat, progress=session.progress)
     watermark.save()
 
 

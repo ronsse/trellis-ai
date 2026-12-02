@@ -67,6 +67,41 @@ instance are set up here.
    `MEMORY_STORED`. Each written memory emits a leak-safe
    `MEMORY_OP_JUDGED` (`distillation`) training-pair event.
 
+**A continued session is judged only for what it added.** The watermark's
+cursor also records how many turns the judge has read of each session and a
+fingerprint of them. When a session judged before has grown, the judge reads
+only the turns after that point, behind a bounded tail (1,500 characters) of
+the earlier conversation shown as read-only context it must not extract from
+(`sessions_judged_incremental`). Before this, a grown file was re-judged from
+its first turn: the salient-text cap keeps the head, so the judge re-read the
+opening it had already distilled, re-wrote the same facts in new words (which
+content-hash deduplication cannot catch) and never reached the new material.
+The rules:
+
+- A session never judged, or one whose cursor predates this progress record,
+  is judged in full exactly as before.
+- A transcript that shrank, or whose judged turns no longer match (compaction
+  rewrote it), is judged in full and counted as `sessions_judge_reset`; it is
+  never skipped.
+- Growth of less than 500 characters of conversation is not judged; the
+  session is counted as `sessions_skipped_little_new`, its cursor moves and its
+  progress stays, so the material is judged with the next growth.
+- Progress counts only the turns the judge actually saw under the cap, and it
+  is saved with the cursor after the session's memories are written, so a
+  crash re-judges the new material rather than losing it.
+
+No migration is needed: the progress keys are added to the existing version-1
+watermark file and older readers ignore them. On the first sweep after an
+upgrade an unchanged session is still skipped; a changed one is judged in full
+once more, as before, and gains a progress record.
+
+**Run cost.** The sweep summary and the `capture.sweep_completed` event carry
+`judge_input_tokens`, `judge_output_tokens`, `judge_reasoning_tokens` (`null`
+when no call reported reasoning) and `judge_calls_with_usage` (calls whose
+client reported usage; a local route may report none). The sweep knows no
+price for its route, so it records tokens only and estimates no cost. The
+optional reconcile judge's calls are not included.
+
 Two idempotency layers make re-runs safe: the watermark skips unchanged files,
 and the content-derived `doc_id` makes `sync_records` skip an identical memory
 even if a file is re-parsed after a watermark reset.

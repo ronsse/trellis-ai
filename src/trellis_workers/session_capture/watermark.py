@@ -10,6 +10,14 @@ This is the first of two idempotency layers: the watermark skips unchanged
 *files*; :func:`~trellis.ingest_corpus.sync.sync_records`' content-hash
 short-circuit skips unchanged *memories* when a file is re-processed anyway
 (e.g. after a watermark reset).
+
+A cursor can also carry the session's **judge progress**
+(:class:`JudgeProgress`): how many of the session's turns the distillation
+judge has already read, and a fingerprint of those turns. The ``(mtime,
+size)`` pair alone says only that a file changed, so a session that grew was
+judged again from its first turn; the progress lets the sweep judge only what
+was added. A cursor written before progress existed simply has none, which
+reads as "never judged".
 """
 
 from __future__ import annotations
@@ -17,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +33,31 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
+_PROGRESS_TURNS = "judged_turns"
+_PROGRESS_FINGERPRINT = "judged_fingerprint"
+
+
+@dataclass(frozen=True)
+class JudgeProgress:
+    """How far the distillation judge has read one session.
+
+    ``turns`` is the number of leading turns (of the resolved thread) the
+    judge has read; ``fingerprint`` is
+    :func:`~trellis_workers.session_capture.incremental.turns_fingerprint` of
+    exactly those turns, so a transcript rewritten under the same name reads
+    as a different session rather than as one that grew.
+    """
+
+    turns: int
+    fingerprint: str
+
 
 class WatermarkStore:
-    """A JSON-backed ``{path: {mtime, size}}`` cursor over transcript files."""
+    """A JSON-backed ``{path: {mtime, size[, judge progress]}}`` cursor."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._cursors: dict[str, dict[str, float]] = {}
+        self._cursors: dict[str, dict[str, Any]] = {}
         self._dirty = False
         self._load()
 
@@ -65,7 +92,34 @@ class WatermarkStore:
             cursor.get("size") == stat.st_size and cursor.get("mtime") == stat.st_mtime
         )
 
-    def record(self, file_path: Path, stat: os.stat_result | None = None) -> None:
+    def progress(self, file_path: Path) -> JudgeProgress | None:
+        """The judge progress recorded for *file_path*; ``None`` if never judged.
+
+        A malformed entry reads as ``None`` too, which falls back to a full
+        judge: re-reading costs a judge call, skipping would lose material.
+        """
+        cursor = self._cursors.get(str(file_path))
+        if cursor is None:
+            return None
+        turns = cursor.get(_PROGRESS_TURNS)
+        fingerprint = cursor.get(_PROGRESS_FINGERPRINT)
+        if (
+            isinstance(turns, bool)
+            or not isinstance(turns, int)
+            or turns < 1
+            or not isinstance(fingerprint, str)
+            or not fingerprint
+        ):
+            return None
+        return JudgeProgress(turns=turns, fingerprint=fingerprint)
+
+    def record(
+        self,
+        file_path: Path,
+        stat: os.stat_result | None = None,
+        *,
+        progress: JudgeProgress | None = None,
+    ) -> None:
         """Stamp *file_path*'s ``(mtime, size)`` into the cursor.
 
         Callers that read the file MUST pass a ``stat`` taken **before**
@@ -77,16 +131,27 @@ class WatermarkStore:
 
         The fresh-stat fallback (``stat=None``) is only for callers that do
         not read the file between the watermark check and the record.
+
+        ``progress`` replaces the session's judge progress; ``None`` keeps
+        whatever progress the cursor already had, so a session that was not
+        judged this sweep (sampled out, too little new material) does not
+        forget how far an earlier sweep read it.
         """
         if stat is None:
             try:
                 stat = file_path.stat()
             except OSError:
                 return
-        self._cursors[str(file_path)] = {
-            "size": stat.st_size,
-            "mtime": stat.st_mtime,
-        }
+        key = str(file_path)
+        cursor: dict[str, Any] = {"size": stat.st_size, "mtime": stat.st_mtime}
+        previous = self._cursors.get(key, {})
+        if progress is not None:
+            cursor[_PROGRESS_TURNS] = progress.turns
+            cursor[_PROGRESS_FINGERPRINT] = progress.fingerprint
+        elif _PROGRESS_TURNS in previous and _PROGRESS_FINGERPRINT in previous:
+            cursor[_PROGRESS_TURNS] = previous[_PROGRESS_TURNS]
+            cursor[_PROGRESS_FINGERPRINT] = previous[_PROGRESS_FINGERPRINT]
+        self._cursors[key] = cursor
         self._dirty = True
 
     def save(self) -> None:

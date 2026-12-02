@@ -80,6 +80,12 @@ class Turn:
     sidechain: bool = False
 
 
+def render_turn(turn: Turn) -> str:
+    """One turn as the distiller's conversation shows it: ``ROLE: text``."""
+    label = ROLE_USER.upper() if turn.role == ROLE_USER else ROLE_ASSISTANT.upper()
+    return f"{label}: {turn.text}"
+
+
 @dataclass
 class SessionDigest:
     """A secret-free structured view of one transcript file.
@@ -369,11 +375,7 @@ class SessionDigest:
         keeps a head and a tail, so interleaved order is what lets a
         surviving window contain both a request and its answer.
         """
-        return "\n".join(
-            f"{ROLE_USER.upper() if t.role == ROLE_USER else ROLE_ASSISTANT.upper()}:"
-            f" {t.text}"
-            for t in self.turns
-        )
+        return "\n".join(render_turn(t) for t in self.turns)
 
 
 @dataclass
@@ -475,6 +477,28 @@ class CaptureReport:
     #: ``memories_written`` therefore cannot answer "did this session produce
     #: anything at all".
     sessions_with_memory: int = 0
+    #: Sessions judged before whose judge read only the turns added since
+    #: (:mod:`~trellis_workers.session_capture.incremental`), counted only
+    #: when the judge answered this sweep; a session whose judge call failed
+    #: is not counted and stays un-watermarked.
+    sessions_judged_incremental: int = 0
+    #: Sessions judged before whose recorded turns no longer match the
+    #: transcript (it shrank, or was rewritten), so they were judged in full.
+    sessions_judge_reset: int = 0
+    #: Sessions judged before that grew by less conversation than is worth a
+    #: judge call. Watermarked with their progress unchanged, so the material
+    #: is judged once the session grows further. Not a sampling decision and
+    #: not folded into ``sessions_sampled_out``.
+    sessions_skipped_little_new: int = 0
+    #: Distillation judge calls that reported token usage, and the sums of
+    #: what they reported. Reconcile judge calls are not included. No price
+    #: is known to the sweep, so no cost is estimated; tokens are the cost.
+    judge_calls_with_usage: int = 0
+    judge_input_tokens: int = 0
+    judge_output_tokens: int = 0
+    #: An inclusive share of :attr:`judge_output_tokens`; ``None`` when no
+    #: call reported it (a provider that does not report reasoning).
+    judge_reasoning_tokens: int | None = None
     malformed_lines: int = 0
     #: Sessions whose pack join — the ``CAPTURE_SESSION_PACKS`` event naming
     #: the packs a session was served — this sweep wrote, an empty one
@@ -590,6 +614,13 @@ class CaptureReport:
             "sessions_judge_malformed": self.sessions_judge_malformed,
             "sessions_errored": self.sessions_errored,
             "sessions_with_memory": self.sessions_with_memory,
+            "sessions_judged_incremental": self.sessions_judged_incremental,
+            "sessions_judge_reset": self.sessions_judge_reset,
+            "sessions_skipped_little_new": self.sessions_skipped_little_new,
+            "judge_calls_with_usage": self.judge_calls_with_usage,
+            "judge_input_tokens": self.judge_input_tokens,
+            "judge_output_tokens": self.judge_output_tokens,
+            "judge_reasoning_tokens": self.judge_reasoning_tokens,
             "malformed_lines": self.malformed_lines,
             "pack_joins_recorded": self.pack_joins_recorded,
             "pack_joins_unchanged": self.pack_joins_unchanged,
