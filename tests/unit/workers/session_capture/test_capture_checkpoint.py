@@ -869,7 +869,7 @@ class TestSupersessionIsRepaired:
     def test_a_repair_that_is_already_applied_changes_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        registry, root, wm, paths = self._setup(tmp_path, monkeypatch)
+        registry, root, wm, _paths = self._setup(tmp_path, monkeypatch)
         run_capture(
             registry,
             transcripts_root=root,
@@ -881,9 +881,9 @@ class TestSupersessionIsRepaired:
         before = registry.knowledge.document_store.get(self._OLD)
         assert _superseded_by(registry, self._OLD) is not None
 
-        # Re-judge both sessions: every candidate is an exact duplicate.
-        for path in paths:
-            path.touch()
+        # Re-judge both sessions in full (a watermark reset; a touch alone is
+        # no new material and is no longer judged): every candidate is an
+        # exact duplicate.
         calls: list[tuple] = []
         real = reconcile_pass.mark_document_superseded
 
@@ -895,7 +895,7 @@ class TestSupersessionIsRepaired:
         second = run_capture(
             registry,
             transcripts_root=root,
-            watermark_path=wm,
+            watermark_path=wm.with_name("wm-reset.json"),
             llm_client=FakeLLMClient(
                 [candidates_json(good_candidate()), candidates_json(_OTHER)]
             ),

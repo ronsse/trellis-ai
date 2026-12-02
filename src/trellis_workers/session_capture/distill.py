@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -51,7 +52,11 @@ from trellis.schemas.memory_op import (
     JudgedOpType,
     SubjectRef,
 )
-from trellis_workers.session_capture.models import CandidateMemory, SessionDigest
+from trellis_workers.session_capture.models import (
+    CandidateMemory,
+    SessionDigest,
+    render_turn,
+)
 
 if TYPE_CHECKING:
     from trellis.llm import LLMClient
@@ -254,7 +259,7 @@ class DistillResult:
     parse_error: str | None = None
     unavailable_reason: str | None = None
     #: Token usage the endpoint reported for the call, when it reported any.
-    #: Read by the offline judge eval only; the sweep ignores it.
+    #: Read by the offline judge eval and summed into the sweep's report.
     usage: TokenUsage | None = None
     #: Whether the reply had no content (empty or whitespace); ``None`` when no
     #: reply was parsed. Read by the offline judge eval only, and left out of
@@ -417,11 +422,114 @@ def render_tool_summary(digest: SessionDigest, *, max_chars: int | None = None) 
     return rendered[:budget] if len(rendered) > budget else rendered
 
 
+#: An ``<already_captured>`` / ``</already_captured>`` tag inside transcript
+#: text, any case, spaces allowed after the ``<`` and ``/``.
+_BLOCK_TAG = re.compile(r"<(\s*/?\s*already_captured)", re.IGNORECASE)
+
+#: Conversation label of an incremental prompt, charged against the cap.
+_INCREMENTAL_LABEL = (
+    "Conversation since the last capture (natural-language turns only; "
+    "extract memories only from this part):"
+)
+
+#: Qualifier on an incremental prompt's signals line: the signals are the
+#: whole session's, not only the new turns'. Charged against the cap.
+_INCREMENTAL_SIGNALS_NOTE = " (whole session, including the already-captured part)"
+
+
+def neutralise_block_tags(text: str) -> str:
+    """*text* with any ``already_captured`` tag's ``<`` made inert.
+
+    The replacement is one character for one, so every length the cap
+    arithmetic computed from the raw text still holds.
+    """
+    return _BLOCK_TAG.sub("\u2039\\1", text)
+
+
+def _prior_context_block(prior_context: str | None) -> str:
+    """The read-only block of already-judged text; ``""`` when there is none."""
+    if prior_context is None:
+        return ""
+    body = neutralise_block_tags(prior_context)
+    return (
+        "Earlier in this session (ALREADY CAPTURED on a previous pass; "
+        "read-only context, do NOT extract memories from it):\n"
+        f"<already_captured>\n{body}\n</already_captured>\n\n"
+    )
+
+
+def _incremental_overhead(prior_context: str | None) -> int:
+    """Characters an incremental prompt adds beyond a full one's lines."""
+    if prior_context is None:
+        return 0
+    return (
+        len(_prior_context_block(prior_context))
+        + len(_INCREMENTAL_LABEL)
+        + len(_INCREMENTAL_SIGNALS_NOTE)
+    )
+
+
+def _salient_budget(
+    digest: SessionDigest, *, salient_chars: int | None, prior_context: str | None
+) -> int:
+    """Characters of conversation the prompt carries after its other lines.
+
+    The tool line is charged, and so is everything an incremental prompt adds
+    (the read-only block, its longer conversation label and the signals
+    note); the full prompt's own fixed lines are not, as before.
+    """
+    tool_line = _TOOL_LINE_LABEL + render_tool_summary(digest)
+    cap = max_salient_chars() if salient_chars is None else salient_chars
+    return max(0, cap - len(tool_line) - _incremental_overhead(prior_context))
+
+
+@dataclass(frozen=True)
+class TurnsRead:
+    """How many of a digest's turns a judge prompt showed."""
+
+    #: Turns counted as read, in order from the first.
+    count: int
+    #: ``True`` when the one turn counted did not fit and was cut.
+    truncated: bool = False
+
+
+def turns_read(
+    digest: SessionDigest,
+    *,
+    prior_context: str | None = None,
+    salient_chars: int | None = None,
+) -> TurnsRead:
+    """How many of *digest*'s turns the judge prompt shows in full.
+
+    The prompt keeps the head of the conversation up to the salient budget
+    (:func:`build_distill_messages`), so a turn cut by it, and every turn
+    after, is unread and offered again on a later pass. One exception keeps
+    progress moving: when not even the first turn fits, it alone counts as
+    read and is reported ``truncated`` (its tail past the cap is lost).
+    """
+    budget = _salient_budget(
+        digest, salient_chars=salient_chars, prior_context=prior_context
+    )
+    offset = 0
+    read = 0
+    for turn in digest.turns:
+        end = offset + len(render_turn(turn))
+        if end > budget:
+            break
+        read += 1
+        # Each turn's line plus the newline that joins it to the next.
+        offset = end + 1
+    if read == 0 and digest.turns:
+        return TurnsRead(count=1, truncated=True)
+    return TurnsRead(count=read)
+
+
 def build_distill_messages(
     digest: SessionDigest,
     *,
     salient_chars: int | None = None,
     system_prompt: str | None = None,
+    prior_context: str | None = None,
 ) -> list[Message]:
     """Build the distillation prompt from the secret-free digest only.
 
@@ -435,6 +543,12 @@ def build_distill_messages(
     cut is marked with an explicit ``<elided … />`` tag (size + reason,
     #310) so the judge knows material was removed rather than treating
     the cut as the end of the session.
+
+    ``prior_context`` is set only for a session judged on an earlier sweep
+    (:mod:`~trellis_workers.session_capture.incremental`): *digest* then holds
+    only the turns added since, and the already-judged text rides ahead of
+    them in a block marked read-only, charged against the same cap. ``None``
+    leaves the prompt byte-identical to what it was before the parameter.
 
     The tool rollup is **charged against that same cap**, not added to it.
     :func:`_prompt_exceeds_window` sums every message and fails *closed* —
@@ -471,14 +585,24 @@ def build_distill_messages(
     only by re-measuring a figure this docstring already asserted.
     """
     tool_line = _TOOL_LINE_LABEL + render_tool_summary(digest)
-    cap = max_salient_chars() if salient_chars is None else salient_chars
-    salient_budget = max(0, cap - len(tool_line))
+    prior_block = _prior_context_block(prior_context)
+    salient_budget = _salient_budget(
+        digest, salient_chars=salient_chars, prior_context=prior_context
+    )
     salient = elide_text(digest.salient_text, salient_budget)
     signals = f"has_error={digest.has_error} has_correction={digest.has_correction}"
+    conversation_label = "Conversation (natural-language turns only):"
+    signals_note = ""
+    if prior_context is not None:
+        conversation_label = _INCREMENTAL_LABEL
+        signals_note = _INCREMENTAL_SIGNALS_NOTE
+        # New turns may quote a block tag too; one closing tag must remain.
+        salient = neutralise_block_tags(salient)
     user = (
-        f"Session signals: {signals}\n"
+        f"Session signals{signals_note}: {signals}\n"
         f"{tool_line}\n\n"
-        f"Conversation (natural-language turns only):\n{salient}\n\n"
+        f"{prior_block}"
+        f"{conversation_label}\n{salient}\n\n"
         "Return the JSON array of qualifying memories."
     )
     return [
@@ -565,6 +689,7 @@ def distill_session(
     context_tokens: int | None = None,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
+    prior_context: str | None = None,
 ) -> DistillResult:
     """Distil candidate memories from a session into a concrete outcome.
 
@@ -579,6 +704,7 @@ def distill_session(
     production prompt, a :data:`DEFAULT_COMPLETION_TOKENS` completion cap).
     The offline judge eval sets them per arm. ``max_tokens`` is both the
     call's completion cap and the completion reserve of the window pre-flight.
+    ``prior_context`` reaches :func:`build_distill_messages`.
     """
     completion_tokens = DEFAULT_COMPLETION_TOKENS if max_tokens is None else max_tokens
     if client is None:
@@ -588,7 +714,10 @@ def distill_session(
             unavailable_reason="no_client",
         )
     messages = build_distill_messages(
-        digest, salient_chars=salient_chars, system_prompt=system_prompt
+        digest,
+        salient_chars=salient_chars,
+        system_prompt=system_prompt,
+        prior_context=prior_context,
     )
     if _prompt_exceeds_window(
         messages,
