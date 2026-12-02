@@ -593,6 +593,30 @@ class TestOneApplyAtATime:
         assert declared_successor(docs.get(TARGET)["metadata"]) is None
         assert _status(pid) == "pending"
 
+    def test_a_reject_during_an_apply_is_refused_alike(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        with _held_by_another_process(corrections_mod._lock_path(registry, pid)):
+            text, js = _both("reject", pid, "--reason", "no")
+        assert text.exit_code == js.exit_code == EXIT_IDEMPOTENCY
+        assert json.loads(js.output)["refusal"] == "apply_in_progress"
+        assert _status(pid) == "pending"
+
+    def test_an_unopenable_lock_file_is_a_refusal_not_a_traceback(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _propose(registry)
+        blocker = corrections_mod._lock_path(registry, pid).parent
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text("a file where the lock directory should be")
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["refusal"] == "lock_unavailable"
+        assert _status(pid) == "pending"
+
     def test_the_lock_is_per_proposal(self, registry: StoreRegistry) -> None:
         pid = _propose(registry)
         other = corrections_mod._lock_path(registry, "corr-some-other-proposal")

@@ -302,13 +302,19 @@ def _apply_lock(registry: StoreRegistry, proposal_id: str) -> Iterator[None]:
         msg = "correction apply needs POSIX file locking, unavailable here"
         raise _RefusedError(msg, EXIT_STORE, refusal="lock_unavailable") from exc
     path = _lock_path(registry, proposal_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as handle:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a")
+    except OSError as exc:
+        msg = f"cannot open the lock file for {proposal_id}: {exc.strerror or exc}"
+        raise _RefusedError(msg, EXIT_STORE, refusal="lock_unavailable") from exc
+    with handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             msg = (
-                f"another apply of {proposal_id} is running; nothing was written. "
+                f"another apply or reject of {proposal_id} is running; nothing was "
+                "written. "
                 "Re-run after it finishes"
             )
             raise _RefusedError(
@@ -509,7 +515,18 @@ def _apply_locked(
 def reject_correction(
     registry: StoreRegistry, proposal_id: str, *, reason: str
 ) -> dict[str, Any]:
-    """Reject a pending proposal; nothing but the verdict event is written."""
+    """Reject a pending proposal; nothing but the verdict event is written.
+
+    Takes the same lock as ``apply``, so a reject cannot land between an
+    apply's pending check and its writes.
+    """
+    with _apply_lock(registry, proposal_id):
+        return _reject_locked(registry, proposal_id, reason=reason)
+
+
+def _reject_locked(
+    registry: StoreRegistry, proposal_id: str, *, reason: str
+) -> dict[str, Any]:
     proposal = _require_proposal(registry, proposal_id)
     _require_pending(proposal)
     if not reason.strip():
