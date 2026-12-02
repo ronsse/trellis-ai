@@ -6,6 +6,11 @@ credential (or repo-scanner trigger substring) is committed.
 
 from __future__ import annotations
 
+import random
+import string
+
+import pytest
+
 from trellis_workers.session_capture import secret_scan
 
 
@@ -88,3 +93,163 @@ def test_prose_numbers_are_not_high_entropy() -> None:
     # A long run of digits (an id, a timestamp) is low entropy — not a secret.
     text = "processed 12345678901234567890 rows in the batch"
     assert secret_scan.HIGH_ENTROPY_CLASS not in secret_scan.scan(text)
+
+
+# -- the word-shaped exemption ---------------------------------------------
+#
+# The heuristic's alphabet includes ``/``, ``_`` and ``-``, so a path or an
+# identifier is one token. Every example below scored >= 4.0 bits/char and was
+# blocked before the exemption; a memory that names its file or function is
+# the one worth keeping.
+
+_ULID = "01" + "HZX4K9M2QW7RT5VB8NDCG3YJ6P"[:24]
+
+NAMES_NOT_SECRETS = [
+    "src/trellis_workers/session_capture/judge_eval.py",
+    "tests/unit/workers/session_capture/test_judge_eval_golden.py",
+    "docs/agent-guide/pack-quality-evaluation.md",
+    "TRELLIS_GRAPH_RECENCY_FALLBACK_WINDOW_DAYS",
+    "TRELLIS_CAPTURE_JUDGE_CONTEXT_WINDOW_BUDGET",
+    "GraphNeighborClassifierWeightPolicy",
+    "feat/capture-judge-prompt-knobs-v2",
+    f"pack_id={_ULID}",
+    f"capture/claude-code/{_ULID}",
+]
+
+
+def _old_rule(text: str) -> bool:
+    """The heuristic before the exemption: any long token over the threshold."""
+    return any(
+        secret_scan._shannon_entropy(match.group(0)) >= secret_scan._ENTROPY_THRESHOLD
+        for match in secret_scan._TOKEN_RE.finditer(text)
+    )
+
+
+def test_names_were_blocked_before_the_exemption() -> None:
+    # Guards the examples themselves: one that never tripped the old rule
+    # would prove nothing about the exemption.
+    for name in NAMES_NOT_SECRETS:
+        assert _old_rule(name), name
+
+
+def test_paths_identifiers_and_trellis_ids_are_not_high_entropy() -> None:
+    for name in NAMES_NOT_SECRETS:
+        text = f"The fix lives in {name} and nowhere else."
+        assert secret_scan.scan(text) == [], name
+
+
+SECRET_SHAPES = [
+    # A random segment keeps a path in scope: one part is not word-shaped.
+    "src/config/" + "kJ8xQ2vB9nM4wZ7pR1sT6yU3aC5dF0gH",
+    # A vendor prefix in front of random text does not make it a name.
+    "sk-" + "kJ8xQ2vB9nM4wZ7pR1sT6yU3aC5dF0gH2jL4kN6mP8",
+    "session_token_" + "kJ8xQ2vB9nM4wZ7pR1sT6yU3",
+    # Unbroken single-case letters are not a word once past sixteen.
+    "qzjxkvwpbmfgyhducltnroseaiqzjxkv",
+    "QZJXKVWPBMFGYHDUCLTNROSEAIQZJXKV",
+    # Base32 (a TOTP seed): upper-case letters and 2-7, never a leading zero.
+    "JBSWY3DPEHPK3PXPMFZG64TFON2HK4TQ",
+    # Short parts that are word-shaped only by chance, with no real word.
+    "Xq-k3-Zt-b7-Wm-p2-Rj-n9-Vc-d4-Hs-g6-Ly-f8",
+]
+
+
+def test_secret_shapes_stay_high_entropy() -> None:
+    for shape in SECRET_SHAPES:
+        assert _old_rule(shape), shape
+        assert secret_scan.HIGH_ENTROPY_CLASS in secret_scan.scan(
+            f"the call returned {shape} in its body"
+        ), shape
+
+
+def test_exemption_never_releases_random_url_safe_tokens() -> None:
+    # Seeded, so the population is fixed. The exemption must agree with the
+    # old rule on every random token: it exists for names, not for these.
+    rng = random.Random(1327)  # noqa: S311 - a fixed test population
+    alphabet = string.ascii_letters + string.digits + "-_"
+    tokens = ["".join(rng.choice(alphabet) for _ in range(32)) for _ in range(5000)]
+    blocked_before = [token for token in tokens if _old_rule(token)]
+    assert len(blocked_before) > 4900
+    released = [t for t in blocked_before if not secret_scan.contains_secret(t)]
+    assert released == []
+
+
+def test_stated_limits_of_the_exemption() -> None:
+    # Pinned so a change to either is a decision, not an accident.
+    # 1. Separated lower-case groups read as words even when random.
+    assert secret_scan.scan("qzjxkvwp-bmfgyhdu-cltnrose-aiqzjxkv") == []
+    # 2. An opaque mixed-case id that is not a credential is still blocked.
+    opaque_id = "session_01" + "kJ8xQ2vB9nM4wZ7pR1sT6yU3"
+    assert secret_scan.HIGH_ENTROPY_CLASS in secret_scan.scan(opaque_id)
+    # 3. A ULID is exempt, so a ULID used as a bearer token passes.
+    assert secret_scan.scan(f"token-id/{_ULID}") == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "DB_PASSWORD=Winter2024",
+        "POSTGRES_PASSWORD=qwertyuiop",
+        "WEBHOOK_SECRET=CorrectHorseBatteryStaple",
+        "SLACK_BOT_TOKEN=monkey-dragon-letmein",
+        "ENCRYPTION_KEY=Welcome2024",
+        "PGPASSWORD=sunshine-princess",
+        "DB_PASSWD=CorrectHorseBatteryStaple",
+        "DB_CREDS=CorrectHorseBatteryStaple",
+        "JWT_SIGNING=CorrectHorseBatteryStaple",
+        "--from-literal=DB_PASSWORD=Winter2024",
+        "--build-arg=NPM_TOKEN=monkey-dragon-letmein",
+    ],
+)
+def test_credential_named_assignment_is_never_exempt(line: str) -> None:
+    # ``key_value_secret`` does not match a prefixed name, so the entropy
+    # heuristic is the only check these lines get.
+    assert secret_scan.scan(line) == [secret_scan.HIGH_ENTROPY_CLASS], line
+
+
+def _still_blocked(tokens: list[str]) -> tuple[int, int]:
+    was = [token for token in tokens if _old_rule(token)]
+    now = [token for token in was if secret_scan.scan(token)]
+    return len(was), len(now)
+
+
+def test_separated_lowercase_and_digit_groups_stay_blocked() -> None:
+    rng = random.Random(1328)  # noqa: S311 - a fixed test population
+    alphabet = string.ascii_lowercase + string.digits
+    tokens = [
+        "-".join("".join(rng.choice(alphabet) for _ in range(8)) for _ in range(4))
+        for _ in range(2000)
+    ]
+    was, now = _still_blocked(tokens)
+    assert was > 1500
+    assert now >= was * 0.97
+
+
+def test_only_a_ulid_shape_is_exempt_among_26_char_ids() -> None:
+    rng = random.Random(1329)  # noqa: S311 - a fixed test population
+    base32 = string.ascii_uppercase + "234567"
+    crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    for prefix, alphabet, length in (
+        ("", base32, 26),
+        ("09", crockford, 24),
+        ("05", crockford, 24),
+        ("01U", string.ascii_uppercase, 23),  # U is not a ULID letter
+    ):
+        tokens = [
+            prefix + "".join(rng.choice(alphabet) for _ in range(length))
+            for _ in range(2000)
+        ]
+        was, now = _still_blocked(tokens)
+        assert was > 500
+        assert now == was
+
+
+def test_short_groups_and_plus_joined_groups_stay_blocked() -> None:
+    # No part is a real word of five letters or more.
+    assert secret_scan.scan("qzxv-bnmk-wrtp-ghjl-dfsc") == [
+        secret_scan.HIGH_ENTROPY_CLASS
+    ]
+    # ``+`` is not a separator: this is one run, not five words.
+    assert secret_scan.scan("qzxvb+nmkwr+tpghj+ldfsc+yeiua") == [
+        secret_scan.HIGH_ENTROPY_CLASS
+    ]

@@ -30,6 +30,29 @@ entropy. Short secrets, secrets broken up by delimiters, and structured
 low-entropy credentials fall below one gate or the other — that is what the
 named classes are for. A newly verified miss gets a new named class; the
 heuristic's length/threshold bounds are not re-tuned per incident.
+
+**What the heuristic deliberately lets through.** Its token alphabet includes
+``/``, ``_`` and ``-``, so a long file path, a snake_case identifier or a URL
+path is one token, and enough distinct letters put it over the threshold. A
+memory that names the file or function it is about is the memory worth
+keeping, so a token built only of *word-shaped* parts is not a credential
+(:func:`_is_built_of_words`): every part between separators is lowercase,
+uppercase, Capitalised or CamelCase letters with optional trailing digits, a
+number, or a ULID, and at least one part holds a real word. One part that
+mixes case and digits the way random text does keeps the whole token in
+scope. A ``NAME=value`` token is never exempt when the text before its last
+``=`` contains ``pass``, ``pwd``, ``secret``, ``token``, ``key``, ``cred``,
+``salt`` or ``signing``, because the ``key_value_secret`` pattern does not
+match a prefixed name such as ``DB_PASSWORD`` and this heuristic is the only
+check such a line gets. The match is a substring, so an ordinary setting
+whose name contains one of those words stays blocked when it is long enough.
+
+Limits, stated rather than fixed. A hex string never reaches 4.0 bits/char,
+so a bare hex key passes, as it did before. Letters of one case shape in
+separated groups of sixteen or fewer read as words and pass even when random,
+and so does a passphrase of joined dictionary words or CamelCase words outside
+a credential-named assignment. A ULID is exempt, so a ULID used as a bearer
+token passes. An opaque mixed-case id that is not a secret is still blocked.
 """
 
 from __future__ import annotations
@@ -73,6 +96,50 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
 #: Token shape fed to the entropy heuristic (base64 / hex / url-safe).
 _TOKEN_RE = re.compile(rf"[A-Za-z0-9+/=_\-]{{{_ENTROPY_MIN_LEN},}}")
 
+#: Separators inside a token that paths, identifiers and ``key=value`` text
+#: are built with. ``+`` is left out: it occurs in base64, not in names.
+_PART_SEPARATORS_RE = re.compile(r"[/_\-=]+")
+
+#: A part that reads as a word or a counter, not as random text: ``capture``,
+#: ``HTTP``, ``Session``, ``v2``, ``1327``. Mixed case inside one part
+#: (``aB3xY``) is what random base64 looks like and does not match. A run of
+#: one case is capped at 16 letters, so an unbroken 20-letter random string is
+#: not mistaken for a word.
+_WORD_PART_RE = re.compile(
+    r"(?:[a-z]{1,16}|[A-Z]{1,16}|[A-Z][a-z]{1,15}|(?:[A-Z][a-z]{2,15}){2,})"
+    r"[0-9]*|[0-9]+"
+)
+
+#: A run of letters long enough to be a word. Random text split at separators
+#: yields short parts that are word-shaped by chance (``Xq``, ``k3``); it does
+#: not yield five same-case letters in a row, so one such part is required.
+_REAL_WORD_RE = re.compile(r"[a-z]{5,}|[A-Z][a-z]{4,}|[A-Z]{5,}")
+
+#: A ULID: 26 Crockford base32 characters, the first at most ``7``. Trellis
+#: ids are ULIDs. Base32 secrets (TOTP seeds) use ``A-Z2-7`` and cannot start
+#: with ``0``, so the leading-zero requirement keeps them in scope.
+# A ULID minted between 2004 and 2039 starts ``01``; RFC 4648 base32 has no
+# ``0`` or ``1``, so a base32 secret cannot match.
+_ULID_RE = re.compile(r"01[0-9A-HJKMNP-TV-Z]{24}")
+_CREDENTIAL_NAME_RE = re.compile(
+    r"pass|pwd|secret|token|key|cred|salt|signing", re.IGNORECASE
+)
+
+
+def _is_built_of_words(token: str) -> bool:
+    """``True`` iff every separator-delimited part of *token* is word-shaped."""
+    # The last ``=``: ``--from-literal=DB_PASSWORD=value`` names a credential.
+    name, assigned, _value = token.rpartition("=")
+    if assigned and _CREDENTIAL_NAME_RE.search(name):
+        return False
+    parts = [part for part in _PART_SEPARATORS_RE.split(token) if part]
+    if not parts or not all(
+        _WORD_PART_RE.fullmatch(part) or _ULID_RE.fullmatch(part) for part in parts
+    ):
+        return False
+    return any(_ULID_RE.fullmatch(part) or _REAL_WORD_RE.search(part) for part in parts)
+
+
 #: The high-entropy class name, kept as a constant so callers can special-case.
 HIGH_ENTROPY_CLASS = "high_entropy_string"
 
@@ -99,7 +166,9 @@ def _has_high_entropy_token(text: str) -> bool:
         token = match.group(0)
         # A run of digits (a big number, a hash id) or a single repeated
         # character is not a credential; entropy separates them cleanly.
-        if _shannon_entropy(token) >= _ENTROPY_THRESHOLD:
+        if _shannon_entropy(token) < _ENTROPY_THRESHOLD:
+            continue
+        if not _is_built_of_words(token):
             return True
     return False
 
