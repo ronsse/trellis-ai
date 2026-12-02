@@ -1,0 +1,50 @@
+{
+  "accepted_grounded_rate": null,
+  "arm": "onhost",
+  "calls_reporting_reasoning_tokens": 0,
+  "calls_reporting_usage": 3,
+  "candidates_accepted": 0,
+  "candidates_proposed": 0,
+  "completion_tokens": 60,
+  "context_tokens": 4096,
+  "duplicate_rate": null,
+  "empty_content_replies": 3,
+  "estimated_cost_usd": null,
+  "evidence_check_meaningful": true,
+  "evidence_in_window_rate": null,
+  "evidence_too_short": 0,
+  "failed_calls_mean_latency_s": null,
+  "failures": 0,
+  "gold": {
+    "gold_rows": 3,
+    "gold_rows_excluded_not_judged": 0,
+    "gold_transcripts_not_judged": 0,
+    "matched": 0,
+    "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+    "precision": null,
+    "recall": 0.0,
+    "transcripts_not_judged_by_outcome": {
+      "skipped_empty": 1,
+      "skipped_ephemeral": 1
+    }
+  },
+  "grounded_rate": null,
+  "judge_calls": 3,
+  "local": true,
+  "mean_latency_s": 0.25,
+  "model": "fake-local",
+  "outcomes": {
+    "malformed": 3,
+    "skipped_empty": 1,
+    "skipped_ephemeral": 1
+  },
+  "prompt_tokens": 300,
+  "prompt_variant": "verbatim_evidence",
+  "provider": "openai",
+  "reasoning_effort": null,
+  "reasoning_tokens": null,
+  "rejected_by_gate": {},
+  "salient_chars": 8000,
+  "timeouts": 0,
+  "transcripts": 5
+}

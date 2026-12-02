@@ -13,6 +13,7 @@ Operational reference for AI agents interacting with the Trellis. These document
 | [playbooks.md](playbooks.md) | Step-by-step operational procedures for common agent tasks |
 | [tiered-context-retrieval.md](tiered-context-retrieval.md) | Sectioned pack assembly for multi-agent workflows |
 | [tagging-for-retrieval.md](tagging-for-retrieval.md) | How to write knowledge base content so the tagging pipeline lands it in the right retrieval tier |
+| [model-eval-stages.md](model-eval-stages.md) | Adding a stage to the offline model-eval harness (`trellis_workers.model_eval`): arms, sample builders, runners, scorers |
 | [pack-quality-evaluation.md](pack-quality-evaluation.md) | Assembly-time pack scoring — six dimensions (one opt-in via `expected_shapes`), built-in profiles, scenario fixtures, optional `PackBuilder` hook |
 
 ## Integration Layers

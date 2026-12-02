@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from trellis.llm.types import LLMResponse, TokenUsage
+from trellis_workers.model_eval import runner as eval_runner
 from trellis_workers.session_capture import distill, judge_eval
 from trellis_workers.session_capture.__main__ import main as worker_main
 from trellis_workers.session_capture.judge_eval import (
@@ -469,7 +470,7 @@ def test_candidate_rows_of_a_crashed_attempt_are_not_counted_after_a_rerun(
 ) -> None:
     transcripts, out = _dirs(tmp_path)
     write_transcript(transcripts / "s1.jsonl", _plain("sess-1"))
-    real_append = judge_eval._append_jsonl
+    real_append = eval_runner.append_jsonl
 
     def crash_on_call_row(path: Path, rows: Any) -> None:
         if path.name == judge_eval.CALLS_FILE:
@@ -477,7 +478,7 @@ def test_candidate_rows_of_a_crashed_attempt_are_not_counted_after_a_rerun(
             raise RuntimeError(msg)
         real_append(path, rows)
 
-    monkeypatch.setattr(judge_eval, "_append_jsonl", crash_on_call_row)
+    monkeypatch.setattr(eval_runner, "append_jsonl", crash_on_call_row)
     three = [
         good_candidate(title=f"Distinct lesson number {i} about deploys")
         for i in range(3)
@@ -489,7 +490,7 @@ def test_candidate_rows_of_a_crashed_attempt_are_not_counted_after_a_rerun(
         )
     assert len(_rows(out / judge_eval.CANDIDATES_FILE)) == 3
 
-    monkeypatch.setattr(judge_eval, "_append_jsonl", real_append)
+    monkeypatch.setattr(eval_runner, "append_jsonl", real_append)
     second = UsageClient([candidates_json(good_candidate(evidence=_QUOTE))])
     report = run_eval(
         transcripts, [_arm()], out, client_factory=_factory(second), local_of=_remote
@@ -673,6 +674,53 @@ def test_the_labels_rule_fails_closed_on_a_read_failure(
     (call,) = _rows(out / judge_eval.CALLS_FILE)
     assert call["outcome"] == judge_eval.OUTCOME_EGRESS_WITHHELD
     assert call["egress_reason"] == judge_eval.EGRESS_REASON_UNREADABLE
+    assert client.calls == []
+
+
+def test_concurrent_arms_read_the_label_stores_one_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    transcripts, out = _dirs(tmp_path)
+    for n in range(4):
+        write_transcript(
+            transcripts / f"p{n}.jsonl", _pack_records(f"sess-p{n}", PACK_IDS[0])
+        )
+    stores = _label_stores(tmp_path, labelled=True)
+    event_log = stores.operational.event_log
+    real_get = event_log.get_events
+    lock = threading.Lock()
+    state = {"in": 0, "peak": 0, "reads": 0}
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        with lock:
+            state["in"] += 1
+            state["reads"] += 1
+            state["peak"] = max(state["peak"], state["in"])
+        try:
+            time.sleep(0.01)  # widen the window an unserialised read would hit
+            return real_get(*args, **kwargs)
+        finally:
+            with lock:
+                state["in"] -= 1
+
+    monkeypatch.setattr(event_log, "get_events", counted)
+    client = UsageClient([])
+    run_eval(
+        transcripts,
+        [_arm("r1", concurrency=3), _arm("r2", concurrency=3)],
+        out,
+        client_factory=_factory(client),
+        local_of=_remote,
+        stores=stores,
+    )
+    calls = _rows(out / judge_eval.CALLS_FILE)
+    assert len(calls) == 8
+    assert {c["egress_reason"] for c in calls} == {judge_eval.EGRESS_REASON_LABEL}
+    assert state["reads"] >= 8  # the log is read more than once per check
+    assert state["peak"] == 1
     assert client.calls == []
 
 
