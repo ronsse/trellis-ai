@@ -370,8 +370,10 @@ def run_capture(
         dry_run=dry_run,
         reconcile_enabled=reconcile_enabled,
     )
-    watermark = WatermarkStore(watermark_path)
-    id_prefix = capture_id_prefix(source_system)
+    watermark, id_prefix = (
+        WatermarkStore(watermark_path),
+        capture_id_prefix(source_system),
+    )
 
     #: Completed sessions whose records, supersessions and training pairs
     #: wait for the next checkpoint. Each carries the candidates the judge
