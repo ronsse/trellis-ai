@@ -1,0 +1,52 @@
+{
+  "accepted_grounded_rate": 0.6667,
+  "arm": "remote",
+  "calls_reporting_reasoning_tokens": 3,
+  "calls_reporting_usage": 3,
+  "candidates_accepted": 9,
+  "candidates_proposed": 12,
+  "completion_tokens": 60,
+  "context_tokens": 64000,
+  "duplicate_rate": 0.25,
+  "empty_content_replies": 0,
+  "estimated_cost_usd": 0.00081,
+  "evidence_check_meaningful": false,
+  "evidence_in_window_rate": 0.5,
+  "evidence_too_short": 0,
+  "failed_calls_mean_latency_s": null,
+  "failures": 0,
+  "gold": {
+    "gold_rows": 2,
+    "gold_rows_excluded_not_judged": 1,
+    "gold_transcripts_not_judged": 0,
+    "matched": 1,
+    "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+    "precision": 0.1111,
+    "recall": 0.5,
+    "transcripts_not_judged_by_outcome": {
+      "egress_withheld": 1,
+      "skipped_empty": 1
+    }
+  },
+  "grounded_rate": 0.5,
+  "judge_calls": 3,
+  "local": false,
+  "mean_latency_s": 0.25,
+  "model": "fake-remote",
+  "outcomes": {
+    "candidates": 3,
+    "egress_withheld": 1,
+    "skipped_empty": 1
+  },
+  "prompt_tokens": 300,
+  "prompt_variant": "default",
+  "provider": "openai",
+  "reasoning_effort": "high",
+  "reasoning_tokens": 21,
+  "rejected_by_gate": {
+    "secret_scan": 3
+  },
+  "salient_chars": 8000,
+  "timeouts": 0,
+  "transcripts": 5
+}

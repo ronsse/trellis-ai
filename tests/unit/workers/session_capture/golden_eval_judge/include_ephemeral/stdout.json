@@ -1,0 +1,180 @@
+{
+  "arms": {
+    "broken": {
+      "accepted_grounded_rate": null,
+      "arm": "broken",
+      "calls_reporting_reasoning_tokens": 0,
+      "calls_reporting_usage": 0,
+      "candidates_accepted": 0,
+      "candidates_proposed": 0,
+      "completion_tokens": 0,
+      "context_tokens": 4096,
+      "duplicate_rate": null,
+      "empty_content_replies": 0,
+      "estimated_cost_usd": null,
+      "evidence_check_meaningful": false,
+      "evidence_in_window_rate": null,
+      "evidence_too_short": 0,
+      "failed_calls_mean_latency_s": 0.25,
+      "failures": 3,
+      "gold": {
+        "gold_rows": 0,
+        "gold_rows_excluded_not_judged": 3,
+        "gold_transcripts_not_judged": 0,
+        "matched": 0,
+        "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+        "precision": null,
+        "recall": null,
+        "transcripts_not_judged_by_outcome": {
+          "egress_withheld": 1,
+          "skipped_empty": 1,
+          "unavailable:model_error": 3
+        }
+      },
+      "grounded_rate": null,
+      "judge_calls": 3,
+      "local": false,
+      "mean_latency_s": null,
+      "model": "fake-broken",
+      "outcomes": {
+        "egress_withheld": 1,
+        "skipped_empty": 1,
+        "unavailable:model_error": 3
+      },
+      "prompt_tokens": 0,
+      "prompt_variant": "default",
+      "provider": "openai",
+      "reasoning_effort": null,
+      "reasoning_tokens": null,
+      "rejected_by_gate": {},
+      "salient_chars": 8000,
+      "timeouts": 0,
+      "transcripts": 5
+    },
+    "onhost": {
+      "accepted_grounded_rate": null,
+      "arm": "onhost",
+      "calls_reporting_reasoning_tokens": 0,
+      "calls_reporting_usage": 4,
+      "candidates_accepted": 0,
+      "candidates_proposed": 0,
+      "completion_tokens": 80,
+      "context_tokens": 4096,
+      "duplicate_rate": null,
+      "empty_content_replies": 4,
+      "estimated_cost_usd": null,
+      "evidence_check_meaningful": true,
+      "evidence_in_window_rate": null,
+      "evidence_too_short": 0,
+      "failed_calls_mean_latency_s": null,
+      "failures": 0,
+      "gold": {
+        "gold_rows": 3,
+        "gold_rows_excluded_not_judged": 0,
+        "gold_transcripts_not_judged": 0,
+        "matched": 0,
+        "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+        "precision": null,
+        "recall": 0.0,
+        "transcripts_not_judged_by_outcome": {
+          "skipped_empty": 1
+        }
+      },
+      "grounded_rate": null,
+      "judge_calls": 4,
+      "local": true,
+      "mean_latency_s": 0.25,
+      "model": "fake-local",
+      "outcomes": {
+        "malformed": 4,
+        "skipped_empty": 1
+      },
+      "prompt_tokens": 400,
+      "prompt_variant": "verbatim_evidence",
+      "provider": "openai",
+      "reasoning_effort": null,
+      "reasoning_tokens": null,
+      "rejected_by_gate": {},
+      "salient_chars": 8000,
+      "timeouts": 0,
+      "transcripts": 5
+    },
+    "remote": {
+      "accepted_grounded_rate": 0.6667,
+      "arm": "remote",
+      "calls_reporting_reasoning_tokens": 3,
+      "calls_reporting_usage": 3,
+      "candidates_accepted": 9,
+      "candidates_proposed": 12,
+      "completion_tokens": 60,
+      "context_tokens": 64000,
+      "duplicate_rate": 0.25,
+      "empty_content_replies": 0,
+      "estimated_cost_usd": 0.00081,
+      "evidence_check_meaningful": false,
+      "evidence_in_window_rate": 0.5,
+      "evidence_too_short": 0,
+      "failed_calls_mean_latency_s": null,
+      "failures": 0,
+      "gold": {
+        "gold_rows": 2,
+        "gold_rows_excluded_not_judged": 1,
+        "gold_transcripts_not_judged": 0,
+        "matched": 1,
+        "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+        "precision": 0.1111,
+        "recall": 0.5,
+        "transcripts_not_judged_by_outcome": {
+          "egress_withheld": 1,
+          "skipped_empty": 1
+        }
+      },
+      "grounded_rate": 0.5,
+      "judge_calls": 3,
+      "local": false,
+      "mean_latency_s": 0.25,
+      "model": "fake-remote",
+      "outcomes": {
+        "candidates": 3,
+        "egress_withheld": 1,
+        "skipped_empty": 1
+      },
+      "prompt_tokens": 300,
+      "prompt_variant": "default",
+      "provider": "openai",
+      "reasoning_effort": "high",
+      "reasoning_tokens": 21,
+      "rejected_by_gate": {
+        "secret_scan": 3
+      },
+      "salient_chars": 8000,
+      "timeouts": 0,
+      "transcripts": 5
+    }
+  },
+  "intersection": {
+    "arms": {
+      "broken": {
+        "gold_rows": 0,
+        "matched": 0,
+        "precision": null,
+        "recall": null
+      },
+      "onhost": {
+        "gold_rows": 0,
+        "matched": 0,
+        "precision": null,
+        "recall": null
+      },
+      "remote": {
+        "gold_rows": 0,
+        "matched": 0,
+        "precision": null,
+        "recall": null
+      }
+    },
+    "reason": "arms with zero completed transcripts: broken",
+    "transcripts": 0
+  },
+  "output_dir": "<OUTPUT_DIR>"
+}
