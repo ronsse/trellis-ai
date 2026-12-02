@@ -47,8 +47,13 @@ The runner never writes to a store and never opens one it does not need.
   `completion_tokens`, `reasoning_tokens`, plus `cost_usd` when reported. A
   stage column that reuses one of these names is refused.
 - **Concurrency:** with every arm at 1 the loop runs serially in case order.
-  Otherwise each arm gets a thread pool of its own limit, and rows land in
-  completion order. Clients are built on the calling thread.
+  Otherwise each arm gets a thread pool of its own limit, calls are handed
+  over without waiting, so a full arm never holds up another, and rows land
+  in completion order. Only the calling thread writes rows. Each arm's first
+  client is built on the calling thread (a missing key fails the run before
+  any call); later per-call clients are built on the arm's worker thread.
+  Anything a runner shares across arms, such as an open store, must be safe
+  across threads or held under a lock.
 - **Client scope:** `per_call` (the default) builds a client for every call.
   Keep it when each call runs its own `asyncio.run`: a pooled connection kept
   from the previous call is bound to a closed event loop. `per_arm` reuses

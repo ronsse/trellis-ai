@@ -14,18 +14,21 @@
 5. hands the output directory to the stage's scorer.
 
 With every arm at ``concurrency: 1`` the loop is serial and writes rows in
-case order. An arm with a higher limit gets a thread pool of that size, every
-arm then runs in its own pool and rows land in completion order. Clients are
-still built on the calling thread, so an arm that cannot build one fails the
-run before any of its calls is made.
+case order. When any arm has a higher limit, every arm gets its own thread
+pool of its own size and calls are handed to the pools without waiting, so
+an arm whose pool is full never holds up another arm. Rows then land in
+completion order, and only the calling thread writes them. Each arm's first
+client is built on the calling thread, so an arm that cannot build one fails
+the run before any of its calls is made; under ``per_call`` the later
+clients are built on the arm's worker thread, one per call.
 """
 
 from __future__ import annotations
 
-import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -125,25 +128,30 @@ def build_call_row(
 
 
 class _Writer:
-    """Appends a call's rows under one lock, detail rows before the call row."""
+    """Appends a call's rows, detail rows before the call row.
+
+    Only the thread that runs :func:`run_stage` writes; worker threads return
+    their rows to it.
+    """
 
     def __init__(self, stage: EvalStage, out_dir: Path) -> None:
         self._stage = stage
         self._calls = out_dir / stage.calls_file
         self._rows = None if stage.rows_file is None else out_dir / stage.rows_file
-        self._lock = threading.Lock()
 
     def write(self, call: dict[str, Any], rows: list[dict[str, Any]] | None) -> None:
-        with self._lock:
-            if rows is not None and self._rows is not None:
-                append_jsonl(self._rows, rows)
-            append_jsonl(self._calls, [call])
+        if rows is not None and self._rows is not None:
+            append_jsonl(self._rows, rows)
+        append_jsonl(self._calls, [call])
         logger.info(
             "model_eval_call",
             stage=self._stage.name,
             arm=call["arm"],
             outcome=call["outcome"],
         )
+
+
+_Rows = tuple[dict[str, Any], list[dict[str, Any]] | None]
 
 
 def _one_call(
@@ -154,20 +162,14 @@ def _one_call(
     client: Any,
     attempt_id: str,
     settings: Mapping[str, Any],
-    writer: _Writer,
-) -> None:
+    build: Callable[[], Any] | None = None,
+) -> _Rows:
+    """One arm on one case; *build*, when given, makes the client here."""
+    if build is not None:
+        client = build()
     result = stage.runner.run(arm, case, prepared, client, attempt_id=attempt_id)
     call = build_call_row(stage, arm, case, attempt_id, result, settings)
-    writer.write(call, result.rows)
-
-
-def _release(slot: threading.BoundedSemaphore) -> Callable[[Future[None]], None]:
-    """A done-callback that frees one of an arm's slots."""
-
-    def release(_future: Future[None]) -> None:
-        slot.release()
-
-    return release
+    return call, result.rows
 
 
 def run_stage(
@@ -195,6 +197,7 @@ def run_stage(
     done = {(str(row.get(stage.case_key)), str(row.get("arm"))) for row in recorded}
     writer = _Writer(stage, out_dir)
     per_arm_clients: dict[str, Any] = {}
+    built_once: set[str] = set()
 
     def client_for(arm: EvalArm, prepared: Any) -> Any:
         if not stage.runner.needs_client(prepared):
@@ -205,42 +208,64 @@ def run_stage(
             return per_arm_clients[arm.name]
         return stage.runner.build_client(arm)
 
-    concurrent = any(arm.concurrency > 1 for arm in arms)
-    pools = (
-        {
-            arm.name: ThreadPoolExecutor(
-                max_workers=arm.concurrency, thread_name_prefix=f"eval-{arm.name}"
-            )
-            for arm in arms
-        }
-        if concurrent
-        else {}
-    )
-    slots = {arm.name: threading.BoundedSemaphore(arm.concurrency) for arm in arms}
-    futures: list[Future[None]] = []
-    tail = (run_settings, writer)
-    try:
+    def pending_calls() -> Iterable[tuple[EvalArm, EvalCase, Any]]:
         for case in stage.builder.cases():
             pending = [arm for arm in arms if (case.case_id, arm.name) not in done]
             if not pending:
                 continue
             prepared = stage.runner.prepare(case)
             for arm in pending:
-                client = client_for(arm, prepared)
-                attempt_id = uuid.uuid4().hex
-                if not concurrent:
-                    _one_call(stage, arm, case, prepared, client, attempt_id, *tail)
-                    continue
-                slot = slots[arm.name]
-                slot.acquire()
-                future = pools[arm.name].submit(
-                    _one_call, stage, arm, case, prepared, client, attempt_id, *tail
+                yield arm, case, prepared
+
+    if not any(arm.concurrency > 1 for arm in arms):
+        for arm, case, prepared in pending_calls():
+            serial_client = client_for(arm, prepared)
+            attempt_id = uuid.uuid4().hex
+            writer.write(
+                *_one_call(
+                    stage, arm, case, prepared, serial_client, attempt_id, run_settings
                 )
-                future.add_done_callback(_release(slot))
-                futures.append(future)
-        for future in futures:
-            future.result()
-    finally:
+            )
+        return stage.scorer.score(out_dir, arms, labels)
+
+    pools = {
+        arm.name: ThreadPoolExecutor(
+            max_workers=arm.concurrency, thread_name_prefix=f"eval-{arm.name}"
+        )
+        for arm in arms
+    }
+    futures: list[Future[_Rows]] = []
+    try:
+        for arm, case, prepared in pending_calls():
+            build: Callable[[], Any] | None = None
+            client: Any = None
+            needs = stage.runner.needs_client(prepared)
+            if needs and stage.client_scope == "per_call" and arm.name in built_once:
+                build = partial(stage.runner.build_client, arm)
+            else:
+                client = client_for(arm, prepared)
+                if needs:
+                    built_once.add(arm.name)
+            attempt_id = uuid.uuid4().hex
+            futures.append(
+                pools[arm.name].submit(
+                    _one_call,
+                    stage,
+                    arm,
+                    case,
+                    prepared,
+                    client,
+                    attempt_id,
+                    run_settings,
+                    build,
+                )
+            )
+        for future in as_completed(futures):
+            writer.write(*future.result())
+    except BaseException:
         for pool in pools.values():
-            pool.shutdown(wait=True)
+            pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    for pool in pools.values():
+        pool.shutdown(wait=True)
     return stage.scorer.score(out_dir, arms, labels)

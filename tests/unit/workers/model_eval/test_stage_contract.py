@@ -246,6 +246,98 @@ def test_the_per_arm_concurrency_limit_is_honoured(tmp_path: Path) -> None:
     assert len(_rows(tmp_path / "out" / "calls.jsonl")) == 9
 
 
+class GatedRunner(EmbedRunner):
+    """``slow`` blocks until every ``fast`` call is done; ``fast`` meets at a barrier.
+
+    Under a loop where a full ``slow`` arm held up dispatch, ``fast`` would
+    never have three calls in flight and the barrier would break.
+    """
+
+    def __init__(self, fast_calls: int, fast_limit: int) -> None:
+        super().__init__()
+        self.fast_left = fast_calls
+        self.fast_done = threading.Event()
+        self.barrier = threading.Barrier(fast_limit, timeout=10)
+        self.peaks: dict[str, int] = {"slow": 0, "fast": 0}
+        self.live: dict[str, int] = {"slow": 0, "fast": 0}
+
+    def run(
+        self,
+        arm: EmbedArm,
+        case: EvalCase,
+        prepared: Any,
+        client: Any,
+        *,
+        attempt_id: str,
+    ) -> CallResult:
+        with self._lock:
+            self.live[arm.name] += 1
+            self.peaks[arm.name] = max(self.peaks[arm.name], self.live[arm.name])
+        try:
+            if arm.name == "slow":
+                assert self.fast_done.wait(timeout=10)
+            else:
+                self.barrier.wait()
+        finally:
+            with self._lock:
+                self.live[arm.name] -= 1
+                if arm.name == "fast":
+                    self.fast_left -= 1
+                    if self.fast_left == 0:
+                        self.fast_done.set()
+        return CallResult(outcome=OUTCOME_OK, usage=CallUsage(latency_s=0.0))
+
+
+def test_a_full_arm_never_holds_up_another_arm(tmp_path: Path) -> None:
+    ids = [f"g{i}" for i in range(6)]
+    TEXTS.update(dict.fromkeys(ids, "word"))
+    try:
+        runner = GatedRunner(fast_calls=len(ids), fast_limit=3)
+        run_stage(
+            _stage(runner, builder=Samples(ids)),
+            [_arm("slow", concurrency=1), _arm("fast", concurrency=3)],
+            tmp_path / "out",
+        )
+    finally:
+        for case_id in ids:
+            TEXTS.pop(case_id)
+    assert runner.peaks == {"slow": 1, "fast": 3}
+    calls = _rows(tmp_path / "out" / "calls.jsonl")
+    assert sorted((c["case_id"], c["arm"]) for c in calls) == sorted(
+        (case_id, arm) for case_id in ids for arm in ("slow", "fast")
+    )
+
+
+def test_a_client_that_cannot_be_built_fails_before_any_call(tmp_path: Path) -> None:
+    class NoKey(EmbedRunner):
+        def build_client(self, arm: EmbedArm) -> FakeEmbedder:
+            if arm.name == "broken":
+                msg = "no key"
+                raise EvalConfigError(msg)
+            return super().build_client(arm)
+
+    runner = NoKey()
+    with pytest.raises(EvalConfigError, match="no key"):
+        run_stage(
+            _stage(runner, client_scope="per_call"),
+            [_arm("broken", concurrency=2), _arm("ok", concurrency=2)],
+            tmp_path / "out",
+        )
+    assert ("c1", "broken") not in runner.ran
+
+
+def test_concurrent_per_call_scope_builds_a_client_for_every_call(
+    tmp_path: Path,
+) -> None:
+    runner = EmbedRunner()
+    run_stage(
+        _stage(runner, client_scope="per_call"),
+        [_arm("a", concurrency=2)],
+        tmp_path / "o",
+    )
+    assert runner.built == ["a"] * 4
+
+
 def test_per_call_scope_builds_a_client_for_every_call(tmp_path: Path) -> None:
     runner = EmbedRunner()
     run_stage(_stage(runner, client_scope="per_call"), [_arm("a")], tmp_path / "o")

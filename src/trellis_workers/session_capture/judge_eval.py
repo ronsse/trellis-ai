@@ -59,9 +59,11 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -516,6 +518,7 @@ def judge_transcript(
     timeout: float,
     stores: StoreRegistry | None = None,
     attempt_id: str | None = None,
+    store_lock: AbstractContextManager[Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run one arm's judge and the production gates on one transcript.
 
@@ -523,13 +526,16 @@ def judge_transcript(
     ``attempt_id``. Nothing is written anywhere. *stores* selects the
     ``labels`` egress rule; ``None`` is the ``strict`` rule. *attempt_id*
     is the shared loop's; a fresh one is drawn when it is not given.
+    *store_lock*, when given, is held while *stores* are read, so arms run
+    on several threads read them one at a time.
     """
     call = _call_row(transcript_id, arm, attempt_id)
     call["egress_rule"] = EGRESS_RULE_STRICT if stores is None else EGRESS_RULE_LABELS
     if digest.is_empty:
         call["outcome"] = OUTCOME_SKIPPED_EMPTY
         return call, []
-    withheld = _eval_egress_permits(digest, arm, local=local, stores=stores)
+    with store_lock or nullcontext():
+        withheld = _eval_egress_permits(digest, arm, local=local, stores=stores)
     if withheld is not None:
         call["outcome"] = OUTCOME_EGRESS_WITHHELD
         call["egress_reason"] = withheld
@@ -720,6 +726,9 @@ class CaptureJudgeRunner:
         self._timeout = timeout
         self._include_ephemeral = include_ephemeral
         self._stores = stores
+        # Arms above concurrency 1 run on worker threads; the label stores
+        # are read under this lock, one egress check at a time.
+        self._store_lock = threading.Lock()
 
     def prepare(self, case: EvalCase) -> Any:
         path = Path(case.source)
@@ -756,6 +765,7 @@ class CaptureJudgeRunner:
             timeout=self._timeout,
             stores=self._stores,
             attempt_id=attempt_id,
+            store_lock=self._store_lock,
         )
         return _as_result(call, rows)
 
