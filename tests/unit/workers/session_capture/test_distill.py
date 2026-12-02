@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from trellis.llm.types import LLMResponse
 from trellis_workers.session_capture import distill
 from trellis_workers.session_capture.models import (
@@ -66,6 +68,27 @@ def test_parse_candidates_strips_nul_from_every_string_field() -> None:
     assert candidate.title == "Widget deploy needs the migrate flag first"
     assert candidate.memory.endswith(" tailend")
     assert candidate.signal == "failure"
+
+
+@pytest.mark.parametrize(
+    "raw_type",
+    ["factual", "note AKIAFAKEFAKEFAKEFAKE here", "", 7, None],
+)
+def test_memory_type_outside_the_two_legal_values_reads_as_semantic(
+    raw_type: object,
+) -> None:
+    """Only the rendered memory is secret-scanned, so ``memory_type`` must not
+    store whatever string the judge returned."""
+    raw = candidates_json(good_candidate(memory_type=raw_type))
+    result = distill.parse_candidates(raw, "sess-fake-0001")
+    assert result.candidates[0].memory_type == "semantic"
+
+
+@pytest.mark.parametrize("legal", sorted(distill.MEMORY_TYPES))
+def test_a_legal_memory_type_is_kept(legal: str) -> None:
+    raw = candidates_json(good_candidate(memory_type=legal))
+    result = distill.parse_candidates(raw, "sess-fake-0001")
+    assert result.candidates[0].memory_type == legal
 
 
 def test_a_title_of_only_nul_is_unusable_not_empty_titled() -> None:

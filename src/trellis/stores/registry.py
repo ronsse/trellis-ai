@@ -740,9 +740,10 @@ def _import_callable(
 
 
 def _mask_api_key(api_key: str | None) -> str:
-    """Mask an API key for safe logging — keep last 4 chars only.
+    """Mask an API key, keeping its last 4 chars.
 
-    Returns ``"<none>"`` when the key is empty / ``None``.
+    Returns ``"<none>"`` when the key is empty / ``None``. Not for log lines:
+    even a key's tail is key material, and no build log carries one.
     """
     if not api_key:
         return "<none>"
@@ -2671,7 +2672,6 @@ class StoreRegistry:
         workspace_headers = _resolve_workspace_headers(
             cfg, provider=provider, setting_prefix=setting_prefix
         )
-        masked = _mask_api_key(api_key)
 
         built: LLMClient | None = None
         chosen_model: str | None = None
@@ -2752,7 +2752,6 @@ class StoreRegistry:
             "llm_client_built",
             provider=provider,
             model=chosen_model,
-            masked_key=masked,
         )
         return built
 
@@ -2797,7 +2796,6 @@ class StoreRegistry:
 
         base_url = merged.get("base_url")
         model = merged.get("model")
-        masked = _mask_api_key(api_key)
 
         if provider == "openai":
             try:
@@ -2828,7 +2826,6 @@ class StoreRegistry:
                 "embedder_client_built",
                 provider=provider,
                 model=chosen_model,
-                masked_key=masked,
             )
             return embedder
 
@@ -2844,7 +2841,6 @@ class StoreRegistry:
                 "embedder_client_built",
                 provider=provider,
                 model=model,
-                masked_key=masked,
                 source="plugin",
             )
             return embedder_plugin  # type: ignore[no-any-return]

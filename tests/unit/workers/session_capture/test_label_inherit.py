@@ -446,6 +446,19 @@ class TestAReadThatCannotAnswerFailsClosed:
         assert report.sessions_skipped_egress_unreadable == 0
         assert sensitivity_of(_memory(registry)["metadata"]) == "restricted"
 
+    def test_a_session_whose_only_pack_line_did_not_parse_stamps_restricted(
+        self, tmp_path: Path
+    ) -> None:
+        registry = _registry(tmp_path)
+        _declare_local(registry)
+        _session(tmp_path / "projects", "not-a-pack-id")
+
+        report = _run(registry, tmp_path)
+
+        assert report.pack_ids_unparsed == 1
+        assert report.sessions_skipped_egress_unreadable == 0
+        assert sensitivity_of(_memory(registry)["metadata"]) == "restricted"
+
     def test_a_pack_event_whose_stored_payload_does_not_parse_stamps_restricted(
         self, tmp_path: Path
     ) -> None:
