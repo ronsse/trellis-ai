@@ -17,7 +17,13 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   ``apply`` that stamped the target but did not record the verdict is resumed
   by re-running it, unless that successor was archived since. The target is
   then withheld only by the pairwise supersession rule: while its successor is
-  a candidate in the same pack.
+  a candidate in the same pack. One ``apply`` of a proposal runs at a time: it
+  holds an exclusive lock file under the stores directory for its whole run,
+  and a second process that cannot take it is refused (``apply_in_progress``)
+  before reading anything. The lock decides only who may run now, never which
+  document is the successor. The successor carries the target's ``title``,
+  ``uri``, ``domain`` and ``content_tags`` (less its ``signal_quality``
+  verdict on the old text) beside its label.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
@@ -26,6 +32,10 @@ The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -62,6 +72,7 @@ from trellis.schemas.classification import (
     sensitivity_rank,
 )
 from trellis.stores.registry import StoreRegistry
+from trellis_cli.config import get_data_dir
 from trellis_cli.exit_codes import (
     EXIT_IDEMPOTENCY,
     EXIT_OK,
@@ -243,6 +254,72 @@ def _refuse_archived(
         )
 
 
+#: Target metadata keys the successor carries over, so the corrected memory
+#: ranks and filters as the one it replaces. The label is copied separately
+#: (``DATA_CLASSIFICATION_KEY``) and lifecycle, shadow tags and importance
+#: scores are not copied at all.
+_CARRIED_KEYS = ("title", "uri", "domain")
+
+#: ``content_tags`` fields that are a verdict on the target's old text rather
+#: than a property of its subject: a ``noise`` grade must not hide the fix.
+_UNCARRIED_TAG_FIELDS = ("signal_quality", "importance_scored_at")
+
+#: Directory under the stores directory holding ``apply`` lock files.
+_LOCK_DIRNAME = "locks"
+
+
+def _carried_metadata(target_metadata: dict[str, Any]) -> dict[str, Any]:
+    """The target's title, uri, domain and content tags, for its successor."""
+    carried = {k: target_metadata[k] for k in _CARRIED_KEYS if k in target_metadata}
+    tags = target_metadata.get("content_tags")
+    if isinstance(tags, dict):
+        carried["content_tags"] = {
+            k: v for k, v in tags.items() if k not in _UNCARRIED_TAG_FIELDS
+        }
+    return carried
+
+
+def _lock_path(registry: StoreRegistry, proposal_id: str) -> Path:
+    stores_dir = registry.stores_dir or (get_data_dir() / "stores")
+    digest = hashlib.sha256(proposal_id.encode()).hexdigest()[:32]
+    return stores_dir / _LOCK_DIRNAME / f"correction-apply-{digest}.lock"
+
+
+@contextmanager
+def _apply_lock(registry: StoreRegistry, proposal_id: str) -> Iterator[None]:
+    """Hold the one ``apply`` lock for ``proposal_id``, or refuse at once.
+
+    An exclusive, non-blocking ``flock`` on a file under the stores directory,
+    so it holds across processes that share those stores, and the kernel drops
+    it when its holder exits, crash included: no stale lease to expire. It is
+    not a lock between hosts that share only a remote operational database.
+    The file is left in place; unlinking it would let a third process lock a
+    fresh inode while the second still holds the old one.
+    """
+    try:
+        import fcntl  # noqa: PLC0415  (POSIX only)
+    except ImportError as exc:  # pragma: no cover - non-POSIX hosts
+        msg = "correction apply needs POSIX file locking, unavailable here"
+        raise _RefusedError(msg, EXIT_STORE, refusal="lock_unavailable") from exc
+    path = _lock_path(registry, proposal_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            msg = (
+                f"another apply of {proposal_id} is running; nothing was written. "
+                "Re-run after it finishes"
+            )
+            raise _RefusedError(
+                msg, EXIT_IDEMPOTENCY, refusal="apply_in_progress"
+            ) from None
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _record_apply_started(
     registry: StoreRegistry, proposal: CorrectionProposal, successor_id: str
 ) -> None:
@@ -293,7 +370,19 @@ def _record_applied(
 def apply_correction(
     registry: StoreRegistry, proposal_id: str, *, reason: str
 ) -> dict[str, Any]:
-    """Apply a pending proposal; return what was written. Raises ``_RefusedError``."""
+    """Apply a pending proposal; return what was written. Raises ``_RefusedError``.
+
+    The whole run, from the first read of the proposal, holds
+    :func:`_apply_lock`, so a concurrent ``apply`` neither applies the same
+    proposal nor writes a second successor.
+    """
+    with _apply_lock(registry, proposal_id):
+        return _apply_locked(registry, proposal_id, reason=reason)
+
+
+def _apply_locked(
+    registry: StoreRegistry, proposal_id: str, *, reason: str
+) -> dict[str, Any]:
     proposal = _require_proposal(registry, proposal_id)
     _require_pending(proposal)
     document_store = registry.knowledge.document_store
@@ -370,11 +459,13 @@ def apply_correction(
         _record_apply_started(registry, proposal, successor_id)
         # The metadata keys are a note for people; ownership is the event
         # just recorded, never these keys.
+        target_metadata = target.get("metadata") or {}
         metadata: dict[str, Any] = {
+            **_carried_metadata(target_metadata),
             "correction_of": proposal.target_id,
             "correction_proposal_id": proposal_id,
         }
-        label = (target.get("metadata") or {}).get(DATA_CLASSIFICATION_KEY)
+        label = target_metadata.get(DATA_CLASSIFICATION_KEY)
         if label is not None:
             metadata[DATA_CLASSIFICATION_KEY] = label
         command = build_evidence_ingest_command(
@@ -382,6 +473,8 @@ def apply_correction(
             metadata=metadata,
             doc_id=successor_id,
             requested_by=CORRECTIONS_CLI_SURFACE,
+            # A content write: new text under a new id, so its clock starts now.
+            preserve_updated_at=False,
             derive_idempotency=False,
         )
         result = build_curate_executor(registry, clearance=_CLI_CLEARANCE).execute(
