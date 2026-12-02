@@ -40,10 +40,17 @@ keeping, so a token built only of *word-shaped* parts is not a credential
 uppercase, Capitalised or CamelCase letters with optional trailing digits, a
 number, or a ULID, and at least one part holds a real word. One part that
 mixes case and digits the way random text does keeps the whole token in
-scope. Three limits remain, stated rather than fixed: a hex string never
-reaches 4.0 bits/char, so a bare hex key passes, as it did before; random
-lowercase letters in separated groups of sixteen or fewer read as words and
-pass; and an opaque mixed-case id that is not a secret is still blocked.
+scope. A ``NAME=value`` token whose name mentions a credential (``password``,
+``secret``, ``token``, ``key``, ``credential``) is never exempt, because the
+``key_value_secret`` pattern does not match a prefixed name such as
+``DB_PASSWORD`` and this heuristic is the only check such a line gets.
+
+Limits, stated rather than fixed. A hex string never reaches 4.0 bits/char,
+so a bare hex key passes, as it did before. Letters of one case shape in
+separated groups of sixteen or fewer read as words and pass even when random,
+and so does a passphrase of joined dictionary words or CamelCase words outside
+a credential-named assignment. A ULID is exempt, so a ULID used as a bearer
+token passes. An opaque mixed-case id that is not a secret is still blocked.
 """
 
 from __future__ import annotations
@@ -109,11 +116,17 @@ _REAL_WORD_RE = re.compile(r"[a-z]{5,}|[A-Z][a-z]{4,}|[A-Z]{5,}")
 #: A ULID: 26 Crockford base32 characters, the first at most ``7``. Trellis
 #: ids are ULIDs. Base32 secrets (TOTP seeds) use ``A-Z2-7`` and cannot start
 #: with ``0``, so the leading-zero requirement keeps them in scope.
-_ULID_RE = re.compile(r"0[0-7][0-9A-HJKMNP-TV-Z]{24}")
+# A ULID minted between 2004 and 2039 starts ``01``; RFC 4648 base32 has no
+# ``0`` or ``1``, so a base32 secret cannot match.
+_ULID_RE = re.compile(r"01[0-9A-HJKMNP-TV-Z]{24}")
+_CREDENTIAL_NAME_RE = re.compile(r"pass|pwd|secret|token|key|credential", re.IGNORECASE)
 
 
 def _is_built_of_words(token: str) -> bool:
     """``True`` iff every separator-delimited part of *token* is word-shaped."""
+    name, assigned, _value = token.partition("=")
+    if assigned and _CREDENTIAL_NAME_RE.search(name):
+        return False
     parts = [part for part in _PART_SEPARATORS_RE.split(token) if part]
     if not parts or not all(
         _WORD_PART_RE.fullmatch(part) or _ULID_RE.fullmatch(part) for part in parts
