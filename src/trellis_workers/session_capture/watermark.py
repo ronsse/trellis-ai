@@ -160,8 +160,8 @@ class WatermarkStore:
 
         Returns the count so far, ``0`` when the path has no cursor. The count
         lives beside ``(mtime, size)`` and is dropped by the next
-        :meth:`record`, so it measures consecutive failures on one state of
-        the file.
+        :meth:`record`, so it measures consecutive failures since the cursor
+        last moved, whether or not the file grew in between.
         """
         cursor = self._cursors.get(str(file_path))
         if cursor is None:
