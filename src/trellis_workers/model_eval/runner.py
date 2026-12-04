@@ -297,9 +297,10 @@ def _corpus_ready_arms(
     corpus: CorpusStep, arms: list[EvalArm], out_dir: Path
 ) -> list[EvalArm]:
     """The arms each of whose corpus batches has a row with a ready outcome."""
+    rows = read_jsonl(out_dir / corpus.calls_file)
     outcomes = {
         (str(row.get(corpus.case_key)), str(row.get("arm"))): str(row.get("outcome"))
-        for row in read_jsonl(out_dir / corpus.calls_file)
+        for row in rows
     }
     ready: list[EvalArm] = []
     for arm in arms:
@@ -313,6 +314,15 @@ def _corpus_ready_arms(
                 "model_eval_corpus_incomplete", arm=arm.name, batches=len(blocked)
             )
             continue
+        if corpus.check_ready is not None:
+            problem = corpus.check_ready(
+                arm, [row for row in rows if row.get("arm") == arm.name]
+            )
+            if problem is not None:
+                logger.warning(
+                    "model_eval_corpus_unusable", arm=arm.name, problem=problem
+                )
+                continue
         ready.append(arm)
     return ready
 
@@ -327,8 +337,9 @@ def run_stage(
 ) -> dict[str, Any]:
     """Run every arm of *stage* on every case, then score what is on disk.
 
-    *settings* are run-wide values recorded on every call row (corpus batch
-    rows included); a resume under a different value is refused. *labels* is
+    *settings* are run-wide values recorded on every call row (on corpus batch
+    rows, the ones :attr:`~.contract.CorpusStep.settings` names); a resume
+    under a different value is refused. *labels* is
     passed to the scorer as is. With a :attr:`~.contract.EvalStage.corpus`
     step, every arm's pending batches run first, and an arm's cases run only
     once its corpus is complete.
@@ -341,15 +352,19 @@ def run_stage(
     prepare_output_dir(out_dir, private_data=stage.private_data)
     loop = _Loop.of_stage(stage)
     corpus_loop = None if stage.corpus is None else _Loop.of_corpus(stage, stage.corpus)
+    corpus_settings = run_settings
+    if stage.corpus is not None and stage.corpus.settings is not None:
+        kept = stage.corpus.settings
+        corpus_settings = {k: v for k, v in run_settings.items() if k in kept}
     # Every refusal comes before any call, the corpus file's included.
-    recorded = {
-        each.calls_file: read_jsonl(out_dir / each.calls_file)
-        for each in (loop, corpus_loop)
-        if each is not None
-    }
-    for rows in recorded.values():
+    recorded: dict[str, list[dict[str, Any]]] = {}
+    for each, each_settings in ((loop, run_settings), (corpus_loop, corpus_settings)):
+        if each is None:
+            continue
+        rows = read_jsonl(out_dir / each.calls_file)
         refuse_changed_arms(rows, arms, hint=stage.fingerprint_hint)
-        refuse_changed_settings(rows, run_settings)
+        refuse_changed_settings(rows, each_settings)
+        recorded[each.calls_file] = rows
 
     ready_arms = arms
     if stage.corpus is not None and corpus_loop is not None:
@@ -363,7 +378,7 @@ def run_stage(
                         continue
                     yield arm, batch, corpus.runner.prepare(batch)
 
-        _drive(corpus_loop, arms, pending_batches(), out_dir, run_settings)
+        _drive(corpus_loop, arms, pending_batches(), out_dir, corpus_settings)
         ready_arms = _corpus_ready_arms(corpus, arms, out_dir)
 
     done = _done(recorded[loop.calls_file], stage.case_key)

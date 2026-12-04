@@ -1249,3 +1249,29 @@ def test_estimated_cost_needs_both_prices(tmp_path: Path) -> None:
     )
     assert report["arms"]["half"]["estimated_cost_usd"] is None
     assert report["arms"]["free"]["estimated_cost_usd"] is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"api_key": "sk-7f3a9c"},
+        {"api_key_env": "sk-7f3a9c", "model": None},
+        {"k": "sk-7f3a9c", "model": None},
+    ],
+    ids=["extra-field", "key-as-variable", "whole-arm-in-error"],
+)
+def test_an_arm_file_error_never_prints_a_key(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    sentinel = "sk-7f3a9c"
+    # Short, and first: pydantic cuts a long input's repr, so a later or
+    # longer value could escape this check by truncation alone.
+    arm = {**fields, **_arm().model_dump()}
+    arm.update(fields)
+    arm = {k: v for k, v in arm.items() if v is not None}
+    json_file = tmp_path / "arms.json"
+    json_file.write_text(json.dumps({"arms": [arm]}))
+    with pytest.raises(EvalConfigError) as caught:
+        load_arms(json_file)
+    assert sentinel not in str(caught.value)
+    assert "arms.0" in str(caught.value)

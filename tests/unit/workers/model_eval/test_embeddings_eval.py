@@ -64,8 +64,10 @@ class FakeEmbedder:
         *,
         fail_on: int | None = None,
         interrupt_on: int | None = None,
+        vectors: dict[str, list[float]] | None = None,
     ) -> None:
         self.calls = calls
+        self._vectors = _VECTORS if vectors is None else vectors
         self._fail_on = fail_on
         self._interrupt_on = interrupt_on
 
@@ -78,7 +80,7 @@ class FakeEmbedder:
             msg = "synthetic transport failure"
             raise RuntimeError(msg)
         return EmbedReply(
-            vectors=[_VECTORS[text] for text in texts],
+            vectors=[self._vectors[text] for text in texts],
             prompt_tokens=sum(len(text.split()) for text in texts),
         )
 
@@ -520,8 +522,10 @@ def test_the_command_exits_the_same_whatever_the_format(
         payload = json.loads(out)
         assert payload["status"] == "ok"
         assert payload["arms"]["arm-a"]["queries_scored"] == 2
+        assert payload["common_queries"] == 2
     else:
-        assert "arm-a: corpus_complete=True scored=2" in out
+        assert "arm-a: corpus_complete=True own: scored=2" in out
+        assert "common queries (scored by every arm): 2" in out
 
     (tmp_path / "repo/.git").mkdir(parents=True)
     with capture_logs():
@@ -544,3 +548,314 @@ def test_the_command_is_dispatched_from_the_capture_entry_point(
     )
     assert entry.main(["eval-embeddings", "--corpus", "x"]) == 0
     assert seen == [["--corpus", "x"]]
+
+
+# --- gate fixes: common set, vector files, keys, settings, vectors ------------
+
+_MIXED_QUERIES = [
+    {
+        "query_id": "q1",
+        "text": "first question",
+        "relevant_ids": ["d3", "d1"],
+        "sensitivity": "public",
+    },
+    {
+        "query_id": "q2",
+        "text": "second question",
+        "relevant_ids": ["d2"],
+        "sensitivity": "restricted",
+    },
+    {"query_id": "q3", "text": "third question", "relevant_ids": ["d1"]},
+]
+
+
+def test_arms_are_compared_on_the_queries_every_arm_scored(tmp_path: Path) -> None:
+    corpus = _write_jsonl(
+        tmp_path / "c.jsonl", [{**row, "sensitivity": "public"} for row in _CORPUS]
+    )
+    queries = _write_jsonl(tmp_path / "q.jsonl", _MIXED_QUERIES)
+    report = run_eval(
+        corpus,
+        queries,
+        [_arm("hosted", local=False), _arm("onhost", local=True)],
+        tmp_path / "out",
+        ks=[1],
+        build_client=_builder({}),
+    )
+    hosted, onhost = report["arms"]["hosted"], report["arms"]["onhost"]
+    # The hosted arm is sent q1 only (public); q2 is restricted, q3 unlabelled.
+    assert hosted["queries_scored"] == 1
+    assert onhost["queries_scored"] == 3
+    # Per arm: q1 has d3 at rank 1 and d1 at 2 (recall@1 0.5), q2 and q3 1.0.
+    assert onhost["metrics"]["recall@1"] == pytest.approx(2.5 / 3, abs=1e-4)
+    assert report["common_queries"] == 1
+    for arm in (hosted, onhost):
+        assert arm["common"]["queries"] == 1
+    assert onhost["common"]["metrics"]["recall@1"] == 0.5
+    assert onhost["common"]["metrics"]["recall@1_ci95"] is None
+    summary = json.loads((tmp_path / "out/summary-onhost.json").read_text())
+    assert summary["common"] == onhost["common"]
+    text = ev._text_report(report)
+    assert "common queries (scored by every arm): 1" in text
+    assert "onhost: corpus_complete=True own: scored=3 recall@1=0.8333" in text
+    assert "common: scored=1 recall@1=0.5 " in text
+
+
+def _lose_a_batch_before_the_queries(inputs: tuple[Path, Path], out: Path) -> Path:
+    # Calls 1-3 are the corpus's three batches; call 4 is the first query.
+    with pytest.raises(KeyboardInterrupt):
+        run_eval(
+            *inputs,
+            [_arm("lost")],
+            out,
+            build_client=_builder({}, lost={"interrupt_on": 4}),
+        )
+    return out / "vectors/lost/batch-000001.npz"
+
+
+def test_a_lost_vector_file_fails_its_arm_by_name_and_spares_the_others(
+    tmp_path: Path, inputs: tuple[Path, Path]
+) -> None:
+    out = tmp_path / "out"
+    _lose_a_batch_before_the_queries(inputs, out).unlink()
+    log: dict[str, list[list[str]]] = {}
+    with capture_logs() as logs:
+        report = run_eval(
+            *inputs, [_arm("lost"), _arm("steady")], out, build_client=_builder(log)
+        )
+    lost = report["arms"]["lost"]
+    assert lost["corpus"]["complete"] is False
+    assert "batch-000001: its vector file is missing" in lost["corpus"]["vectors_error"]
+    assert "delete the row for batch-000001" in lost["corpus"]["vectors_error"]
+    # Never scored on a shrunken index, and never counted as withheld.
+    assert lost["queries_scored"] == 0
+    assert "lost" not in log
+    assert {r["arm"] for r in read_jsonl(out / "calls.jsonl")} == {"steady"}
+    assert report["arms"]["steady"]["queries_scored"] == 2
+    assert any(e["event"] == "model_eval_corpus_unusable" for e in logs)
+
+    # Deleting the named row re-embeds that batch and the arm's queries follow.
+    kept = [
+        r
+        for r in read_jsonl(out / "corpus_calls.jsonl")
+        if (r["arm"], r["batch_id"]) != ("lost", "batch-000001")
+    ]
+    _write_jsonl(out / "corpus_calls.jsonl", kept)
+    retry: dict[str, list[list[str]]] = {}
+    again = run_eval(
+        *inputs, [_arm("lost"), _arm("steady")], out, build_client=_builder(retry)
+    )
+    assert retry["lost"][0] == ["gamma note", "delta note"]
+    assert again["arms"]["lost"]["queries_scored"] == 2
+    assert again["arms"]["lost"]["corpus"]["vectors_error"] is None
+
+
+def test_a_vector_file_short_of_its_row_fails_its_arm(
+    tmp_path: Path, inputs: tuple[Path, Path]
+) -> None:
+    out = tmp_path / "out"
+    path = _lose_a_batch_before_the_queries(inputs, out)
+    with np.load(path, allow_pickle=False) as data:
+        ids, vectors = list(data["ids"]), data["vectors"]
+    with path.open("wb") as handle:
+        np.savez(handle, ids=np.asarray(ids[:1]), vectors=vectors[:1])
+    report = run_eval(*inputs, [_arm("lost")], out, build_client=_builder({}))
+    error = report["arms"]["lost"]["corpus"]["vectors_error"]
+    assert "holds 1 ids, its row says 2 were embedded" in error
+    assert report["arms"]["lost"]["queries_scored"] == 0
+
+
+@pytest.mark.parametrize("output_format", ["json", "text"])
+def test_a_truncated_vector_file_is_a_clean_arm_error_on_the_command_line(
+    tmp_path: Path,
+    inputs: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    output_format: str,
+) -> None:
+    out = tmp_path / "out"
+    path = _lose_a_batch_before_the_queries(inputs, out)
+    path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+    arms = tmp_path / "arms.json"
+    arms.write_text(
+        json.dumps(
+            {
+                "arms": [
+                    _arm("lost").model_dump(mode="json"),
+                    _arm("steady").model_dump(mode="json"),
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(
+        ev, "OpenAICompatibleEmbedder", lambda arm, timeout: FakeEmbedder([])
+    )
+    corpus, queries = inputs
+    argv = ["--corpus", str(corpus), "--queries", str(queries), "--arms", str(arms)]
+    with capture_logs():
+        code = ev.eval_embeddings_main(
+            [*argv, "--output", str(out), "--format", output_format]
+        )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Traceback" not in captured.out + captured.err
+    if output_format == "json":
+        payload = json.loads(captured.out)
+        assert payload["status"] == "ok"
+        lost = payload["arms"]["lost"]
+        assert (
+            "batch-000001: its vector file is unreadable"
+            in (lost["corpus"]["vectors_error"])
+        )
+        assert payload["arms"]["steady"]["queries_scored"] == 2
+    else:
+        assert "lost: vectors_error: batch-000001: its vector file is unreadable" in (
+            captured.out
+        )
+    # The other arm's finished rows are on disk.
+    steady = [r for r in read_jsonl(out / "calls.jsonl") if r["arm"] == "steady"]
+    assert len(steady) == 3
+
+
+_SENTINEL = "sk-fake-sentinel-7f3a9c"
+
+
+@pytest.mark.parametrize(
+    "arm_fields",
+    [
+        {"api_key": _SENTINEL},
+        {"api_key_env": _SENTINEL},
+        {"api_key": _SENTINEL, "model": None},
+    ],
+    ids=["extra-field", "key-as-variable", "whole-arm-in-error"],
+)
+def test_an_arm_file_error_never_prints_a_key(
+    tmp_path: Path,
+    inputs: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    arm_fields: dict[str, Any],
+) -> None:
+    # Sentinel fields first: pydantic cuts a long input's repr, so a later
+    # value could escape this check by truncation alone.
+    arm = {**arm_fields, **_arm().model_dump(mode="json")}
+    arm.update(arm_fields)
+    arm = {k: v for k, v in arm.items() if v is not None}
+    arms = tmp_path / "arms.json"
+    arms.write_text(json.dumps({"arms": [arm]}))
+    with pytest.raises(EvalConfigError) as caught:
+        ev.load_arms(arms)
+    assert _SENTINEL not in str(caught.value)
+    assert "arms.0" in str(caught.value)
+    corpus, queries = inputs
+    argv = ["--corpus", str(corpus), "--queries", str(queries), "--arms", str(arms)]
+    with capture_logs():
+        code = ev.eval_embeddings_main(
+            [*argv, "--output", str(tmp_path / "out"), "--format", "json"]
+        )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert json.loads(captured.out)["status"] == "error"
+    assert _SENTINEL not in captured.out
+    assert _SENTINEL not in captured.err
+
+
+def test_a_yaml_error_beside_a_key_never_prints_it(tmp_path: Path) -> None:
+    arms = tmp_path / "arms.yaml"
+    arms.write_text(f"arms:\n  - name: a\n    api_key: {_SENTINEL}\n   bad: [\n")
+    with pytest.raises(EvalConfigError, match="YAML error at line") as caught:
+        ev.load_arms(arms)
+    assert _SENTINEL not in str(caught.value)
+
+
+def test_local_must_be_a_real_boolean(tmp_path: Path) -> None:
+    arms = tmp_path / "arms.json"
+    arms.write_text(json.dumps({"arms": [{**_arm().model_dump(), "local": "true"}]}))
+    with pytest.raises(EvalConfigError, match="local"):
+        ev.load_arms(arms)
+    yaml_arms = tmp_path / "arms.yaml"
+    yaml_arms.write_text(
+        "arms:\n  - name: a\n    model: m\n    api_key_env: K\n    local: true\n"
+    )
+    assert ev.load_arms(yaml_arms)[0].local is True
+
+
+def test_a_changed_queries_file_neither_refuses_nor_re_embeds_the_corpus(
+    tmp_path: Path, inputs: tuple[Path, Path]
+) -> None:
+    corpus, queries = inputs
+    out = tmp_path / "out"
+    with pytest.raises(KeyboardInterrupt):
+        run_eval(
+            corpus,
+            queries,
+            [_arm()],
+            out,
+            build_client=_builder({}, **{"arm-a": {"interrupt_on": 2}}),
+        )
+    (row,) = read_jsonl(out / "corpus_calls.jsonl")
+    assert "corpus_sha256" in row
+    assert "queries_sha256" not in row
+    changed_queries = _write_jsonl(tmp_path / "queries2.jsonl", _QUERIES[:2])
+    log: dict[str, list[list[str]]] = {}
+    report = run_eval(
+        corpus, changed_queries, [_arm()], out, build_client=_builder(log)
+    )
+    assert ["alpha note", "beta note"] not in log["arm-a"]
+    assert report["arms"]["arm-a"]["queries_scored"] == 2
+    # Query rows still record, and are refused on, both digests.
+    assert all("queries_sha256" in r for r in read_jsonl(out / "calls.jsonl"))
+    with pytest.raises(EvalConfigError, match="queries_sha256"):
+        run_eval(corpus, queries, [_arm()], out, build_client=_builder({}))
+
+
+def test_ranking_is_by_cosine_not_by_vector_length(tmp_path: Path) -> None:
+    # A long vector in a worse direction wins a dot product, never a cosine.
+    vectors = {
+        "long note": [10.0, 1.0],
+        "near note": [0.6, 0.8],
+        "the question": [0.0, 2.0],
+    }
+    corpus = _write_jsonl(
+        tmp_path / "c.jsonl",
+        [{"id": "long", "text": "long note"}, {"id": "near", "text": "near note"}],
+    )
+    queries = _write_jsonl(
+        tmp_path / "q.jsonl",
+        [{"query_id": "q", "text": "the question", "relevant_ids": ["near"]}],
+    )
+    report = run_eval(
+        corpus,
+        queries,
+        [_arm()],
+        tmp_path / "out",
+        ks=[1],
+        build_client=lambda arm: FakeEmbedder([], vectors=vectors),
+    )
+    (call,) = read_jsonl(tmp_path / "out/calls.jsonl")
+    assert call["relevant"] == [{"id": "near", "grade": 1, "rank": 1}]
+    assert report["arms"]["arm-a"]["metrics"]["recall@1"] == 1.0
+
+
+class _Reply:
+    def __init__(self, vectors: list[list[float]]) -> None:
+        self._vectors = vectors
+
+    def embed_batch(self, texts: list[str]) -> EmbedReply:
+        return EmbedReply(vectors=self._vectors, prompt_tokens=None)
+
+
+@pytest.mark.parametrize(
+    ("vectors", "error"),
+    [
+        ([[1.0, 0.0], [0.0, 0.0]], "reply_zero_vector"),
+        ([[1.0, 0.0], [math.inf, 0.0]], "reply_not_finite"),
+        ([[1.0, 0.0], [math.nan, 1.0]], "reply_not_finite"),
+        ([[1.0, 0.0], [1e300, 0.0]], "reply_not_finite"),
+    ],
+)
+def test_a_vector_with_no_direction_is_a_failed_call(
+    vectors: list[list[float]], error: str
+) -> None:
+    sent = ev._send(_Reply(vectors), ["a", "b"], dimensions=None)
+    assert sent.vectors is None
+    assert sent.error == error

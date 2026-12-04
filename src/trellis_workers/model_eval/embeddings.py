@@ -13,28 +13,36 @@ operator supplies (none ships in the repo):
 * an **arm** file (YAML or JSON, ``{"arms": [...]}``), one
   :class:`EmbedArm` per model: its OpenAI-compatible endpoint (a local
   server, the router or a hosted API), the environment variable naming its
-  key, optional ``dimensions``, a ``batch_size``, a ``concurrency`` and
-  optional prices.
+  key, optional ``dimensions`` (which production's embed path cannot send:
+  a shortened arm measures a configuration production cannot run yet), a
+  ``batch_size``, a ``concurrency`` and optional prices.
 
 Per arm it embeds the corpus once, in batches (the model-eval harness's
 corpus step, resumable batch by batch), then embeds each query and ranks the
 arm's corpus by cosine similarity in memory. The scorer reports recall@k for
-each requested k, MRR and nDCG@10 over the scored queries, each with a
-bootstrap 95% interval, beside tokens, latency and cost.
+each requested k, MRR and nDCG@10 over each arm's scored queries, and again
+over the **common set** (the queries every arm scored ``ok``, with its count),
+each with a bootstrap 95% interval, beside tokens, latency and cost. Compare
+arms on the common set: a withheld query leaves only its arm's denominator,
+so two arms' own figures can rest on different queries.
 
 **What it embeds.** A corpus row's text is cut at
-:data:`~trellis.retrieve.embed_limits.EMBED_INPUT_CHAR_CAP`, as ingest cuts a
-document's; a query is embedded as given, as retrieval embeds an intent.
+:data:`~trellis.retrieve.embed_limits.EMBED_INPUT_CHAR_CAP`, as the document
+write hook cuts a document's. That matches the hook only: corpus ingest
+chunks a long file instead, and a reference served by its summary is
+embedded from that summary, so give such rows the text production embeds. A
+query is embedded as given, as retrieval embeds an intent.
 
 **Egress.** A row reaches an arm only when
 :func:`~trellis.llm.egress.may_reach_route` admits its label on that arm's
 route, and the route is local only when the arm says ``local: true``, read
 through :meth:`~trellis.llm.egress.EgressGate.for_embedder` as production
-reads ``embeddings.local``. A row with no label is judged ``restricted``, the
-rule the judge stage applies to content it cannot read: an unlabelled file
-reaches no route that is not declared local. A withheld corpus row is counted
-on its batch row and is absent from that arm's index (a relevant id withheld
-is a miss for that arm, and is counted); a withheld query is an outcome
+reads ``embeddings.local``. A row with no label is judged ``restricted``,
+stricter than production, which reads an unlabelled document as
+``internal``: an unlabelled file reaches no route that is not declared local.
+A withheld corpus row is counted on its batch row and is absent from that
+arm's index (a relevant id withheld is a miss for that arm, and is counted);
+a withheld query is an outcome
 (``withheld``), never sent and never scored.
 
 **Relevant ids missing from the corpus** are counted, per query and in the
@@ -44,7 +52,10 @@ relevant ids is in the corpus is ``skipped`` (``no_relevant_in_corpus``).
 Output, in a directory refused inside a git work tree: ``corpus_calls.jsonl``
 (one row per arm and batch), ``calls.jsonl`` (one row per arm and query, with
 each relevant id's rank), ``vectors/<arm>/<batch>.npz`` (float32 vectors and
-their ids) and ``summary-<arm>.json``.
+their ids) and ``summary-<arm>.json``. Every ``ok`` batch must keep its file,
+holding as many ids as its row embedded; a lost, short or unreadable file
+fails its arm by name (``corpus.vectors_error``), never the run, and is never
+read as a withheld row.
 """
 
 from __future__ import annotations
@@ -87,6 +98,7 @@ from trellis_workers.model_eval.contract import (
     EvalCase,
     EvalConfigError,
     EvalStage,
+    describe_unusable_file,
 )
 from trellis_workers.model_eval.files import open_private, read_jsonl, write_private
 from trellis_workers.model_eval.runner import run_stage
@@ -173,14 +185,17 @@ class EmbedArm(EvalArm):
     base_url: str | None = None
     #: Name of the environment variable holding the key, read only when the
     #: client is built. An endpoint that needs no key still needs it set.
-    api_key_env: str = Field(min_length=1)
+    api_key_env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     provider: Literal["openai"] = "openai"
-    #: Sent as ``dimensions`` when set (for models that can shorten).
+    #: Sent as ``dimensions`` when set (for models that can shorten). The
+    #: production embed path cannot send it, so a shortened arm measures a
+    #: configuration production cannot run yet.
     dimensions: int | None = Field(default=None, gt=0)
     batch_size: int = Field(default=DEFAULT_BATCH_SIZE, gt=0, le=2048)
     #: The operator's declaration that this endpoint keeps data on the host,
-    #: as ``embeddings.local`` in ``config.yaml``; never inferred.
-    local: bool = False
+    #: as ``embeddings.local`` in ``config.yaml``; never inferred. Strict: the
+    #: string ``"true"`` is refused, not read as a declaration.
+    local: bool = Field(default=False, strict=True)
 
     def fingerprint_fields(self) -> dict[str, Any]:
         """Everything a call or a batch depends on, never the key's variable."""
@@ -217,8 +232,9 @@ def load_arms(path: Path) -> list[EmbedArm]:
         )
         return EmbedArmFile.model_validate(raw).arms
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        msg = f"arm file {path} is not usable: {exc}"
-        raise EvalConfigError(msg) from exc
+        # Never the error's own text: it can quote a key typed into the file.
+        msg = f"arm file {path} is not usable: {describe_unusable_file(exc)}"
+        raise EvalConfigError(msg) from None
 
 
 def _load_jsonl(path: Path, kind: str) -> list[dict[str, Any]]:
@@ -395,7 +411,9 @@ class _Sent:
     empty: bool = False
 
 
-def _send(client: Embedder, texts: list[str], *, dimensions: int | None) -> _Sent:
+def _send(  # noqa: PLR0911 - one return per named outcome
+    client: Embedder, texts: list[str], *, dimensions: int | None
+) -> _Sent:
     """The stage's one embedder call; every egress check is made before it."""
     started = time.monotonic()
     try:
@@ -414,9 +432,14 @@ def _send(client: Embedder, texts: list[str], *, dimensions: int | None) -> _Sen
     lengths = {len(vector) for vector in reply.vectors}
     if len(reply.vectors) != len(texts) or len(lengths) != 1 or 0 in lengths:
         return _Sent(None, usage, error="reply_shape")
-    matrix = np.asarray(reply.vectors, dtype=np.float32)
+    with np.errstate(over="ignore"):
+        # A value past float32's range becomes inf, refused just below.
+        matrix = np.asarray(reply.vectors, dtype=np.float32)
     if not np.isfinite(matrix).all():
         return _Sent(None, usage, error="reply_not_finite")
+    if not np.linalg.norm(matrix, axis=1).all():
+        # A zero vector has no direction: cosine against it is undefined.
+        return _Sent(None, usage, error="reply_zero_vector")
     if dimensions is not None and matrix.shape[1] != dimensions:
         return _Sent(None, usage, error="reply_dimensions")
     return _Sent(matrix, usage)
@@ -465,24 +488,92 @@ def _unit_rows(matrix: np.ndarray) -> np.ndarray:
     return np.asarray(matrix / np.where(norms == 0, 1.0, norms), dtype=np.float32)
 
 
-def load_arm_index(out_dir: Path, arm_name: str, batch_ids: Sequence[str]) -> ArmIndex:
-    """The arm's batches, in batch order; a batch with no file sent nothing."""
+class ArmVectorsError(Exception):
+    """An arm's stored corpus vectors disagree with its batch rows.
+
+    It fails that arm only: its queries are not run, and the other arms go on.
+    """
+
+
+def _retry_hint(batch_id: str) -> str:
+    return (
+        f"; delete the row for {batch_id} from {CORPUS_CALLS_FILE} "
+        "(and that arm's rows from calls.jsonl, if any) to embed it again"
+    )
+
+
+def _read_batch_file(path: Path, batch_id: str) -> tuple[list[str], np.ndarray]:
+    if not path_is_present(path):
+        msg = f"{batch_id}: its vector file is missing{_retry_hint(batch_id)}"
+        raise ArmVectorsError(msg)
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            ids = [str(each) for each in data["ids"]]
+            vectors = np.asarray(data["vectors"], dtype=np.float32)
+    except Exception as exc:
+        # GRACEFUL-DEGRADATION: a truncated or corrupt file fails its arm with
+        # a named error; numpy and zipfile raise several unrelated types.
+        msg = (
+            f"{batch_id}: its vector file is unreadable "
+            f"({type(exc).__name__}){_retry_hint(batch_id)}"
+        )
+        raise ArmVectorsError(msg) from None
+    if vectors.ndim != 2 or vectors.shape[0] != len(ids):  # noqa: PLR2004 - a matrix
+        msg = (
+            f"{batch_id}: its vector file is malformed "
+            f"(ids {len(ids)}, vectors {vectors.shape}){_retry_hint(batch_id)}"
+        )
+        raise ArmVectorsError(msg)
+    return ids, vectors
+
+
+def load_arm_index(
+    out_dir: Path, arm_name: str, embedded: Mapping[str, int]
+) -> ArmIndex:
+    """The arm's index from its ``ok`` batches, in the order given.
+
+    *embedded* maps each ``ok`` batch's id to the ``rows_embedded`` on its
+    row; a ``withheld`` or ``skipped`` batch sent nothing and has no file.
+
+    Raises:
+        ArmVectorsError: an ``ok`` batch's file is missing, unreadable, or
+            holds a different number of ids from its row.
+    """
     ids: list[str] = []
     blocks: list[np.ndarray] = []
-    for batch_id in batch_ids:
+    for batch_id, expected in embedded.items():
         path = out_dir / VECTORS_DIR / arm_name / f"{batch_id}.npz"
-        if not path_is_present(path):
-            continue
-        with np.load(path, allow_pickle=False) as data:
-            ids.extend(str(each) for each in data["ids"])
-            blocks.append(np.asarray(data["vectors"], dtype=np.float32))
+        batch_ids, vectors = _read_batch_file(path, batch_id)
+        if len(batch_ids) != expected:
+            msg = (
+                f"{batch_id}: its vector file holds {len(batch_ids)} ids, "
+                f"its row says {expected} were embedded{_retry_hint(batch_id)}"
+            )
+            raise ArmVectorsError(msg)
+        ids.extend(batch_ids)
+        blocks.append(vectors)
     if not blocks:
         return ArmIndex([], np.zeros((0, 0), dtype=np.float32))
     widths = {block.shape[1] for block in blocks}
     if len(widths) != 1:
-        msg = f"arm {arm_name!r}: corpus batches hold vectors of widths {widths}"
-        raise EvalConfigError(msg)
+        msg = (
+            f"corpus batches hold vectors of widths {sorted(widths)}; delete "
+            f"this arm's rows from {CORPUS_CALLS_FILE} to embed it again"
+        )
+        raise ArmVectorsError(msg)
     return ArmIndex(ids, _unit_rows(np.vstack(blocks)))
+
+
+def embedded_batches(
+    batches: Sequence[EvalCase], rows: Sequence[Mapping[str, Any]]
+) -> dict[str, int]:
+    """``batch_id -> rows_embedded`` for one arm's ``ok`` rows, in batch order."""
+    ok = {
+        str(row.get("batch_id")): int(row.get("rows_embedded") or 0)
+        for row in rows
+        if row.get("outcome") == OUTCOME_OK
+    }
+    return {b.case_id: ok[b.case_id] for b in batches if b.case_id in ok}
 
 
 # ---------------------------------------------------------------------------
@@ -666,12 +757,36 @@ class QueryRunner:
     def build_client(self, arm: EmbedArm) -> Embedder:
         return self._build(arm)
 
+    def check_corpus(self, arm: EmbedArm, rows: list[dict[str, Any]]) -> str | None:
+        """The corpus step's ``check_ready``: load and keep the arm's index.
+
+        Every ``ok`` batch must have its file, holding as many ids as its row
+        says it embedded; anything else is the arm's problem, never a run abort.
+        """
+        try:
+            index = load_arm_index(
+                self._out_dir,
+                arm.name,
+                embedded_batches(self._corpus.batches(arm), rows),
+            )
+        except ArmVectorsError as exc:
+            return str(exc)
+        with self._lock:
+            self._indexes[arm.name] = index
+        return None
+
     def _index(self, arm: EmbedArm) -> ArmIndex:
         with self._lock:
             if arm.name not in self._indexes:
-                batch_ids = [batch.case_id for batch in self._corpus.batches(arm)]
+                # Unreachable through run_stage, which checks every arm first.
+                rows = read_jsonl(self._out_dir / CORPUS_CALLS_FILE)
                 self._indexes[arm.name] = load_arm_index(
-                    self._out_dir, arm.name, batch_ids
+                    self._out_dir,
+                    arm.name,
+                    embedded_batches(
+                        self._corpus.batches(arm),
+                        [row for row in rows if row.get("arm") == arm.name],
+                    ),
                 )
             return self._indexes[arm.name]
 
@@ -786,25 +901,36 @@ class RecallScorer:
         calls = read_jsonl(out_dir / CALLS_FILE)
         corpus_calls = read_jsonl(out_dir / CORPUS_CALLS_FILE)
         summaries: dict[str, Any] = {}
+        scored_by_arm: dict[str, list[dict[str, Any]]] = {}
         for arm in arms:
             mine = [c for c in calls if c.get("arm") == arm.name]
             batches = [c for c in corpus_calls if c.get("arm") == arm.name]
-            expected = {b.case_id for b in self._corpus.batches(arm)}
+            expected_batches = self._corpus.batches(arm)
+            expected = {b.case_id for b in expected_batches}
             ready = {
                 str(c.get("batch_id"))
                 for c in batches
                 if c.get("outcome") in {OUTCOME_OK, OUTCOME_WITHHELD, OUTCOME_SKIPPED}
             }
+            vectors_error: str | None = None
+            try:
+                load_arm_index(
+                    out_dir, arm.name, embedded_batches(expected_batches, batches)
+                )
+            except ArmVectorsError as exc:
+                vectors_error = str(exc)
             scored = [c for c in mine if c.get("outcome") == OUTCOME_OK]
+            scored_by_arm[arm.name] = scored
             totals = usage_totals([*batches, *mine])
-            summary: dict[str, Any] = {
+            summaries[arm.name] = {
                 "arm": arm.name,
                 "model": arm.model,
                 "local": arm.local,
                 "corpus": {
                     **core_summary(arm, batches),
                     "batches_expected": len(expected),
-                    "complete": expected <= ready,
+                    "complete": expected <= ready and vectors_error is None,
+                    "vectors_error": vectors_error,
                     "rows_embedded": _column_sum(batches, "rows_embedded"),
                     "rows_withheld": _column_sum(batches, "rows_withheld"),
                 },
@@ -821,17 +947,42 @@ class RecallScorer:
                     "estimated_cost_usd"
                 ],
             }
+        common = self._common_ids(scored_by_arm)
+        for name, summary in summaries.items():
+            summary["common"] = {
+                "queries": len(common),
+                "metrics": self._metrics(
+                    [c for c in scored_by_arm[name] if c.get("query_id") in common]
+                ),
+            }
             write_private(
-                out_dir / f"summary-{arm.name}.json",
+                out_dir / f"summary-{name}.json",
                 json.dumps(summary, indent=2, sort_keys=True) + "\n",
             )
-            summaries[arm.name] = summary
         return {
             "output_dir": str(out_dir),
             "ks": self._ks,
             "queries": self._queries_block(),
+            "common_queries": len(common),
             "arms": summaries,
         }
+
+    @staticmethod
+    def _common_ids(
+        scored_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> set[str]:
+        """The query ids every arm scored ``ok``: the one set arms compare on.
+
+        Per-arm figures average over each arm's own scored queries, and an arm
+        that withheld a query (a hosted arm, a labelled query) leaves it out of
+        its denominator, so two arms' per-arm figures can rest on different
+        queries; the common set cannot.
+        """
+        shared: set[str] | None = None
+        for scored in scored_by_arm.values():
+            ids = {str(c.get("query_id")) for c in scored}
+            shared = ids if shared is None else shared & ids
+        return shared or set()
 
 
 def run_eval(
@@ -858,10 +1009,11 @@ def run_eval(
 
     build = default_build if build_client is None else build_client
     batches = CorpusBatches(corpus)
+    query_runner = QueryRunner(out_dir, batches, corpus_ids, locality, build)
     stage = EvalStage(
         name="embeddings_recall",
         builder=QuerySamples(queries),
-        runner=QueryRunner(out_dir, batches, corpus_ids, locality, build),
+        runner=query_runner,
         scorer=RecallScorer(batches, queries, corpus_ids, ks),
         case_key="query_id",
         calls_file=CALLS_FILE,
@@ -872,6 +1024,10 @@ def run_eval(
             builder=batches,
             runner=CorpusEmbedRunner(out_dir, locality, build),
             calls_file=CORPUS_CALLS_FILE,
+            # The corpus's vectors depend on the corpus only: a changed
+            # queries file neither refuses a corpus resume nor re-embeds it.
+            settings=frozenset({"corpus_sha256"}),
+            check_ready=query_runner.check_corpus,
         ),
     )
     settings = {
@@ -916,18 +1072,28 @@ def _text_report(report: Mapping[str, Any]) -> str:
             f"none in corpus: {queries['no_relevant_in_corpus']})"
         ),
     ]
-    for name, arm in sorted(report["arms"].items()):
-        metrics = arm["metrics"]
+    lines.append(f"common queries (scored by every arm): {report['common_queries']}")
+
+    def figures(metrics: Mapping[str, Any]) -> str:
         recalls = " ".join(
             f"recall@{k}={metrics.get(f'recall@{k}')}" for k in report["ks"]
         )
+        return (
+            f"{recalls} mrr={metrics.get('mrr')} "
+            f"ndcg@{NDCG_AT}={metrics.get(f'ndcg@{NDCG_AT}')}"
+        )
+
+    for name, arm in sorted(report["arms"].items()):
         lines.append(
             f"{name}: corpus_complete={arm['corpus']['complete']} "
-            f"scored={arm['queries_scored']} {recalls} mrr={metrics.get('mrr')} "
-            f"ndcg@{NDCG_AT}={metrics.get(f'ndcg@{NDCG_AT}')} "
+            f"own: scored={arm['queries_scored']} {figures(arm['metrics'])} "
+            f"common: scored={arm['common']['queries']} "
+            f"{figures(arm['common']['metrics'])} "
             f"prompt_tokens={arm['prompt_tokens']} "
             f"estimated_cost_usd={arm['estimated_cost_usd']}"
         )
+        if arm["corpus"]["vectors_error"] is not None:
+            lines.append(f"{name}: vectors_error: {arm['corpus']['vectors_error']}")
     lines.append(f"output: {report['output_dir']}")
     return "\n".join(lines) + "\n"
 

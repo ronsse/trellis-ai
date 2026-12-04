@@ -32,12 +32,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationError, field_validator
 
 from trellis.core.base import TrellisModel
 
@@ -79,6 +79,34 @@ _UNFINGERPRINTED = frozenset(
 
 class EvalConfigError(ValueError):
     """The arm file, gold file or output directory cannot be used."""
+
+
+def describe_unusable_file(exc: Exception) -> str:
+    """Why a config file failed to load, never quoting a value from it.
+
+    An arm file can hold a key typed where its variable's name belongs, and
+    pydantic's and YAML's own messages quote the offending input (a YAML
+    error prints the line around it), so this names the field or the position
+    and the rule only.
+    """
+    if isinstance(exc, ValidationError):
+        problems = [
+            f"{'.'.join(str(part) for part in error['loc']) or '(top level)'}: "
+            f"{error['msg']}"
+            for error in exc.errors(include_input=False, include_url=False)
+        ]
+        return f"{len(problems)} invalid field(s): " + "; ".join(problems)
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        problem = getattr(exc, "problem", None) or "malformed"
+        return (
+            f"YAML error at line {mark.line + 1}, column {mark.column + 1}: {problem}"
+        )
+    if isinstance(exc, json.JSONDecodeError):
+        return f"JSON error at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc.strerror or 'cannot be read'}"
+    return type(exc).__name__
 
 
 class EvalArm(TrellisModel):
@@ -228,6 +256,8 @@ class CorpusStep:
     :attr:`ready_outcomes`. Any other outcome (a failed batch) keeps that arm's
     cases from running, and from being recorded, while the other arms go on;
     delete the failed batch's row to retry it, and the arm's cases follow.
+    A :attr:`check_ready` problem (a batch's stored output lost or unreadable)
+    holds the arm back the same way.
     """
 
     builder: CorpusBuilder[Any]
@@ -237,6 +267,13 @@ class CorpusStep:
     calls_file: str = "corpus_calls.jsonl"
     rows_file: str | None = None
     ready_outcomes: frozenset[str] = CORPUS_READY_OUTCOMES
+    #: The run settings a batch row records and is refused on; ``None`` is
+    #: every one. A setting only the cases depend on (the queries file) stays
+    #: out, so changing it neither refuses a corpus resume nor re-embeds.
+    settings: frozenset[str] | None = None
+    #: Called with an arm whose batches all have ready rows, and those rows;
+    #: returns why the arm's corpus is unusable all the same, or ``None``.
+    check_ready: Callable[[Any, list[dict[str, Any]]], str | None] | None = None
 
 
 @dataclass

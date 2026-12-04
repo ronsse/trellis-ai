@@ -87,6 +87,7 @@ from trellis_workers.model_eval.contract import (
     EvalCase,
     EvalConfigError,
     EvalStage,
+    describe_unusable_file,
 )
 from trellis_workers.model_eval.files import read_jsonl, write_private
 from trellis_workers.model_eval.runner import run_stage
@@ -298,9 +299,10 @@ def load_arms(path: Path) -> list[JudgeArm]:
         )
         return ArmFile.model_validate(raw).arms
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        # ValidationError and JSONDecodeError are ValueErrors.
-        msg = f"arm file {path} is not usable: {exc}"
-        raise EvalConfigError(msg) from exc
+        # ValidationError and JSONDecodeError are ValueErrors. Never the
+        # error's own text: it can quote a key typed into the file.
+        msg = f"arm file {path} is not usable: {describe_unusable_file(exc)}"
+        raise EvalConfigError(msg) from None
 
 
 def load_gold(path: Path) -> dict[str, list[GoldMemory]]:

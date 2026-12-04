@@ -69,8 +69,14 @@ The runner never writes to a store and never opens one it does not need.
   An arm runs its cases only when every one of its batches has a row whose
   outcome is in `ready_outcomes` (default `ok`, `withheld`, `skipped`); an arm
   with a `failed` or `empty` batch runs no case and the others go on. Delete
-  that batch's row to retry it. Both calls files are checked for a changed
-  arm or setting before any call is made. What a batch produces (vectors, an
+  that batch's row to retry it. `check_ready`, when set, is called with each
+  such arm and its batch rows and may return a problem (a batch's stored
+  output lost or unreadable): that arm runs no case either, the warning
+  `model_eval_corpus_unusable` names it, and the others go on. `settings`
+  names the run settings batch rows record and are refused on (default every
+  one), so a setting only the cases depend on can change without refusing or
+  re-running the corpus. Both calls files are checked for a changed arm or
+  setting before any call is made. What a batch produces (vectors, an
   index) is the stage's own business: the runner writes it under the output
   directory and a case's runner reads it back.
 - **Summary:** `core_summary` gives cases, outcomes by name, token totals,
@@ -98,8 +104,20 @@ does (`EgressGate.for_embedder` or the LLM route's own declaration, then
 `may_reach_route`), never with a rule of the stage's own.
 
 `trellis_workers.model_eval.embeddings` is the worked example of a corpus
-step: batched calls, per-arm vector files, an in-memory index, and a
-recall, MRR and nDCG scorer over a queries file.
+step: batched calls, per-arm vector files checked against their rows before
+any query (`check_ready`), an in-memory index, and a recall, MRR and nDCG
+scorer over a queries file that also scores every arm on the common set of
+queries all arms scored, as the judge's `intersection` does. Its egress is
+deliberately stricter than production in one place: an unlabelled row is
+judged `restricted`, where production reads an unlabelled document as
+`internal`. Two things it measures differ from production: `dimensions` is
+an arm field production's embed path cannot send, and the 8000-character cut
+matches the document write hook only (corpus ingest chunks a long file, and a
+reference served by its summary is embedded from the summary).
+
+An arm-file error is reported with `describe_unusable_file`, which names the
+field or position and the rule, never the value: a key typed into an arm file
+must not reach stderr or a JSON error.
 
 ## Not in the contract yet
 
