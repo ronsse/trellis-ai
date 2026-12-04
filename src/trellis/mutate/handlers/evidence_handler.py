@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from trellis.core.document_write import (
+    DocumentWriteResult,
     RedactionTombstoneError,
     _guard_tombstone,
     is_redaction_tombstone,
@@ -25,6 +26,8 @@ from trellis.errors import PolicyViolationError, StoreError, ValidationError
 from trellis.llm.egress import EgressGate
 from trellis.mutate.commands import Command
 from trellis.mutate.evidence_ingest import EvidenceEmbedMode
+from trellis.mutate.executor import guarded_audit_emit
+from trellis.mutate.overwrite_record import resolve_overwrite_record
 from trellis.mutate.sensitivity_floor import (
     SENSITIVITY_FLOOR_POLICY_ID,
     refuse_written_label,
@@ -33,6 +36,7 @@ from trellis.retrieve.embed_ingest_hook import EMBED_INPUT_CHAR_CAP
 from trellis.retrieve.reference import summary_refusal
 from trellis.retrieve.sensitivity import OverwriteRefusedError, refuse_overwrite
 from trellis.schemas.classification import sensitivity_of
+from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 
 if TYPE_CHECKING:
@@ -166,6 +170,47 @@ class EvidenceIngestHandler:
             raise PolicyViolationError(
                 exc.message, policy_id=SENSITIVITY_FLOOR_POLICY_ID
             ) from exc
+
+    def _record_overwrite(
+        self,
+        command: Command,
+        doc_id: str,
+        content: str,
+        written: DocumentWriteResult,
+    ) -> None:
+        """Emit ``document.overwritten`` when this write replaced a changed row.
+
+        The row replaced is the one :func:`put_document` read for its tombstone
+        guard, so this costs no store read. Runs after the write has landed:
+        the record is advisory (:func:`resolve_overwrite_record` never raises)
+        and the emit is guarded, so neither can fail the command.
+        """
+        record = resolve_overwrite_record(
+            written.prior, content, written.written_metadata, doc_id=doc_id
+        )
+        if record is None:
+            return
+        payload: dict[str, Any] = {
+            "doc_id": doc_id,
+            "command_id": command.command_id,
+            "operation": command.operation,
+            "requested_by": command.requested_by,
+        }
+        claim = command.metadata.get("requested_by_claim")
+        if claim is not None:
+            payload["requested_by_claim"] = claim
+        payload.update(record)
+        guarded_audit_emit(
+            command,
+            EventType.DOCUMENT_OVERWRITTEN,
+            lambda: self._registry.operational.event_log.emit(
+                EventType.DOCUMENT_OVERWRITTEN,
+                source="mutation_executor",
+                entity_id=doc_id,
+                entity_type="document",
+                payload=payload,
+            ),
+        )
 
     def replay_refusal(self, command: Command) -> ValidationError | None:
         """The tombstone refusal this write would get now, for a replayed key.
@@ -337,7 +382,7 @@ class EvidenceIngestHandler:
         # flag off the ``"soft"`` arm mirrors nothing at all — and an
         # evidence write may be metadata-only (``preserve_updated_at``),
         # where there is no embed to piggyback on in either mode.
-        put_document(
+        written = put_document(
             self._registry.knowledge.document_store,
             resolve_vector_store(self._registry),
             doc_id,
@@ -346,6 +391,7 @@ class EvidenceIngestHandler:
             preserve_updated_at=preserve_updated_at,
             reingest_redacted=reingest_redacted,
         )
+        self._record_overwrite(command, doc_id, content, written)
 
         if self._embed == "soft":
             from trellis.retrieve.embed_ingest_hook import (  # noqa: PLC0415

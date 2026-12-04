@@ -1296,6 +1296,11 @@ class WriteHealthReport(TrellisModel):
     coerced: int = 0
     coerced_by_rule: dict[str, int] = Field(default_factory=dict)
     coercion_rate: float = 0.0
+    #: Accepted ``evidence.ingest`` writes that replaced an existing document
+    #: and changed it (``DOCUMENT_OVERWRITTEN``, #1319), already counted in
+    #: ``accepted``. A fact, never a warn reason: re-ingest overwrites
+    #: legitimately. Windows written before the event existed read zero.
+    overwrites: int = 0
     by_tool: dict[str, ToolWriteStats] = Field(default_factory=dict)
     #: Counts error **elements**, not attempts: one rejected call listing
     #: eight bad steps adds eight to ``steps[].result``. Read
@@ -1883,6 +1888,14 @@ def summarize_write_health(
     )
     coerced_by_rule = _tally_coercions(coerced_scan.events, stats)
 
+    overwrite_scan = scan_events(
+        event_log,
+        event_type=EventType.DOCUMENT_OVERWRITTEN,
+        since=since,
+        until=until,
+        limit=limit,
+    )
+
     executor_reasons: dict[str, int] = {}
     rejected_scan = scan_events(
         event_log,
@@ -1939,6 +1952,7 @@ def summarize_write_health(
         feedback_scan.coverage,
         noop_scan.coverage,
         coerced_scan.coverage,
+        overwrite_scan.coverage,
         rejected_scan.coverage,
         boundary_scan.coverage,
         recovered_scan.coverage,
@@ -1982,6 +1996,7 @@ def summarize_write_health(
         coerced=coerced,
         coerced_by_rule=coerced_by_rule,
         coercion_rate=round(coerced / attempts, 4) if attempts else 0.0,
+        overwrites=len(overwrite_scan.events),
         by_tool=by_tool,
         boundary_kinds=boundary.kinds,
         executor_reasons=executor_reasons,
