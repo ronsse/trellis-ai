@@ -2671,3 +2671,31 @@ class TestStrayCitationsOnTheHealthSurface:
         assert report.stray_citations_by_shape == {"foreign": 2}
         # One pack, graded twice.
         assert report.packs_with_stray_citations == 1
+
+
+class TestOverwritesAreCountedNotWarned:
+    """``DOCUMENT_OVERWRITTEN`` rows are counted, never a warn reason (#1319)."""
+
+    def test_overwrites_in_window_are_counted(self, tmp_path: Path) -> None:
+        """Defective subject: leave ``overwrites`` at its default, and the
+        count reads zero whatever the log holds."""
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        _seed_accepted_traces(event_log, 4, tool="save_memory")
+        for _ in range(3):
+            event_log.emit(
+                EventType.DOCUMENT_OVERWRITTEN,
+                "mutation_executor",
+                entity_id="doc-1",
+                payload={"doc_id": "doc-1", "diff_state": "resolved"},
+            )
+
+        report = summarize_write_health(event_log, days=1)
+
+        assert report.overwrites == 3
+        assert report.status == "ok"
+        assert report.reasons == []
+
+    def test_a_window_without_overwrites_reads_zero(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        _seed_accepted_traces(event_log, 2, tool="save_memory")
+        assert summarize_write_health(event_log, days=1).overwrites == 0

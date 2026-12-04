@@ -958,11 +958,16 @@ def health(
         if write.coerced
         else ""
     )
+    overwrite_clause = (
+        f", {write.overwrites} replaced an existing document"
+        if write.overwrites
+        else ""
+    )
     console.print(
         f"  Writes: {write.accepted} accepted, "
         f"{write.boundary_rejected} rejected at boundary, "
         f"{write.executor_rejected} rejected in executor{noop_clause}"
-        f"{coerced_clause} "
+        f"{coerced_clause}{overwrite_clause} "
         f"({write.rejection_rate:.0%} of {write.attempts} attempts)"
     )
     if write.by_tool:

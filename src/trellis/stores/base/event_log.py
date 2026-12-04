@@ -51,6 +51,21 @@ class EventType(StrEnum):
     # Evidence lifecycle
     EVIDENCE_INGESTED = "evidence.ingested"
     EVIDENCE_ATTACHED = "evidence.attached"
+    #: Emitted by the ``evidence.ingest`` handler beside ``MUTATION_EXECUTED``
+    #: when the write replaced an existing document row and changed its
+    #: content or a metadata value (#1319; see
+    #: :mod:`trellis.mutate.overwrite_record`). A re-put that changes nothing
+    #: emits none. ``entity_id`` is the document id. Payload: ``{doc_id,
+    #: command_id, operation, requested_by, diff_state,
+    #: replaced_redaction_tombstone, content_changed, old_content_sha256,
+    #: new_content_sha256, metadata_keys_{added,removed,changed},
+    #: metadata_keys_{added,removed,changed}_truncated}`` plus
+    #: ``requested_by_claim`` where the surface overrode one. Digests and key
+    #: names only, never text or values; each list is capped at 32 names and a
+    #: name over 64 characters is its ``sha256:`` digest. An ``unresolved``
+    #: record carries no diff keys. Writes that bypass the handler and call
+    #: ``put_document`` directly emit none.
+    DOCUMENT_OVERWRITTEN = "document.overwritten"
 
     # Precedent lifecycle
     PRECEDENT_PROMOTED = "precedent.promoted"
