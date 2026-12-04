@@ -65,6 +65,13 @@ dependencies = [
     # together.
     "mcp>=2.0,<3.0",
     "fastapi>=0.115",
+    # Temporary cap. fastapi >= 0.165 depends on `opentelemetry-api` and its
+    # ASGI telemetry calls `opentelemetry._logs.get_logger` positionally;
+    # opentelemetry-api 1.46.0 made every argument after the name
+    # keyword-only, so on a fresh install each request (`/healthz` included)
+    # raised `TypeError` and answered 500. Remove once a fastapi release
+    # calls it by keyword; `cold-install` is the check that proves it.
+    "opentelemetry-api<1.46",
     # Both are imported directly (`starlette` in `trellis_api/app.py`,
     # `middleware.py` and `trellis/testing/inmemory.py`; `anyio.to_thread` in
     # `trellis/mcp/auth.py`) and were relying on fastapi / fastmcp to supply
