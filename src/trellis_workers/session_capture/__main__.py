@@ -24,6 +24,8 @@ no judge, distils nothing, writes no memory and leaves the watermark alone.
 ``eval-judge`` is a third, offline run: it compares judge configurations on a
 directory of transcripts and writes rows to a directory outside any git work
 tree, opening no store. See :mod:`~trellis_workers.session_capture.judge_eval`.
+``eval-embeddings`` compares embedding models on a corpus and its queries the
+same way; see :mod:`~trellis_workers.model_eval.embeddings`.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from trellis.errors import TrellisError
 from trellis.logging import configure_stderr_logging
 from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
+from trellis_workers.model_eval.embeddings import eval_embeddings_main
 from trellis_workers.session_capture.judge_eval import eval_main
 from trellis_workers.session_capture.sweep import (
     CaptureJudgeUnavailableError,
@@ -109,11 +112,17 @@ def _run_rejoin(since: datetime, registry: StoreRegistry, *, dry_run: bool) -> i
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Dispatch ``eval-judge`` to the offline eval, anything else to the sweep."""
+    """Dispatch ``eval-judge`` and ``eval-embeddings`` to the offline evals.
+
+    Anything else runs the sweep.
+    """
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["eval-judge"]:
         configure_stderr_logging()
         return eval_main(argv[1:])
+    if argv[:1] == ["eval-embeddings"]:
+        configure_stderr_logging()
+        return eval_embeddings_main(argv[1:])
     return _sweep_main(argv)
 
 

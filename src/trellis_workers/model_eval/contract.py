@@ -12,6 +12,14 @@ is the first). It plugs into the shared loop of
 * a :class:`Scorer`, which turns what is on disk (optionally with a labels
   file the stage defines) into per-arm metrics.
 
+A stage that needs a step shared by every case of an arm (an embeddings stage
+embeds its corpus once per arm before any query) adds a :class:`CorpusStep`:
+a :class:`CorpusBuilder` that yields one arm's batches and a
+:class:`StageRunner` that executes one batch. Its batches are calls like any
+other, recorded in their own calls file, resumed and refused the same way, and
+an arm's cases run only once each of its batches has a row with a ready
+outcome.
+
 An **arm** (:class:`EvalArm`) is a named model configuration. The shared
 type carries only what every stage needs (a name usable as a file name, a
 concurrency limit and optional prices); a chat stage adds its prompt, its
@@ -24,12 +32,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationError, field_validator
 
 from trellis.core.base import TrellisModel
 
@@ -71,6 +79,36 @@ _UNFINGERPRINTED = frozenset(
 
 class EvalConfigError(ValueError):
     """The arm file, gold file or output directory cannot be used."""
+
+
+def describe_unusable_file(exc: Exception) -> str:
+    """Why a config file failed to load, never quoting a value from it.
+
+    An arm file can hold a key typed where its variable's name belongs, and
+    pydantic's and YAML's own messages quote the offending input (a YAML
+    error prints the line around it), so this names the field or the position
+    and the rule only.
+    """
+    if isinstance(exc, ValidationError):
+        problems = [
+            f"{'.'.join(str(part) for part in error['loc']) or '(top level)'}: "
+            f"{error['msg']}"
+            for error in exc.errors(include_input=False, include_url=False)
+        ]
+        return f"{len(problems)} invalid field(s): " + "; ".join(problems)
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        # Position only: YAML's own problem text can quote a token (an alias,
+        # a tag), and a token can be a key.
+        return (
+            f"YAML error at line {mark.line + 1}, column {mark.column + 1}: "
+            "not valid YAML"
+        )
+    if isinstance(exc, json.JSONDecodeError):
+        return f"JSON error at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc.strerror or 'cannot be read'}"
+    return type(exc).__name__
 
 
 class EvalArm(TrellisModel):
@@ -187,12 +225,57 @@ class StageRunner(Protocol[ArmT_contra]):
     ) -> CallResult: ...
 
 
+class CorpusBuilder(Protocol[ArmT_contra]):
+    """Yields one arm's corpus batches, in a stable order.
+
+    Per arm, because an arm may batch differently (its own batch size); each
+    batch's ``case_id`` is the resume key and must not change between runs.
+    """
+
+    def batches(self, arm: ArmT_contra) -> list[EvalCase]: ...
+
+
 class Scorer(Protocol[ArmT_contra]):
     """Turns the rows on disk, and optional labels, into per-arm metrics."""
 
     def score(
         self, out_dir: Path, arms: Sequence[ArmT_contra], labels: Any = None
     ) -> dict[str, Any]: ...
+
+
+#: Corpus batch outcomes that leave an arm's corpus usable: a batch whose rows
+#: were all kept off the route, or that had nothing to send, is complete.
+CORPUS_READY_OUTCOMES = frozenset({OUTCOME_OK, OUTCOME_WITHHELD, OUTCOME_SKIPPED})
+
+
+@dataclass
+class CorpusStep:
+    """A step run per arm before any of its cases, as batches of calls.
+
+    The loop runs every pending batch of every arm first (with the stage's
+    client scope and each arm's concurrency), then runs the stage's cases only
+    for an arm each of whose batches has a call row with an outcome in
+    :attr:`ready_outcomes`. Any other outcome (a failed batch) keeps that arm's
+    cases from running, and from being recorded, while the other arms go on;
+    delete the failed batch's row to retry it, and the arm's cases follow.
+    A :attr:`check_ready` problem (a batch's stored output lost or unreadable)
+    holds the arm back the same way.
+    """
+
+    builder: CorpusBuilder[Any]
+    runner: StageRunner[Any]
+    #: The call-row column holding a batch's ``case_id``.
+    case_key: str = "batch_id"
+    calls_file: str = "corpus_calls.jsonl"
+    rows_file: str | None = None
+    ready_outcomes: frozenset[str] = CORPUS_READY_OUTCOMES
+    #: The run settings a batch row records and is refused on; ``None`` is
+    #: every one. A setting only the cases depend on (the queries file) stays
+    #: out, so changing it neither refuses a corpus resume nor re-embeds.
+    settings: frozenset[str] | None = None
+    #: Called with an arm whose batches all have ready rows, and those rows;
+    #: returns why the arm's corpus is unusable all the same, or ``None``.
+    check_ready: Callable[[Any, list[dict[str, Any]]], str | None] | None = None
 
 
 @dataclass
@@ -217,3 +300,5 @@ class EvalStage:
     private_data: str = "eval inputs and outputs"
     #: Appended to the changed-arm refusal: which fields the fingerprint covers.
     fingerprint_hint: str = ""
+    #: A step run once per arm before its cases; ``None`` for most stages.
+    corpus: CorpusStep | None = None
