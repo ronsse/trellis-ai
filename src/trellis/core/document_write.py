@@ -167,8 +167,9 @@ class DocumentWriteResult:
     #: landed and the vector row did not, which is the divergence #337/#338
     #: are about and is why this is reported rather than swallowed.
     mirror: VectorSyncOutcome
-    #: The row this write replaced, as the tombstone guard read it before the
-    #: write, or ``None`` when the id held no row. Carried so a caller that
+    #: The row read for the tombstone guard just before the write, or
+    #: ``None`` when the id held no row then. Not locked: a concurrent writer
+    #: between that read and this write is not reflected. Carried so a caller that
     #: audits an overwrite (the ``evidence.ingest`` handler, #1319) needs no
     #: second read. Not compared: two results that wrote the same way are
     #: equal whatever they replaced.

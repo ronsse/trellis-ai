@@ -1296,10 +1296,12 @@ class WriteHealthReport(TrellisModel):
     coerced: int = 0
     coerced_by_rule: dict[str, int] = Field(default_factory=dict)
     coercion_rate: float = 0.0
-    #: Accepted ``evidence.ingest`` writes that replaced an existing document
-    #: and changed it (``DOCUMENT_OVERWRITTEN``, #1319), already counted in
-    #: ``accepted``. A fact, never a warn reason: re-ingest overwrites
-    #: legitimately. Windows written before the event existed read zero.
+    #: ``evidence.ingest`` writes that replaced an existing document and
+    #: changed it (``DOCUMENT_OVERWRITTEN``, #1319). Not a subset of
+    #: ``accepted``: a ``strict``-embed write replaces the row before its embed
+    #: fails, so the command reads FAILED while the overwrite stands. A fact,
+    #: never a warn reason: re-ingest overwrites legitimately. Windows written
+    #: before the event existed read zero.
     overwrites: int = 0
     by_tool: dict[str, ToolWriteStats] = Field(default_factory=dict)
     #: Counts error **elements**, not attempts: one rejected call listing

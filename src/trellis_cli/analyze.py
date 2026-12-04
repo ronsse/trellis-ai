@@ -959,7 +959,7 @@ def health(
         else ""
     )
     overwrite_clause = (
-        f", {write.overwrites} of the accepted replaced an existing document"
+        f", {write.overwrites} replaced an existing document"
         if write.overwrites
         else ""
     )

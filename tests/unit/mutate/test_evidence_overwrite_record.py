@@ -23,11 +23,16 @@ from trellis.core.write_config import CLASSIFY_ON_INGEST_FLAG
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import CommandStatus
 from trellis.mutate.evidence_ingest import build_evidence_ingest_command
+from trellis.mutate.executor import MutationExecutor
+from trellis.mutate.handlers.evidence_handler import EvidenceIngestHandler
 from trellis.mutate.overwrite_record import (
     DIFF_UNRESOLVED,
+    MAX_KEY_CHARS,
+    MAX_NAMED_KEYS,
     content_digest,
     resolve_overwrite_record,
 )
+from trellis.ops.write_health import summarize_write_health
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 
@@ -297,3 +302,115 @@ class TestNoExtraRead:
         with patch.object(store, "get", side_effect=get):
             _put(registry, FIRST)
         assert calls.count(ID) == 2
+
+
+#: Every key a resolved ``DOCUMENT_OVERWRITTEN`` payload may carry.
+RESOLVED_PAYLOAD_KEYS = {
+    "doc_id",
+    "command_id",
+    "operation",
+    "requested_by",
+    "diff_state",
+    "replaced_redaction_tombstone",
+    "content_changed",
+    "old_content_sha256",
+    "new_content_sha256",
+    "metadata_keys_added",
+    "metadata_keys_added_truncated",
+    "metadata_keys_removed",
+    "metadata_keys_removed_truncated",
+    "metadata_keys_changed",
+    "metadata_keys_changed_truncated",
+}
+SENTINEL = "QX7SENTINELZZ"
+
+
+class TestNoContentReachesThePayload:
+    def test_the_payload_is_exactly_digests_and_key_names(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Defective subject: add any field to the payload in
+        ``_record_overwrite`` (``payload["old_title"] = ...``), and the key
+        set or the sentinel check fails."""
+        _put(
+            registry,
+            f"{FIRST} {SENTINEL}",
+            {"title": f"old {SENTINEL}", "gone": SENTINEL, "keep": [SENTINEL]},
+        )
+        _put(
+            registry,
+            f"{SECOND} {SENTINEL}",
+            {"title": f"new {SENTINEL}", "fresh": SENTINEL, "keep": [SENTINEL]},
+        )
+
+        (event,) = _overwrites(registry)
+        assert set(event.payload) == RESOLVED_PAYLOAD_KEYS
+        assert SENTINEL not in json.dumps(event.payload)
+        assert event.payload["metadata_keys_added"] == ["fresh"]
+        assert event.payload["metadata_keys_removed"] == ["gone"]
+        assert event.payload["metadata_keys_changed"] == ["title"]
+
+
+class TestKeyNamesAreBounded:
+    def test_two_thousand_keys_give_a_bounded_record(self) -> None:
+        """Defective subject: drop the list cap, and all 2001 names land in
+        the event log."""
+        prior = {"content": FIRST, "metadata": {}}
+        metadata = {f"k{i:04d}": i for i in range(2001)}
+        record = resolve_overwrite_record(prior, FIRST, metadata)
+        assert record is not None
+        assert len(record["metadata_keys_added"]) == MAX_NAMED_KEYS
+        assert record["metadata_keys_added"] == sorted(metadata)[:MAX_NAMED_KEYS]
+        assert record["metadata_keys_added_truncated"] == 2001 - MAX_NAMED_KEYS
+        assert record["metadata_keys_removed_truncated"] == 0
+        assert len(json.dumps(record)) < 4096
+
+    def test_a_long_name_is_recorded_as_a_digest_never_a_prefix(self) -> None:
+        """Defective subject: cut a long name to a prefix (or keep it whole),
+        and caller text reaches the event log."""
+        long_name = f"{SENTINEL}_" + "x" * MAX_KEY_CHARS
+        prior = {"content": FIRST, "metadata": {long_name: 1, "short": 1}}
+        record = resolve_overwrite_record(prior, FIRST, {"short": 2})
+        assert record is not None
+        assert record["metadata_keys_removed"] == [
+            f"sha256:{content_digest(long_name)}"
+        ]
+        assert record["metadata_keys_changed"] == ["short"]
+        assert SENTINEL not in json.dumps(record)
+
+
+class TestOverwriteCountIsNotASubsetOfAccepted:
+    def test_a_strict_embed_failure_still_counts_its_overwrite(
+        self, registry: StoreRegistry
+    ) -> None:
+        """A ``strict`` write replaces the row before its embed fails: the
+        command is FAILED, the overwrite stands and is recorded."""
+        _put(registry, FIRST)
+
+        def broken_embedder(_content: str) -> list[float]:
+            msg = "embedder unavailable"
+            raise RuntimeError(msg)
+
+        executor = MutationExecutor(
+            event_log=registry.operational.event_log,
+            handlers={
+                "evidence.ingest": EvidenceIngestHandler(
+                    registry, embed="strict", embedding_fn=broken_embedder
+                )
+            },
+        )
+        command = build_evidence_ingest_command(
+            doc_id=ID,
+            content=SECOND,
+            requested_by="test:overwrite",
+            embed_mode="strict",
+            derive_idempotency=False,
+        )
+        result = executor.execute(command)
+
+        assert result.status is CommandStatus.FAILED
+        assert registry.knowledge.document_store.get(ID)["content"] == SECOND
+        report = summarize_write_health(registry.operational.event_log, days=1)
+        assert report.overwrites == 1
+        assert report.accepted == 1
+        assert report.executor_rejected == 1
