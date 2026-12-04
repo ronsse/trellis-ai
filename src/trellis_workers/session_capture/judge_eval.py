@@ -671,8 +671,11 @@ def _build_client(
         raise EvalConfigError(msg) from exc
     if client is None:
         msg = (
+            # Never the variable's name: a key typed into api_key_env would
+            # be printed here.
             f"arm {arm.name!r}: no judge client could be built; is the "
-            f"environment variable {arm.api_key_env} set?"
+            f"environment variable named by api_key_env of arm {arm.name!r} "
+            "set?"
         )
         raise EvalConfigError(msg)
     return client

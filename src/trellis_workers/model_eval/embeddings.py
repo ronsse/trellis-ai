@@ -376,8 +376,11 @@ class OpenAICompatibleEmbedder:
         key = os.environ.get(arm.api_key_env)
         if not key:
             msg = (
-                f"arm {arm.name!r}: environment variable {arm.api_key_env} is not "
-                "set (an endpoint that needs no key still needs it set)"
+                # Never the variable's name: a key typed into api_key_env
+                # that fits the name pattern would be printed here.
+                f"arm {arm.name!r}: the environment variable named by "
+                f"api_key_env of arm {arm.name!r} is not set (an endpoint "
+                "that needs no key still needs it set)"
             )
             raise EvalConfigError(msg)
         try:

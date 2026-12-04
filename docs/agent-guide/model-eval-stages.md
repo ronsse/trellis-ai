@@ -115,9 +115,13 @@ an arm field production's embed path cannot send, and the 8000-character cut
 matches the document write hook only (corpus ingest chunks a long file, and a
 reference served by its summary is embedded from the summary).
 
-An arm-file error is reported with `describe_unusable_file`, which names the
-field or position and the rule, never the value: a key typed into an arm file
-must not reach stderr or a JSON error.
+Neither a load error nor a build error prints a value from the arm file. A
+load error is reported with `describe_unusable_file`, which names the field
+and the rule, or a YAML or JSON error's position and a fixed phrase (never the
+parser's own problem text, which can quote a token). A build error names the
+arm and the field (`the environment variable named by api_key_env of arm …`),
+never the variable's name: a key typed into an arm file must not reach stdout,
+stderr or a JSON error.
 
 ## Not in the contract yet
 

@@ -767,6 +767,51 @@ def test_a_yaml_error_beside_a_key_never_prints_it(tmp_path: Path) -> None:
     assert _SENTINEL not in str(caught.value)
 
 
+#: A key made only of letters and digits: it fits the variable-name pattern,
+#: so only the messages themselves can keep it out of the output.
+_NAME_SHAPED_KEY = "sk7f3a9cSENTINEL0"
+
+
+@pytest.mark.parametrize("output_format", ["json", "text"])
+def test_a_key_typed_into_api_key_env_is_never_printed(
+    tmp_path: Path,
+    inputs: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    output_format: str,
+) -> None:
+    monkeypatch.delenv(_NAME_SHAPED_KEY, raising=False)
+    arms = tmp_path / "arms.json"
+    arms.write_text(
+        json.dumps(
+            {"arms": [_arm(api_key_env=_NAME_SHAPED_KEY).model_dump(mode="json")]}
+        )
+    )
+    corpus, queries = inputs
+    argv = ["--corpus", str(corpus), "--queries", str(queries), "--arms", str(arms)]
+    with capture_logs():
+        code = ev.eval_embeddings_main(
+            [*argv, "--output", str(tmp_path / "out"), "--format", output_format]
+        )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "named by api_key_env of arm 'arm-a' is not set" in captured.err
+    if output_format == "json":
+        payload = json.loads(captured.out)
+        assert payload["status"] == "error"
+        assert _NAME_SHAPED_KEY not in json.dumps(payload)
+    assert _NAME_SHAPED_KEY not in captured.out
+    assert _NAME_SHAPED_KEY not in captured.err
+
+
+def test_a_yaml_alias_naming_a_key_is_never_printed(tmp_path: Path) -> None:
+    arms = tmp_path / "arms.yaml"
+    arms.write_text(f"arms:\n  - name: a\n    api_key_env: *{_NAME_SHAPED_KEY}\n")
+    with pytest.raises(EvalConfigError, match="YAML error at line 3") as caught:
+        ev.load_arms(arms)
+    assert _NAME_SHAPED_KEY not in str(caught.value)
+
+
 def test_local_must_be_a_real_boolean(tmp_path: Path) -> None:
     arms = tmp_path / "arms.json"
     arms.write_text(json.dumps({"arms": [{**_arm().model_dump(), "local": "true"}]}))

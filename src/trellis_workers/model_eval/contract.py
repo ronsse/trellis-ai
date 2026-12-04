@@ -98,9 +98,11 @@ def describe_unusable_file(exc: Exception) -> str:
         return f"{len(problems)} invalid field(s): " + "; ".join(problems)
     mark = getattr(exc, "problem_mark", None)
     if mark is not None:
-        problem = getattr(exc, "problem", None) or "malformed"
+        # Position only: YAML's own problem text can quote a token (an alias,
+        # a tag), and a token can be a key.
         return (
-            f"YAML error at line {mark.line + 1}, column {mark.column + 1}: {problem}"
+            f"YAML error at line {mark.line + 1}, column {mark.column + 1}: "
+            "not valid YAML"
         )
     if isinstance(exc, json.JSONDecodeError):
         return f"JSON error at line {exc.lineno}, column {exc.colno}: {exc.msg}"

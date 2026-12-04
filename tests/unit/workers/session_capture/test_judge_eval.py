@@ -1038,7 +1038,7 @@ def test_each_call_gets_a_fresh_client_so_a_loop_bound_one_never_fails(
 def test_a_missing_key_still_exits_before_any_call(tmp_path: Path) -> None:
     transcripts, out = _dirs(tmp_path)
     write_transcript(transcripts / "s1.jsonl", _plain("sess-1"))
-    with pytest.raises(EvalConfigError, match="FAKE_JUDGE_KEY"):
+    with pytest.raises(EvalConfigError, match="named by api_key_env of arm 'a'"):
         run_eval(
             transcripts, [_arm()], out, client_factory=lambda _a: None, local_of=_remote
         )
@@ -1275,3 +1275,42 @@ def test_an_arm_file_error_never_prints_a_key(
         load_arms(json_file)
     assert sentinel not in str(caught.value)
     assert "arms.0" in str(caught.value)
+
+
+def test_a_key_typed_into_api_key_env_is_never_printed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Letters and digits only, the shape of a variable name.
+    sentinel = "sk7f3a9cSENTINEL0"
+    monkeypatch.delenv(sentinel, raising=False)
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "s1.jsonl", _plain("sess-1"))
+    arms_file = tmp_path / "arms.json"
+    arms_file.write_text(
+        json.dumps({"arms": [_arm(api_key_env=sentinel).model_dump()]})
+    )
+    code = worker_main(
+        [
+            "eval-judge",
+            "--transcripts",
+            str(transcripts),
+            "--arms",
+            str(arms_file),
+            "--output",
+            str(out),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == judge_eval.EXIT_CONFIG
+    assert "named by api_key_env of arm 'a'" in captured.err
+    assert sentinel not in captured.out
+    assert sentinel not in captured.err
+
+
+def test_a_yaml_alias_naming_a_key_is_never_printed(tmp_path: Path) -> None:
+    sentinel = "sk7f3a9cSENTINEL0"
+    arms_file = tmp_path / "arms.yaml"
+    arms_file.write_text(f"arms:\n  - name: a\n    api_key_env: *{sentinel}\n")
+    with pytest.raises(EvalConfigError, match="YAML error at line 3") as caught:
+        load_arms(arms_file)
+    assert sentinel not in str(caught.value)
