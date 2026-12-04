@@ -75,7 +75,7 @@ rest of option B would buy, and #360 for the half that is still open.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -167,6 +167,20 @@ class DocumentWriteResult:
     #: landed and the vector row did not, which is the divergence #337/#338
     #: are about and is why this is reported rather than swallowed.
     mirror: VectorSyncOutcome
+    #: The row read for the tombstone guard just before the write, or
+    #: ``None`` when the id held no row then. Not locked: a concurrent writer
+    #: between that read and this write is not reflected. Carried so a caller that
+    #: audits an overwrite (the ``evidence.ingest`` handler, #1319) needs no
+    #: second read. Not compared: two results that wrote the same way are
+    #: equal whatever they replaced.
+    prior: dict[str, Any] | None = field(default=None, compare=False, repr=False)
+    #: The metadata bag written to both planes. The caller's own bag, except
+    #: on a flagged write over a redaction tombstone, where it is the copy
+    #: carrying :data:`REINGEST_STAMP_KEY`. ``None`` only on a result built
+    #: outside :func:`put_document`.
+    written_metadata: dict[str, Any] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 def _guard_tombstone(
@@ -296,8 +310,9 @@ def put_document(
             ``reingest_redacted``, or the bag carries a re-ingest stamp the
             stored row does not. Raised before anything is written.
     """
+    prior = document_store.get(doc_id)
     metadata = _guard_tombstone(
-        document_store.get(doc_id),
+        prior,
         content,
         metadata,
         reingest_redacted=reingest_redacted,
@@ -318,7 +333,9 @@ def put_document(
                 "until `trellis admin resync-vector-metadata` runs"
             ),
         )
-    return DocumentWriteResult(doc_id=doc_id, mirror=outcome)
+    return DocumentWriteResult(
+        doc_id=doc_id, mirror=outcome, prior=prior, written_metadata=metadata
+    )
 
 
 __all__ = [
