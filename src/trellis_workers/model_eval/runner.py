@@ -3,11 +3,13 @@
 :func:`run_stage` drives an :class:`~.contract.EvalStage`:
 
 1. prepares the output directory (0700, refused inside a git work tree);
-2. reads the calls file and refuses to resume onto rows recorded under a
-   different arm fingerprint or a different run setting;
+2. reads the calls file, and the corpus step's if any, and refuses to resume
+   onto rows recorded under a different arm fingerprint or run setting;
 3. for each case with an arm still pending, prepares it once, then for each
    pending arm builds a client (per call or per arm, as the stage says) and
-   runs it;
+   runs it, after first running every arm's pending corpus batches the
+   same way when the stage has a corpus step (an arm whose corpus is not
+   complete runs no case);
 4. appends the stage's detail rows first and the call row last, because the
    call row is what marks the ``(case, arm)`` pair done: a re-run skips every
    pair that has one, failures included (delete the row to retry it);
@@ -28,6 +30,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -38,10 +41,12 @@ from trellis_workers.model_eval.contract import (
     CORE_CALL_COLUMNS,
     COST_COLUMN,
     CallResult,
+    CorpusStep,
     EvalArm,
     EvalCase,
     EvalConfigError,
     EvalStage,
+    StageRunner,
 )
 from trellis_workers.model_eval.files import (
     append_jsonl,
@@ -94,8 +99,42 @@ def refuse_changed_settings(
             raise EvalConfigError(msg)
 
 
+@dataclass(frozen=True)
+class _Loop:
+    """What one pass of the loop needs: the stage's cases, or its corpus step."""
+
+    name: str
+    runner: StageRunner[Any]
+    case_key: str
+    calls_file: str
+    rows_file: str | None
+    client_scope: str
+
+    @classmethod
+    def of_stage(cls, stage: EvalStage) -> _Loop:
+        return cls(
+            stage.name,
+            stage.runner,
+            stage.case_key,
+            stage.calls_file,
+            stage.rows_file,
+            stage.client_scope,
+        )
+
+    @classmethod
+    def of_corpus(cls, stage: EvalStage, corpus: CorpusStep) -> _Loop:
+        return cls(
+            f"{stage.name}.corpus",
+            corpus.runner,
+            corpus.case_key,
+            corpus.calls_file,
+            corpus.rows_file,
+            stage.client_scope,
+        )
+
+
 def build_call_row(
-    stage: EvalStage,
+    stage: EvalStage | _Loop,
     arm: EvalArm,
     case: EvalCase,
     attempt_id: str,
@@ -134,10 +173,10 @@ class _Writer:
     their rows to it.
     """
 
-    def __init__(self, stage: EvalStage, out_dir: Path) -> None:
-        self._stage = stage
-        self._calls = out_dir / stage.calls_file
-        self._rows = None if stage.rows_file is None else out_dir / stage.rows_file
+    def __init__(self, loop: _Loop, out_dir: Path) -> None:
+        self._name = loop.name
+        self._calls = out_dir / loop.calls_file
+        self._rows = None if loop.rows_file is None else out_dir / loop.rows_file
 
     def write(self, call: dict[str, Any], rows: list[dict[str, Any]] | None) -> None:
         if rows is not None and self._rows is not None:
@@ -145,7 +184,7 @@ class _Writer:
         append_jsonl(self._calls, [call])
         logger.info(
             "model_eval_call",
-            stage=self._stage.name,
+            stage=self._name,
             arm=call["arm"],
             outcome=call["outcome"],
         )
@@ -155,7 +194,7 @@ _Rows = tuple[dict[str, Any], list[dict[str, Any]] | None]
 
 
 def _one_call(
-    stage: EvalStage,
+    loop: _Loop,
     arm: EvalArm,
     case: EvalCase,
     prepared: Any,
@@ -167,9 +206,115 @@ def _one_call(
     """One arm on one case; *build*, when given, makes the client here."""
     if build is not None:
         client = build()
-    result = stage.runner.run(arm, case, prepared, client, attempt_id=attempt_id)
-    call = build_call_row(stage, arm, case, attempt_id, result, settings)
+    result = loop.runner.run(arm, case, prepared, client, attempt_id=attempt_id)
+    call = build_call_row(loop, arm, case, attempt_id, result, settings)
     return call, result.rows
+
+
+_Pending = Iterable[tuple[EvalArm, EvalCase, Any]]
+
+
+def _drive(
+    loop: _Loop,
+    arms: list[EvalArm],
+    pending_calls: _Pending,
+    out_dir: Path,
+    settings: Mapping[str, Any],
+) -> None:
+    """Run every pending call of one pass, serially or on per-arm pools."""
+    writer = _Writer(loop, out_dir)
+    runner = loop.runner
+    per_arm_clients: dict[str, Any] = {}
+    built_once: set[str] = set()
+
+    def client_for(arm: EvalArm, prepared: Any) -> Any:
+        if not runner.needs_client(prepared):
+            return None
+        if loop.client_scope == "per_arm":
+            if arm.name not in per_arm_clients:
+                per_arm_clients[arm.name] = runner.build_client(arm)
+            return per_arm_clients[arm.name]
+        return runner.build_client(arm)
+
+    if not any(arm.concurrency > 1 for arm in arms):
+        for arm, case, prepared in pending_calls:
+            serial_client = client_for(arm, prepared)
+            attempt_id = uuid.uuid4().hex
+            writer.write(
+                *_one_call(
+                    loop, arm, case, prepared, serial_client, attempt_id, settings
+                )
+            )
+        return
+
+    pools = {
+        arm.name: ThreadPoolExecutor(
+            max_workers=arm.concurrency, thread_name_prefix=f"eval-{arm.name}"
+        )
+        for arm in arms
+    }
+    futures: list[Future[_Rows]] = []
+    try:
+        for arm, case, prepared in pending_calls:
+            build: Callable[[], Any] | None = None
+            client: Any = None
+            needs = runner.needs_client(prepared)
+            if needs and loop.client_scope == "per_call" and arm.name in built_once:
+                build = partial(runner.build_client, arm)
+            else:
+                client = client_for(arm, prepared)
+                if needs:
+                    built_once.add(arm.name)
+            attempt_id = uuid.uuid4().hex
+            futures.append(
+                pools[arm.name].submit(
+                    _one_call,
+                    loop,
+                    arm,
+                    case,
+                    prepared,
+                    client,
+                    attempt_id,
+                    settings,
+                    build,
+                )
+            )
+        for future in as_completed(futures):
+            writer.write(*future.result())
+    except BaseException:
+        for pool in pools.values():
+            pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    for pool in pools.values():
+        pool.shutdown(wait=True)
+
+
+def _done(recorded: Iterable[Mapping[str, Any]], case_key: str) -> set[tuple[str, str]]:
+    return {(str(row.get(case_key)), str(row.get("arm"))) for row in recorded}
+
+
+def _corpus_ready_arms(
+    corpus: CorpusStep, arms: list[EvalArm], out_dir: Path
+) -> list[EvalArm]:
+    """The arms each of whose corpus batches has a row with a ready outcome."""
+    outcomes = {
+        (str(row.get(corpus.case_key)), str(row.get("arm"))): str(row.get("outcome"))
+        for row in read_jsonl(out_dir / corpus.calls_file)
+    }
+    ready: list[EvalArm] = []
+    for arm in arms:
+        blocked = [
+            batch.case_id
+            for batch in corpus.builder.batches(arm)
+            if outcomes.get((batch.case_id, arm.name)) not in corpus.ready_outcomes
+        ]
+        if blocked:
+            logger.warning(
+                "model_eval_corpus_incomplete", arm=arm.name, batches=len(blocked)
+            )
+            continue
+        ready.append(arm)
+    return ready
 
 
 def run_stage(
@@ -182,8 +327,11 @@ def run_stage(
 ) -> dict[str, Any]:
     """Run every arm of *stage* on every case, then score what is on disk.
 
-    *settings* are run-wide values recorded on every call row; a resume under
-    a different value is refused. *labels* is passed to the scorer as is.
+    *settings* are run-wide values recorded on every call row (corpus batch
+    rows included); a resume under a different value is refused. *labels* is
+    passed to the scorer as is. With a :attr:`~.contract.EvalStage.corpus`
+    step, every arm's pending batches run first, and an arm's cases run only
+    once its corpus is complete.
 
     Raises:
         EvalConfigError: the output directory is unusable, an arm's recorded
@@ -191,81 +339,45 @@ def run_stage(
     """
     run_settings = dict(settings or {})
     prepare_output_dir(out_dir, private_data=stage.private_data)
-    recorded = read_jsonl(out_dir / stage.calls_file)
-    refuse_changed_arms(recorded, arms, hint=stage.fingerprint_hint)
-    refuse_changed_settings(recorded, run_settings)
-    done = {(str(row.get(stage.case_key)), str(row.get("arm"))) for row in recorded}
-    writer = _Writer(stage, out_dir)
-    per_arm_clients: dict[str, Any] = {}
-    built_once: set[str] = set()
+    loop = _Loop.of_stage(stage)
+    corpus_loop = None if stage.corpus is None else _Loop.of_corpus(stage, stage.corpus)
+    # Every refusal comes before any call, the corpus file's included.
+    recorded = {
+        each.calls_file: read_jsonl(out_dir / each.calls_file)
+        for each in (loop, corpus_loop)
+        if each is not None
+    }
+    for rows in recorded.values():
+        refuse_changed_arms(rows, arms, hint=stage.fingerprint_hint)
+        refuse_changed_settings(rows, run_settings)
 
-    def client_for(arm: EvalArm, prepared: Any) -> Any:
-        if not stage.runner.needs_client(prepared):
-            return None
-        if stage.client_scope == "per_arm":
-            if arm.name not in per_arm_clients:
-                per_arm_clients[arm.name] = stage.runner.build_client(arm)
-            return per_arm_clients[arm.name]
-        return stage.runner.build_client(arm)
+    ready_arms = arms
+    if stage.corpus is not None and corpus_loop is not None:
+        corpus = stage.corpus
+        corpus_done = _done(recorded[corpus_loop.calls_file], corpus_loop.case_key)
 
-    def pending_calls() -> Iterable[tuple[EvalArm, EvalCase, Any]]:
+        def pending_batches() -> _Pending:
+            for arm in arms:
+                for batch in corpus.builder.batches(arm):
+                    if (batch.case_id, arm.name) in corpus_done:
+                        continue
+                    yield arm, batch, corpus.runner.prepare(batch)
+
+        _drive(corpus_loop, arms, pending_batches(), out_dir, run_settings)
+        ready_arms = _corpus_ready_arms(corpus, arms, out_dir)
+
+    done = _done(recorded[loop.calls_file], stage.case_key)
+
+    def pending_cases() -> _Pending:
         for case in stage.builder.cases():
-            pending = [arm for arm in arms if (case.case_id, arm.name) not in done]
+            pending = [
+                arm for arm in ready_arms if (case.case_id, arm.name) not in done
+            ]
             if not pending:
                 continue
             prepared = stage.runner.prepare(case)
             for arm in pending:
                 yield arm, case, prepared
 
-    if not any(arm.concurrency > 1 for arm in arms):
-        for arm, case, prepared in pending_calls():
-            serial_client = client_for(arm, prepared)
-            attempt_id = uuid.uuid4().hex
-            writer.write(
-                *_one_call(
-                    stage, arm, case, prepared, serial_client, attempt_id, run_settings
-                )
-            )
-        return stage.scorer.score(out_dir, arms, labels)
-
-    pools = {
-        arm.name: ThreadPoolExecutor(
-            max_workers=arm.concurrency, thread_name_prefix=f"eval-{arm.name}"
-        )
-        for arm in arms
-    }
-    futures: list[Future[_Rows]] = []
-    try:
-        for arm, case, prepared in pending_calls():
-            build: Callable[[], Any] | None = None
-            client: Any = None
-            needs = stage.runner.needs_client(prepared)
-            if needs and stage.client_scope == "per_call" and arm.name in built_once:
-                build = partial(stage.runner.build_client, arm)
-            else:
-                client = client_for(arm, prepared)
-                if needs:
-                    built_once.add(arm.name)
-            attempt_id = uuid.uuid4().hex
-            futures.append(
-                pools[arm.name].submit(
-                    _one_call,
-                    stage,
-                    arm,
-                    case,
-                    prepared,
-                    client,
-                    attempt_id,
-                    run_settings,
-                    build,
-                )
-            )
-        for future in as_completed(futures):
-            writer.write(*future.result())
-    except BaseException:
-        for pool in pools.values():
-            pool.shutdown(wait=True, cancel_futures=True)
-        raise
-    for pool in pools.values():
-        pool.shutdown(wait=True)
+    _drive(loop, ready_arms, pending_cases(), out_dir, run_settings)
     return stage.scorer.score(out_dir, arms, labels)

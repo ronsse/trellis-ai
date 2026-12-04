@@ -6260,6 +6260,57 @@ The key is read from the named environment variable by the registry's own client
 
 **Gold.** `--gold` takes JSONL rows `{"transcript_id": ..., "text": ..., "evidence": ...}` (`evidence` optional). `transcript_id` is the transcript's path relative to `--transcripts`, as written in the rows. Accepted candidates are matched one-to-one and greedily to gold rows of the same transcript: an evidence-quote containment (either way, normalised, the contained side at least 20 characters) counts as a match, else normalised token Jaccard of title plus memory against the gold text at or above 0.5. `precision` is matched over accepted, `recall` is matched over gold rows, both over the transcripts the judge answered (`candidates`, `empty`, `malformed`). A transcript it did not answer (withheld, skipped, timed out, failed, too large) is not a miss: it is counted in `transcripts_not_judged_by_outcome` and its gold rows in `gold_rows_excluded_not_judged`. Arms that withheld or failed on different transcripts are then scored on different sets, so the printed report adds `intersection`: precision and recall per arm over only the transcripts every arm answered, with their count. Misses go to `unmatched-candidates-<arm>.jsonl` and `unmatched-gold-<arm>.jsonl` for a human to read. No model grades anything. A low precision can mean the gold set is incomplete rather than that the judge is wrong.
 
+### `trellis-session-capture eval-embeddings`
+
+The second stage of the shared model-eval harness ([model-eval-stages.md](model-eval-stages.md)). An offline comparison of embedding models ("arms"): for a fixed set of queries with known relevant documents, which model retrieves them best? Each arm embeds the corpus once, in batches, then embeds each query and ranks that arm's corpus by cosine similarity in memory. No store is opened and nothing is written to one.
+
+```bash
+trellis-session-capture eval-embeddings \
+  --corpus corpus.jsonl \
+  --queries queries.jsonl \
+  --arms arms.yaml \
+  --output /scratch/embed-eval-1 \
+  [--k 5,10,20] [--timeout 60] [--format json|text]
+```
+
+**Inputs.** All three are the operator's own files; none ships in the repo.
+
+- Corpus JSONL, one row per document: `{"id": "d1", "text": "...", "sensitivity": "internal"}`. `sensitivity` (`public`, `internal`, `confidential`, `restricted`) is optional; see Egress. A duplicate `id` exits `1`. Text is cut at `EMBED_INPUT_CHAR_CAP` (8000 characters) before it is embedded, as ingest cuts a document.
+- Queries JSONL, one row per query: `{"query_id": "q1", "text": "...", "relevant_ids": ["d1", "d7"], "relevance": {"d7": 3}, "sensitivity": "public"}`. A query needs `relevant_ids`, `relevance` or both; `relevance` grades are integers `>= 1`, and an id listed only in `relevant_ids` is grade 1. A query is embedded as given, as retrieval embeds an intent. A duplicate `query_id` exits `1`.
+- Arm file (YAML or JSON), `{"arms": [...]}`; unknown keys are refused:
+
+```yaml
+arms:
+  - name: small-local           # file-name safe; used in summary-<name>.json
+    model: some-embedding-model
+    base_url: http://127.0.0.1:11434/v1   # OpenAI-compatible endpoint; omit for the provider's hosted default
+    api_key_env: EMBED_KEY      # the NAME of the variable; an endpoint that needs no key still needs it set
+    local: true                 # same meaning as embeddings.local in config.yaml; never inferred
+    dimensions: 512             # optional, sent as `dimensions` for models that can shorten
+    batch_size: 32              # corpus rows per call (default 32, at most 2048)
+    concurrency: 1              # optional calls of this arm in flight at once (never fingerprinted)
+    input_usd_per_mtok: 0.02    # optional price per million prompt tokens
+    output_usd_per_mtok: 0      # set 0 with an input price for estimated_cost_usd
+```
+
+The eval calls `embeddings.create` on an OpenAI-compatible client of its own, one batch per call, because production's `embedding_fn` embeds one text per call and reports no usage. A missing key variable, a missing `openai` package, or `local: true` on the hosted default endpoint (no `base_url`) exits `1` naming the arm.
+
+**Egress.** A row or query reaches an arm only when `may_reach_route` admits its label on that arm's route, and the route is local only when the arm says `local: true`, read through `EgressGate.for_embedder` as production reads `embeddings.local`. **A row or query with no `sensitivity` is judged `restricted`**, as the judge stage judges content it cannot read, so an unlabelled file reaches only a local arm; label rows `public` or `internal` to send them to a hosted arm. A withheld corpus row is never sent, is counted on its batch row (`rows_withheld`) and is absent from that arm's index; a batch with every row withheld is `outcome: withheld`. A relevant id withheld from an arm stays in that arm's denominators as a miss and is counted (`relevant_withheld`, and per arm `queries_with_relevant_withheld`), so an arm is not credited for a smaller corpus. A withheld query is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored.
+
+**Relevant ids missing from the corpus** are counted, never dropped silently: per query (`relevant_missing` beside `relevant_total`) and in the report's `queries` block (`with_missing_relevant`, `missing_relevant_ids`). They leave the denominators. A query none of whose relevant ids is in the corpus is `outcome: skipped`, `skip_reason: no_relevant_in_corpus`, and is never sent (`queries.no_relevant_in_corpus`).
+
+**Metrics**, over the arm's `ok` queries (`queries_scored`), each with a seeded percentile bootstrap 95% interval (`<metric>_ci95`, `null` under two queries):
+
+- `recall@k` for each `--k`: relevant ids present in the corpus ranked within k, over relevant ids present in the corpus.
+- `mrr`: the mean reciprocal rank of the first relevant id (0 when none is ranked).
+- `ndcg@10`: linear gain (`grade / log2(rank + 1)`), the ideal ordering being every present relevant id sorted by grade.
+
+Ties in cosine similarity keep corpus order. The arm summary also carries the core summary for the corpus and the queries (outcomes, token totals, latency), `prompt_tokens` over both, and `estimated_cost_usd` when both prices are set.
+
+**Resume and refusals.** `corpus_calls.jsonl` has one row per arm and batch; `calls.jsonl` one per arm and query, with each relevant id's rank. A rerun skips every batch and query already recorded, failures included; an interrupted corpus embed resumes at the first batch with no row and re-embeds nothing that finished. An arm with a `failed` or `empty` batch runs no query (its `corpus.complete` is `false`) and the other arms go on; delete that batch's row to retry it. Resuming an arm whose `model`, `base_url`, `provider`, `dimensions`, `batch_size` or `local` changed exits `1`, as does a changed corpus or queries file (each call row records `corpus_sha256` and `queries_sha256`). The key's variable name, `concurrency` and the prices are not fingerprinted.
+
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: the two calls files, `vectors/<arm>/<batch_id>.npz` (the batch's ids and float32 vectors, written before the batch's row), and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `queries` block and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints one line per arm. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+
 ## API Authentication
 
 The REST API authenticates with scoped API keys (roadmap item E.5, issue #191).

@@ -4,7 +4,10 @@
 configurations ("arms") on one pipeline stage. The session-capture judge
 (`trellis-session-capture eval-judge`, see
 [operations.md](operations.md#trellis-session-capture-eval-judge)) is the
-first stage built on it. This page is what a second stage supplies.
+first stage built on it, and the embeddings recall stage
+(`trellis-session-capture eval-embeddings`, see
+[operations.md](operations.md#trellis-session-capture-eval-embeddings)) is the
+second. This page is what a stage supplies.
 
 The package lives in `trellis_workers`, not in `trellis` core, because a
 stage's adapter imports the worker code it evaluates (the capture judge
@@ -19,6 +22,7 @@ workers. A stage that evaluates core code imports core from here.
 | Sample builder | `SampleBuilder.cases()` | Returns `EvalCase(case_id, source)` objects in a stable order. `case_id` is the resume key and must not change between runs. |
 | Runner | `StageRunner` | `prepare(case)` once per case; `needs_client(prepared)`; `build_client(arm)`; `run(arm, case, prepared, client, attempt_id=...)` returns a `CallResult`. |
 | Scorer | `Scorer.score(out_dir, arms, labels)` | Reads the files on disk (and an optional labels object your stage defines) and returns per-arm metrics. `CoreScorer` writes the shared summary only. |
+| Corpus step (optional) | `CorpusStep(builder=..., runner=...)` on `EvalStage.corpus` | A per-arm step that runs before any case: `CorpusBuilder.batches(arm)` returns the arm's batches as `EvalCase`s (so a batch size can be an arm field), and a `StageRunner` runs each one. |
 
 A `CallResult` is a named `outcome`, a `CallUsage` (prompt, completion and
 reasoning tokens, latency, a provider-reported cost; `None` means not
@@ -58,6 +62,17 @@ The runner never writes to a store and never opens one it does not need.
   Keep it when each call runs its own `asyncio.run`: a pooled connection kept
   from the previous call is bound to a closed event loop. `per_arm` reuses
   one client per arm.
+- **Corpus step:** with `EvalStage.corpus` set, each arm's batches run first,
+  through the same loop, into their own calls file (`corpus_calls.jsonl`,
+  keyed by `batch_id`), with the same resume, refusals, core columns and
+  concurrency. An interrupted corpus resumes at the first batch with no row.
+  An arm runs its cases only when every one of its batches has a row whose
+  outcome is in `ready_outcomes` (default `ok`, `withheld`, `skipped`); an arm
+  with a `failed` or `empty` batch runs no case and the others go on. Delete
+  that batch's row to retry it. Both calls files are checked for a changed
+  arm or setting before any call is made. What a batch produces (vectors, an
+  index) is the stage's own business: the runner writes it under the output
+  directory and a case's runner reads it back.
 - **Summary:** `core_summary` gives cases, outcomes by name, token totals,
   mean latency over completed outcomes, reported cost and estimated cost.
 
@@ -76,11 +91,21 @@ The runner never writes to a store and never opens one it does not need.
 
 A model call that leaves the process is subject to the LLM egress rule
 (`tests/unit/test_llm_egress_rule.py`); roster a new sender there with the
-reason it is permitted.
+reason it is permitted. An embedder call is subject to the embed egress rule
+(`tests/unit/test_embed_egress_rule.py`), whose `_EVAL_EMBEDS` roster lists
+the eval's senders with their reasons. Decide locality the way production
+does (`EgressGate.for_embedder` or the LLM route's own declaration, then
+`may_reach_route`), never with a rule of the stage's own.
+
+`trellis_workers.model_eval.embeddings` is the worked example of a corpus
+step: batched calls, per-arm vector files, an in-memory index, and a
+recall, MRR and nDCG scorer over a queries file.
 
 ## Not in the contract yet
 
-One case per call, and no corpus-level step shared across cases. An
-embeddings-recall stage will need batched calls, a step that builds an index
-once per arm before any query, vector outputs and a recall-at-k scorer over a
-labels file. Add them when that stage exists rather than in advance.
+A stage-level labels file is still each stage's own (the judge's `--gold`,
+the embeddings stage's queries file); the harness passes `labels` through to
+the scorer and reads nothing in it. A corpus step's outputs are not
+fingerprinted by the harness: a stage that writes them must keep them
+consistent with its calls file, as the embeddings stage does by writing a
+batch's vectors before its row.

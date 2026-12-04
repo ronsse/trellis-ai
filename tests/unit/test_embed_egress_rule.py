@@ -24,7 +24,9 @@ D. **Nothing else calls the embedder.** A call to ``embedding_fn`` (the sink's
    parameter) or ``self._embedding_fn`` is either the sink itself or a query
    embedding. A query embedding embeds the caller's intent at retrieval time, not
    stored content, and is not gated (see ``operations.md``); those three sites are
-   listed so a fourth one is a read, not a silent addition. The *exempt* roster for
+   listed so a fourth one is a read, not a silent addition. ``embed_batch`` is an
+   embedder call too: the offline model eval's one sender calls it and is listed
+   in ``_EVAL_EMBEDS`` with the reason it may send. The *exempt* roster for
    stored content is empty and stays empty.
 
 The floors are hand-read off ``src/`` (see ``assert_hand_read_floor``), never taken
@@ -60,7 +62,7 @@ _EGRESS_IMPORT = "trellis.llm.egress"
 _SINK = "build_vector_row"
 _HOOK = "run_embed_on_ingest"
 _GATE_BUILDERS = frozenset({"for_embedder", "for_embedder_lazy"})
-_EMBEDDER_NAMES = frozenset({"embedding_fn", "_embedding_fn"})
+_EMBEDDER_NAMES = frozenset({"embedding_fn", "_embedding_fn", "embed_batch"})
 
 #: Functions that call the sink, hand-read. ``_embed_doc`` takes the gate that
 #: ``run_reindex_vectors`` built, as a parameter named ``egress``.
@@ -81,6 +83,7 @@ _GATE_BUILDING_FUNCTIONS = frozenset(
         ("trellis_workers/trace_embed/handler.py", "_judge"),
         ("trellis_workers/trace_embed/restamp.py", "restamp_summaries"),
         ("trellis_workers/trace_embed/worker.py", "run_trace_embed_pass"),
+        ("trellis_workers/model_eval/embeddings.py", "arm_embedder_is_local"),
     }
 )
 
@@ -106,6 +109,17 @@ _QUERY_EMBEDS = frozenset(
         ("trellis/retrieve/strategies.py", "public_result"),
     }
 )
+
+#: Embedder calls of the offline model eval, each with why it may send. They
+#: send an operator's private eval files, not the stores, so the sink's gate is not
+#: theirs; each row and query is first passed through the arm's own egress check.
+_EVAL_EMBEDS: dict[tuple[str, str], str] = {
+    ("trellis_workers/model_eval/embeddings.py", "_send"): (
+        "eval-embeddings: the one sender; its callers drop every row and query"
+        " may_reach_route refuses on the arm's route (locality read through"
+        " EgressGate.for_embedder), unlabelled judged restricted"
+    ),
+}
 
 #: Stored-content embed sites that are exempt from the gate. Empty, and a test
 #: pins it empty.
@@ -263,20 +277,27 @@ def hook_caller_violations(
 
 
 def embedder_call_violations(
-    root: Path, sink_module: str, queries: frozenset[tuple[str, str]]
+    root: Path,
+    sink_module: str,
+    queries: frozenset[tuple[str, str]],
+    evals: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[int, list[str]]:
-    """Rule D: an embedder call is the sink's own, or a rostered query embedding."""
+    """Rule D: an embedder call is the sink's own, a query or a rostered eval send."""
     problems: list[str] = []
     found = sites(root, _EMBEDDER_NAMES)
     keys: set[tuple[str, str]] = set()
     for site in found:
         keys.add(site.key)
-        if site.key == (sink_module, _SINK) or site.key in queries:
+        if site.key == (sink_module, _SINK) or site.key in queries | evals:
             continue
         problems.append(f"{site.describe()} calls the embedder and is not rostered")
     problems.extend(
         f"{module}::{function} is rostered as a query embedding but no longer calls it"
         for module, function in sorted(queries - keys)
+    )
+    problems.extend(
+        f"{module}::{function} is rostered as an eval send but no longer calls it"
+        for module, function in sorted(evals - keys)
     )
     return len(found), problems
 
@@ -308,7 +329,7 @@ def test_the_embedder_gate_builders_are_the_rostered_ones() -> None:
         if site.module != _EGRESS_MODULE
     }
     assert_hand_read_floor(
-        len(builders), 6, subject="embedder gate builder", hint="see the roster"
+        len(builders), 7, subject="embedder gate builder", hint="see the roster"
     )
     assert gate_builder_violations(_SRC, _GATE_BUILDING_FUNCTIONS) == []
 
@@ -323,10 +344,16 @@ def test_every_hook_caller_is_rostered() -> None:
 
 def test_nothing_else_calls_the_embedder() -> None:
     count, problems = embedder_call_violations(
-        _SRC, "trellis/retrieve/embed_ingest_hook.py", _QUERY_EMBEDS
+        _SRC,
+        "trellis/retrieve/embed_ingest_hook.py",
+        _QUERY_EMBEDS,
+        frozenset(_EVAL_EMBEDS),
     )
     assert_hand_read_floor(
-        count, 4, subject="embedder call", hint="the sink and three query sites"
+        count,
+        5,
+        subject="embedder call",
+        hint="the sink, three query sites and the eval sender",
     )
     assert problems == []
 
@@ -507,3 +534,31 @@ def test_a_call_that_is_not_an_embedder_is_not_counted(tmp_path: Path) -> None:
 def test_a_floor_above_the_population_fails() -> None:
     with pytest.raises(AssertionError, match="below the hand-read floor"):
         assert_hand_read_floor(2, 3, subject="build_vector_row call")
+
+
+def test_an_unrostered_eval_send_is_reported(tmp_path: Path) -> None:
+    root = _corpus(
+        tmp_path,
+        job="def _send(client, texts):\n    return client.embed_batch(texts)\n",
+    )
+    count, problems = embedder_call_violations(root, "sink.py", frozenset())
+    assert count == 1
+    assert "calls the embedder and is not rostered" in problems[0]
+    rostered = embedder_call_violations(
+        root, "sink.py", frozenset(), frozenset({("job.py", "_send")})
+    )
+    assert rostered == (1, [])
+
+
+def test_a_stale_eval_send_entry_is_reported(tmp_path: Path) -> None:
+    root = _corpus(tmp_path, job="def other():\n    return 1\n")
+    _, problems = embedder_call_violations(
+        root, "sink.py", frozenset(), frozenset({("job.py", "_send")})
+    )
+    assert problems == [
+        "job.py::_send is rostered as an eval send but no longer calls it"
+    ]
+
+
+def test_every_eval_send_carries_a_reason() -> None:
+    assert all(reason.strip() for reason in _EVAL_EMBEDS.values())
