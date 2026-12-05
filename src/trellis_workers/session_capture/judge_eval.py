@@ -301,7 +301,10 @@ def load_arms(path: Path) -> list[JudgeArm]:
     except (OSError, ValueError, yaml.YAMLError) as exc:
         # ValidationError and JSONDecodeError are ValueErrors. Never the
         # error's own text: it can quote a key typed into the file.
-        msg = f"arm file {path} is not usable: {describe_unusable_file(exc)}"
+        msg = (
+            f"arm file {path} is not usable: "
+            f"{describe_unusable_file(exc, model=ArmFile)}"
+        )
         raise EvalConfigError(msg) from None
 
 

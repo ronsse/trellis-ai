@@ -5,7 +5,8 @@ A stage plugs in as a sample builder, a runner and a scorer
 :mod:`~trellis_workers.model_eval.runner` runs every arm on every case,
 resumably, and never touches a store. The session-capture judge
 (``trellis-session-capture eval-judge``) is the first stage; embeddings
-recall (``eval-embeddings``) is the second, and the first with a corpus step. See
+recall (``eval-embeddings``) is the second, and the first with a corpus step;
+tag agreement (``eval-tags``) is the third. See
 ``docs/agent-guide/model-eval-stages.md`` for adding one.
 
 This package lives in ``trellis_workers``, not ``trellis``: a stage adapter

@@ -7,7 +7,9 @@ configurations ("arms") on one pipeline stage. The session-capture judge
 first stage built on it, and the embeddings recall stage
 (`trellis-session-capture eval-embeddings`, see
 [operations.md](operations.md#trellis-session-capture-eval-embeddings)) is the
-second. This page is what a stage supplies.
+second, and the tag-agreement stage (`trellis-session-capture eval-tags`, see
+[operations.md](operations.md#trellis-session-capture-eval-tags)) is the
+third. This page is what a stage supplies.
 
 The package lives in `trellis_workers`, not in `trellis` core, because a
 stage's adapter imports the worker code it evaluates (the capture judge
@@ -115,9 +117,36 @@ an arm field production's embed path cannot send, and the 8000-character cut
 matches the document write hook only (corpus ingest chunks a long file, and a
 reference served by its summary is embedded from the summary).
 
+`trellis_workers.model_eval.tags` (`eval-tags`) is the worked example of a
+stage with two arm kinds and of a stage whose model call is production's own
+code: a discriminated arm union (`kind: deterministic | llm`), a sample file
+that carries its own labels (`expected`), and a runner that, for an `llm`
+arm, builds `LLMFacetClassifier` over `EnrichmentService` around the arm's
+client rather than re-implementing the prompt or the parser. The eval's only
+code on that path is a client wrapper (timeout, clock, an exception reduced
+to its class name, since `EnrichmentService` logs what it catches) and an
+`EnrichmentService` subclass that keeps the last result, because the
+classifier drops the token usage and `failure_kind` the summary needs.
+Nothing in `trellis.classify` changed for it. Its sender is rostered in the
+LLM egress rule (`_EVAL_TAGS`): the entry asks `may_send`, which reads an
+unlabelled row as `restricted`, before the classifier is built. Two things
+it measures differ from what a write keeps: facets are scored as the
+classifier returns them, before `to_content_tags` defaults
+`signal_quality` to `standard` and before classify-on-write drops `domain`.
+An `llm` arm covers `domain` only, because `LLMFacetClassifier` maps nothing
+else to the four facets; the enrichment-mode `ClassifierPipeline` (LLM
+fallback below a confidence threshold) is not an arm kind, since no shipped
+path builds one. A `deterministic` arm's keyword map is the built-in defaults
+plus the arm file's `domain_keywords` only: it reads neither the host's
+`config.yaml` nor the operator overlay stored in `classify_overrides.json`
+(`trellis classify apply-rule`), so to measure a deployment's keyword set,
+copy it into the arm.
+
 Neither a load error nor a build error prints a value from the arm file. A
-load error is reported with `describe_unusable_file`, which names the field
-and the rule, or a YAML or JSON error's position and a fixed phrase (never the
+load error is reported with `describe_unusable_file(exc, model=...)`, which
+names the field and the rule, printing a position segment only when it is a
+list index or a word the model's schema declares and `<key>` otherwise (a dict
+key or an unknown field's name is typed text), or a YAML or JSON error's position and a fixed phrase (never the
 parser's own problem text, which can quote a token). A build error names the
 arm and the field (`the environment variable named by api_key_env of arm …`),
 never the variable's name: a key typed into an arm file must not reach stdout,
@@ -126,8 +155,8 @@ stderr or a JSON error.
 ## Not in the contract yet
 
 A stage-level labels file is still each stage's own (the judge's `--gold`,
-the embeddings stage's queries file); the harness passes `labels` through to
-the scorer and reads nothing in it. A corpus step's outputs are not
+the embeddings stage's queries file, the tag stage's `expected` blocks); the
+harness passes `labels` through to the scorer and reads nothing in it. A corpus step's outputs are not
 fingerprinted by the harness: a stage that writes them must keep them
 consistent with its calls file, as the embeddings stage does by writing a
 batch's vectors before its row.

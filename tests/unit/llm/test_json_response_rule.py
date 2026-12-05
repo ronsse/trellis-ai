@@ -7,6 +7,7 @@ per-site recipe tests remain the stronger behavioral check.
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 from tests.ast_rules import (
@@ -34,18 +35,49 @@ NOT_JSON_SITES: dict[str, str] = {
     # fence stripping and salvage would be the repair that tier refuses.
     "trellis/learning/precedent_local.py": "exact-shape JSON, parsed strictly",
 }
+#: Single generate sites, by module and enclosing function, that need no
+#: parser call of their own. A file's other generate sites are still checked.
+NOT_JSON_SITE_FUNCTIONS: dict[tuple[str, str], str] = {
+    # The tag eval's ``GuardedClient.generate`` is a pass-through client wrapper
+    # (timeout, clock, exception class name): it returns the arm's reply
+    # untouched to ``EnrichmentService``, whose own generate site parses it with
+    # ``parse_json_response``. A parser call here would parse the reply twice.
+    ("trellis_workers/model_eval/tags.py", "generate"): (
+        "pass-through client wrapper; the caller parses the reply"
+    ),
+}
 
 
-def _violations(root: Path) -> list[str]:
+def _enclosing_function(tree: ast.Module, node: ast.Call) -> str:
+    """The innermost function around *node*, or ``<module>``."""
+    found = "<module>"
+    for candidate in ast.walk(tree):
+        if isinstance(candidate, ast.FunctionDef | ast.AsyncFunctionDef) and any(
+            inner is node for inner in ast.walk(candidate)
+        ):
+            # ast.walk is breadth-first, so a later match is nested deeper.
+            found = candidate.name
+    return found
+
+
+def _violations(
+    root: Path,
+    site_exemptions: dict[tuple[str, str], str] | None = None,
+) -> list[str]:
+    exempt = NOT_JSON_SITE_FUNCTIONS if site_exemptions is None else site_exemptions
     violations: list[str] = []
     sites_by_path: dict[Path, list[CallSite]] = {}
     for site in generate_call_sites(root):
         sites_by_path.setdefault(site.path, []).append(site)
     for path, tree in iter_modules(root):
-        sites = sites_by_path.get(path, [])
+        relative = str(path.relative_to(root))
+        sites = [
+            site
+            for site in sites_by_path.get(path, [])
+            if (relative, _enclosing_function(tree, site.node)) not in exempt
+        ]
         if not sites:
             continue
-        relative = str(path.relative_to(root))
         if relative in NOT_JSON_SITES:
             continue
         parser_names = construction_names("parse_json_response", tree)
@@ -138,3 +170,28 @@ def test_rule_rejects_site_without_parser_and_opaque_kwargs(tmp_path: Path) -> N
     assert any("missing.py: no parse_json_response call" in item for item in violations)
     assert any("bound.py: no parse_json_response call" in item for item in violations)
     assert any("cannot be classified" in item for item in violations)
+
+
+def test_a_site_exemption_covers_its_own_function_only(tmp_path: Path) -> None:
+    package = tmp_path / "src"
+    package.mkdir()
+    (package / "wrapper.py").write_text(
+        "class Guard:\n"
+        "    async def generate(self, *, messages):\n"
+        "        return await self._inner.generate(messages=messages)\n",
+        encoding="utf-8",
+    )
+    (package / "mixed.py").write_text(
+        "class Guard:\n"
+        "    async def generate(self, *, messages):\n"
+        "        return await self._inner.generate(messages=messages)\n"
+        "async def other(client, messages):\n"
+        "    return await client.generate(messages=messages)\n",
+        encoding="utf-8",
+    )
+    exemptions = {
+        ("wrapper.py", "generate"): "pass-through",
+        ("mixed.py", "generate"): "pass-through",
+    }
+    assert _violations(package, exemptions) == ["mixed.py: no parse_json_response call"]
+    assert len(_violations(package, {})) == 2
