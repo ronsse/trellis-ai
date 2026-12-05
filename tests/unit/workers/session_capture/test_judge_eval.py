@@ -1257,8 +1257,9 @@ def test_estimated_cost_needs_both_prices(tmp_path: Path) -> None:
         {"api_key": "sk-7f3a9c"},
         {"api_key_env": "sk-7f3a9c", "model": None},
         {"k": "sk-7f3a9c", "model": None},
+        {"sk-7f3a9c": 1},
     ],
-    ids=["extra-field", "key-as-variable", "whole-arm-in-error"],
+    ids=["extra-field", "key-as-variable", "whole-arm-in-error", "key-as-field-name"],
 )
 def test_an_arm_file_error_never_prints_a_key(
     tmp_path: Path, fields: dict[str, object]

@@ -459,7 +459,10 @@ def test_a_resume_skips_done_rows_and_refuses_a_changed_arm_or_sample(
     [
         ({"id": "x", "text": "t", "expected": {}}, "expected names no facet"),
         ({"id": "x", "text": "t", "expected": {"scope": "galaxy"}}, "expected.scope"),
-        ({"id": "x", "text": "t", "expected": {"scope": "org"}, "extra": 1}, "extra"),
+        (
+            {"id": "x", "text": "t", "expected": {"scope": "org"}, "extra": 1},
+            "<key>: Extra",
+        ),
         ({"id": "x", "text": "", "expected": {"scope": "org"}}, "text"),
     ],
 )
@@ -543,6 +546,68 @@ def test_an_arm_file_error_never_prints_a_key(
     assert json.loads(captured.out)["status"] == "error"
     assert _SENTINEL not in captured.out
     assert _SENTINEL not in captured.err
+
+
+def _det_arm_with(**fields: Any) -> dict[str, Any]:
+    return {"name": "a", "kind": "deterministic", **fields}
+
+
+@pytest.mark.parametrize(
+    "arm_file",
+    [
+        {"arms": [_det_arm_with(domain_keywords={_SENTINEL: "not-a-list"})]},
+        {"arms": [_det_arm_with(domain_keywords={_SENTINEL: ["ok", {}]})]},
+        {"arms": [_det_arm_with(**{_SENTINEL: 1})]},
+        {"arms": [_det_arm_with()], _SENTINEL: 1},
+    ],
+    ids=[
+        "key-as-keywords-key-bad-value",
+        "key-as-keywords-key-bad-item",
+        "key-as-unknown-arm-field",
+        "key-as-unknown-top-level-key",
+    ],
+)
+@pytest.mark.parametrize("output_format", ["json", "text"])
+def test_an_arm_file_error_never_prints_a_key_typed_as_a_name(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    arm_file: dict[str, Any],
+    output_format: str,
+) -> None:
+    # pydantic's ``loc`` carries a dict key or an unknown field name as typed,
+    # so the position is printed with that segment replaced, never as typed.
+    arms = tmp_path / "arms.json"
+    arms.write_text(json.dumps(arm_file))
+    with pytest.raises(EvalConfigError, match="<key>") as caught:
+        tv.load_arms(arms)
+    assert _SENTINEL not in str(caught.value)
+    sample = _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS[:1])
+    argv = ["--sample", str(sample), "--arms", str(arms)]
+    with capture_logs() as logs:
+        code = tv.eval_tags_main(
+            [*argv, "--output", str(tmp_path / "out"), "--format", output_format]
+        )
+    captured = capsys.readouterr()
+    assert code == 1
+    if output_format == "json":
+        payload = json.loads(captured.out)
+        assert payload["status"] == "error"
+        assert _SENTINEL not in payload["error"]
+    assert _SENTINEL not in captured.out
+    assert _SENTINEL not in captured.err
+    assert _SENTINEL not in repr(logs)
+
+
+def test_a_sample_row_error_never_prints_a_key_typed_as_a_name(
+    tmp_path: Path,
+) -> None:
+    sample = _write_jsonl(
+        tmp_path / "s.jsonl",
+        [{"id": "r1", "text": "t", "expected": {"scope": "project", _SENTINEL: 1}}],
+    )
+    with pytest.raises(EvalConfigError, match=r"expected\.<key>") as caught:
+        tv.load_sample(sample)
+    assert _SENTINEL not in str(caught.value)
 
 
 def test_a_yaml_error_beside_a_key_never_prints_it(tmp_path: Path) -> None:

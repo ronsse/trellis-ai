@@ -233,7 +233,10 @@ def load_arms(path: Path) -> list[EmbedArm]:
         return EmbedArmFile.model_validate(raw).arms
     except (OSError, ValueError, yaml.YAMLError) as exc:
         # Never the error's own text: it can quote a key typed into the file.
-        msg = f"arm file {path} is not usable: {describe_unusable_file(exc)}"
+        msg = (
+            f"arm file {path} is not usable: "
+            f"{describe_unusable_file(exc, model=EmbedArmFile)}"
+        )
         raise EvalConfigError(msg) from None
 
 

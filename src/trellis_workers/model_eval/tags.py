@@ -288,7 +288,10 @@ def load_arms(path: Path) -> list[DeterministicTagArm | LLMTagArm]:
         return TagArmFile.model_validate(raw).arms
     except (OSError, ValueError, yaml.YAMLError) as exc:
         # Never the error's own text: it can quote a key typed into the file.
-        msg = f"arm file {path} is not usable: {describe_unusable_file(exc)}"
+        msg = (
+            f"arm file {path} is not usable: "
+            f"{describe_unusable_file(exc, model=TagArmFile)}"
+        )
         raise EvalConfigError(msg) from None
 
 
@@ -313,7 +316,7 @@ def load_sample(path: Path) -> list[TagSample]:
         except ValueError as exc:
             msg = (
                 f"sample file {path} line {number} is not a sample row: "
-                f"{describe_unusable_file(exc)}"
+                f"{describe_unusable_file(exc, model=TagSample)}"
             )
             raise EvalConfigError(msg) from None
         if row.id in seen:

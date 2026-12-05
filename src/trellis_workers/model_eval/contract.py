@@ -32,12 +32,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import typing
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, Tag, ValidationError, field_validator
 
 from trellis.core.base import TrellisModel
 
@@ -81,18 +82,76 @@ class EvalConfigError(ValueError):
     """The arm file, gold file or output directory cannot be used."""
 
 
-def describe_unusable_file(exc: Exception) -> str:
+#: What a ``loc`` segment that is not a schema word is printed as.
+LOC_PLACEHOLDER = "<key>"
+#: The segment pydantic appends when a dict key itself fails validation.
+_DICT_KEY_SEGMENT = "[key]"
+
+
+def _schema_words(annotation: Any, seen: set[type[BaseModel]], words: set[str]) -> None:
+    """Add every name a ``loc`` segment can take from *annotation*'s schema.
+
+    Field names and aliases of every model reachable from it, the tags of a
+    discriminated union and the string values of a ``Literal``: words the
+    schema declares, so never text a file typed.
+    """
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        if annotation in seen:
+            return
+        seen.add(annotation)
+        for name, info in annotation.model_fields.items():
+            words.add(name)
+            for alias in (info.alias, info.validation_alias):
+                if isinstance(alias, str):
+                    words.add(alias)
+            _schema_words(info.annotation, seen, words)
+            for meta in info.metadata:
+                if isinstance(meta, Tag):
+                    words.add(meta.tag)
+        return
+    if typing.get_origin(annotation) is Literal:
+        words.update(arg for arg in typing.get_args(annotation) if isinstance(arg, str))
+        return
+    for meta in getattr(annotation, "__metadata__", ()):
+        if isinstance(meta, Tag):
+            words.add(meta.tag)
+    for arg in typing.get_args(annotation):
+        _schema_words(arg, seen, words)
+
+
+def loc_schema_words(model: type[BaseModel]) -> frozenset[str]:
+    """The ``loc`` segments :func:`describe_unusable_file` prints for *model*."""
+    words: set[str] = {_DICT_KEY_SEGMENT}
+    _schema_words(model, set(), words)
+    return frozenset(words)
+
+
+def _describe_loc(loc: Sequence[int | str], words: frozenset[str]) -> str:
+    parts = [
+        str(part) if isinstance(part, int) or part in words else LOC_PLACEHOLDER
+        for part in loc
+    ]
+    return ".".join(parts) or "(top level)"
+
+
+def describe_unusable_file(
+    exc: Exception, *, model: type[BaseModel] | None = None
+) -> str:
     """Why a config file failed to load, never quoting a value from it.
 
     An arm file can hold a key typed where its variable's name belongs, and
     pydantic's and YAML's own messages quote the offending input (a YAML
     error prints the line around it), so this names the field or the position
-    and the rule only.
+    and the rule only. A pydantic ``loc`` can itself be typed text (a dict
+    key, an unknown field name), so a segment is printed only when it is a
+    list index or a word *model*'s schema declares (:func:`loc_schema_words`),
+    and as ``<key>`` otherwise; without *model* every name segment is
+    ``<key>``.
     """
     if isinstance(exc, ValidationError):
+        words = loc_schema_words(model) if model is not None else frozenset()
         problems = [
-            f"{'.'.join(str(part) for part in error['loc']) or '(top level)'}: "
-            f"{error['msg']}"
+            f"{_describe_loc(error['loc'], words)}: {error['msg']}"
             for error in exc.errors(include_input=False, include_url=False)
         ]
         return f"{len(problems)} invalid field(s): " + "; ".join(problems)

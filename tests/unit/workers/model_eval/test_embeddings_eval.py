@@ -759,6 +759,38 @@ def test_an_arm_file_error_never_prints_a_key(
     assert _SENTINEL not in captured.err
 
 
+@pytest.mark.parametrize("shape", ["unknown-arm-field", "unknown-top-level-key"])
+def test_an_arm_file_error_never_prints_a_key_typed_as_a_name(
+    tmp_path: Path,
+    inputs: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    shape: str,
+) -> None:
+    # pydantic's ``loc`` carries an unknown field name as typed.
+    arm = _arm().model_dump(mode="json")
+    arm_file: dict[str, Any] = {"arms": [arm]}
+    if shape == "unknown-arm-field":
+        arm[_SENTINEL] = 1
+    else:
+        arm_file[_SENTINEL] = 1
+    arms = tmp_path / "arms.json"
+    arms.write_text(json.dumps(arm_file))
+    with pytest.raises(EvalConfigError, match="<key>") as caught:
+        ev.load_arms(arms)
+    assert _SENTINEL not in str(caught.value)
+    corpus, queries = inputs
+    argv = ["--corpus", str(corpus), "--queries", str(queries), "--arms", str(arms)]
+    with capture_logs():
+        code = ev.eval_embeddings_main(
+            [*argv, "--output", str(tmp_path / "out"), "--format", "json"]
+        )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert json.loads(captured.out)["status"] == "error"
+    assert _SENTINEL not in captured.out
+    assert _SENTINEL not in captured.err
+
+
 def test_a_yaml_error_beside_a_key_never_prints_it(tmp_path: Path) -> None:
     arms = tmp_path / "arms.yaml"
     arms.write_text(f"arms:\n  - name: a\n    api_key: {_SENTINEL}\n   bad: [\n")

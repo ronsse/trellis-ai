@@ -136,11 +136,17 @@ classifier returns them, before `to_content_tags` defaults
 An `llm` arm covers `domain` only, because `LLMFacetClassifier` maps nothing
 else to the four facets; the enrichment-mode `ClassifierPipeline` (LLM
 fallback below a confidence threshold) is not an arm kind, since no shipped
-path builds one.
+path builds one. A `deterministic` arm's keyword map is the built-in defaults
+plus the arm file's `domain_keywords` only: it reads neither the host's
+`config.yaml` nor the operator overlay stored in `classify_overrides.json`
+(`trellis classify apply-rule`), so to measure a deployment's keyword set,
+copy it into the arm.
 
 Neither a load error nor a build error prints a value from the arm file. A
-load error is reported with `describe_unusable_file`, which names the field
-and the rule, or a YAML or JSON error's position and a fixed phrase (never the
+load error is reported with `describe_unusable_file(exc, model=...)`, which
+names the field and the rule, printing a position segment only when it is a
+list index or a word the model's schema declares and `<key>` otherwise (a dict
+key or an unknown field's name is typed text), or a YAML or JSON error's position and a fixed phrase (never the
 parser's own problem text, which can quote a token). A build error names the
 arm and the field (`the environment variable named by api_key_env of arm …`),
 never the variable's name: a key typed into an arm file must not reach stdout,

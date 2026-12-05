@@ -239,19 +239,21 @@ _CONSTRUCT_ONLY: dict[tuple[str, str], str] = {
 }
 
 #: Hand-read off ``src/``: extract, enrich, judge_reconcile, distill, _ask_llm,
-#: _ask_judge, the tag eval's client guard.
+#: _ask_judge, ``_ask_local``, the tag eval's client guard (8 in the tree; the
+#: floor sits below the count, as it did before the tag eval).
 _SENDER_FLOOR = 7
 #: Hand-read: two extraction sites, enrich batch, shadow item, three reconcile
 #: (the write path, the capture pass, the re-judge sweep), the miner's plan, the
-#: capture distillation, the offline judge eval, the pack judge, the offline
-#: tag eval.
+#: capture distillation, the offline judge eval, the pack judge, the local
+#: precedent distil and merge, the offline tag eval (14 in the roster).
 _ENTRY_FLOOR = 12
-#: Hand-read: judge_reconcile x3, run_memory_extraction x2, EnrichmentService x2,
-#: build_llm_facet_classifier x1, LLMExtractor x1,
-#: LLMFacetClassifier x2 (the CLI builder, the offline tag eval),
-#: distill_session x2 (the sweep, the offline judge eval),
-#: ``_ask_llm`` x1 (in ``PrecedentMiner.mine``),
-#: ``_ask_judge`` x1 (in ``judge_window``).
+#: Hand-read: judge_reconcile x3, run_memory_extraction x2,
+#: EnrichmentService x3 (the CLI builder, batch enrichment, the tag eval's
+#: ``RecordingEnrichmentService`` subclass), build_llm_facet_classifier x1,
+#: LLMExtractor x1, LLMFacetClassifier x2 (the CLI builder, the offline tag
+#: eval), distill_session x2 (the sweep, the offline judge eval),
+#: ``_ask_llm`` x1 (in ``PrecedentMiner.mine``), ``_ask_judge`` x1 (in
+#: ``judge_window``), ``_ask_local`` x2 (distil and merge): 18 in the tree.
 _SINK_CALL_FLOOR = 15
 #: Hand-read: ``trellis worker mine-precedents`` builds the only ``PrecedentMiner``.
 _MINER_CONSTRUCTION_FLOOR = 1
