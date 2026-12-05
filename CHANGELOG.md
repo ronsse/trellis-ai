@@ -6,6 +6,8 @@ All notable changes to Trellis will be documented in this file.
 
 ### Fixed
 
+- **`eval-tags` no longer logs a key typed into `api_key_env`.** With the variable unset, the registry's `llm_api_key_env_unset` debug event names it, so at `TRELLIS_LOG_LEVEL=DEBUG` a key typed into an arm's `api_key_env` reached stderr. The tag stage now refuses an unset variable before the registry runs, through `refuse_unset_api_key_env` in `trellis_workers.model_eval.contract`, shared with the extraction stage; the embeddings stage already checked it and builds its client without the registry. Serving change: none.
+
 - **A model-eval arm-file error no longer echoes text typed as a key or an unknown field name.** `describe_unusable_file` printed pydantic's error position as is, and a position holds a dict key (a `domain_keywords` key) or an unknown field's name exactly as typed, so a key typed there reached stdout, stderr and the JSON error of `eval-judge`, `eval-embeddings` and `eval-tags`. A position segment is now printed only when it is a list index or a word the file's schema declares (a field name or alias, a union tag, a `Literal` value), and as `<key>` otherwise. Serving change: none.
 
 - **A fresh install's API server no longer answers 500 to every request.** `opentelemetry-api` 1.46.0 made the arguments of `get_logger` after the name keyword-only, and the ASGI telemetry in `fastapi` 0.165 passes them positionally, so with both installed each request raised `TypeError`, `/healthz` included. `opentelemetry-api` is now declared with a temporary `<1.46` cap, to be removed once a `fastapi` release calls it by keyword. Serving change: none.

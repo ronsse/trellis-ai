@@ -160,7 +160,20 @@ policy itself logs the names it drops; a test checks the two agree. Its
 sender is rostered in the LLM egress rule (`_EVAL_EXTRACTION`, via
 `may_send`). Before the registry builds a client, the stage refuses an unset
 `api_key_env` variable itself, because the registry's debug log names the
-variable.
+variable; the tag stage shares that check (`refuse_unset_api_key_env` in
+`contract.py`), and the embeddings stage builds its client without the
+registry and checks the variable before it.
+
+Edge figures are not a model-quality score, and every report says so
+(`edge_caveat` in the JSON report, a `note:` line in the text one).
+`MEMORY_EXTRACTION_V1` tells the model not to produce edges, and production's
+parser (`_edge_draft_from_raw` in `trellis.extract.llm`) keeps only an edge
+whose `source_id`, `target_id` and `edge_kind` are non-blank strings, dropping
+one keyed any other way. The eval compares those `source_id` and `target_id`
+values as entity names, against the expected entities' names and aliases. When
+several expected edges join the same pair in the same direction, a predicted
+edge takes one of its own kind first, so `kind_accuracy` does not depend on
+the order the extractor listed its edges in.
 
 Neither a load error nor a build error prints a value from the arm file. A
 load error is reported with `describe_unusable_file(exc, model=...)`, which

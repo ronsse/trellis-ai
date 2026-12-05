@@ -157,6 +157,54 @@ def test_score_row_on_a_hand_computed_case() -> None:
     }
 
 
+def test_a_reversed_edge_is_not_a_match() -> None:
+    # The only predicted edge joins the right entities the wrong way round.
+    counts = score_row(
+        _HAND_EXPECTED,
+        {
+            "entities": [],
+            "edges": [
+                {"source": "Lantern Loom", "target": "Mira", "edge_kind": "uses"}
+            ],
+        },
+    )
+    assert counts["edges_matched"] == 0
+    assert counts["edges_endpoint_unmatched"] == 0
+    assert counts["edges_kinded"] == 0
+
+
+@pytest.mark.parametrize("order", ["kind_order", "reversed_order"])
+def test_kind_agreement_does_not_depend_on_predicted_edge_order(order: str) -> None:
+    # Two expected edges on one directed pair, of different kinds.
+    expected = ExpectedExtraction.model_validate(
+        {
+            "entities": [{"name": "Mira Okonkwo"}, {"name": "Lantern Loom"}],
+            "edges": [
+                {
+                    "source": "Mira Okonkwo",
+                    "target": "Lantern Loom",
+                    "edge_kind": "uses",
+                },
+                {
+                    "source": "Mira Okonkwo",
+                    "target": "Lantern Loom",
+                    "edge_kind": "maintains",
+                },
+            ],
+        }
+    )
+    predicted_edges = [
+        {"source": "Mira Okonkwo", "target": "Lantern Loom", "edge_kind": kind}
+        for kind in ("uses", "maintains")
+    ]
+    if order == "reversed_order":
+        predicted_edges.reverse()
+    counts = score_row(expected, {"entities": [], "edges": predicted_edges})
+    assert counts["edges_matched"] == 2
+    assert counts["edges_kinded"] == 2
+    assert counts["edges_kinded_right"] == 2
+
+
 def test_an_alias_is_a_match_and_a_bare_name_without_it_is_not() -> None:
     no_alias = ExpectedExtraction.model_validate(
         {"entities": [{"name": "Mira Okonkwo"}], "edges": []}
@@ -238,10 +286,17 @@ def test_an_empty_denominator_is_none_never_zero() -> None:
 
 
 def _result(
-    entities: list[tuple[str, str]], edges: list[tuple[str, str]]
+    entities: list[tuple[str, str]],
+    edges: list[tuple[str, str]],
+    *,
+    entity_ids: dict[str, str] | None = None,
 ) -> ExtractionResult:
+    ids = entity_ids or {}
     return ExtractionResult(
-        entities=[EntityDraft(name=n, entity_type=t) for n, t in entities],
+        entities=[
+            EntityDraft(name=n, entity_type=t, entity_id=ids.get(n))
+            for n, t in entities
+        ],
         edges=[
             EdgeDraft(source_id=s, target_id=t, edge_kind="mentions") for s, t in edges
         ],
@@ -263,7 +318,11 @@ def test_the_policy_view_keeps_what_the_draft_policy_keeps() -> None:
             ("Tobiah Venn", "Quillfeather Press"),
             ("Claude", "Quillfeather Press"),
             ("Quillfeather Press", "Quillfeather Press"),
+            # References the dropped participant by its entity_id, not its
+            # name: the policy drops it too.
+            ("ent-tobiah-venn", "Quillfeather Press"),
         ],
+        entity_ids={"Tobiah Venn": "ent-tobiah-venn"},
     )
     names = ["Tobiah Venn"]
     entity_kept, edge_kept = policy_marks(result, names)
@@ -280,6 +339,7 @@ def test_the_policy_view_keeps_what_the_draft_policy_keeps() -> None:
         if kept
     ] == [(e.source_id, e.target_id) for e in real.edges]
     assert entity_kept == [False, False, True, True]
+    assert edge_kept == [False, False, True, False]
 
 
 def test_raw_and_policy_kept_views_are_scored_separately(tmp_path: Path) -> None:
@@ -878,7 +938,9 @@ def test_the_command_exits_the_same_whatever_the_format(
         payload = json.loads(out)
         assert payload["status"] == "ok"
         assert payload["arms"]["llm-a"]["rows_scored"] == 1
+        assert payload["edge_caveat"] == xv.EDGE_CAVEAT
     else:
+        assert f"note: {xv.EDGE_CAVEAT}" in out
         assert "llm-a (llm): ok=1" in out
         assert "common rows (scored by every arm): 1" in out
         assert "own raw (1): entities p=1.0 r=1.0 f1=1.0" in out

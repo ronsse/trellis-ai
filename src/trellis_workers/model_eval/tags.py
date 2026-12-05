@@ -116,6 +116,8 @@ from trellis_workers.model_eval.contract import (
     EvalConfigError,
     EvalStage,
     describe_unusable_file,
+    no_llm_client_message,
+    refuse_unset_api_key_env,
 )
 from trellis_workers.model_eval.embeddings import bootstrap_ci, file_sha256
 from trellis_workers.model_eval.files import read_jsonl, write_private
@@ -370,7 +372,12 @@ def arm_route_is_local(arm: LLMTagArm) -> bool:
 
 
 def build_arm_client(arm: LLMTagArm) -> LLMClient:
-    """The arm's ``LLMClient``, built by the registry's own provider code."""
+    """The arm's ``LLMClient``, built by the registry's own provider code.
+
+    An unset ``api_key_env`` variable is refused before the registry runs,
+    because the registry's debug event names the variable.
+    """
+    refuse_unset_api_key_env(arm.name, arm.api_key_env)
     try:
         client = _arm_registry(arm).build_llm_client(
             consumer=LLMConsumer.CLASSIFY_SHADOW
@@ -379,13 +386,7 @@ def build_arm_client(arm: LLMTagArm) -> LLMClient:
         msg = f"arm {arm.name!r}: no LLM client could be built ({type(exc).__name__})"
         raise EvalConfigError(msg) from None
     if client is None:
-        msg = (
-            # Never the variable's name: a key typed into api_key_env would
-            # be printed here.
-            f"arm {arm.name!r}: no LLM client could be built; is the "
-            f"environment variable named by api_key_env of arm {arm.name!r} set?"
-        )
-        raise EvalConfigError(msg)
+        raise EvalConfigError(no_llm_client_message(arm.name))
     return client
 
 

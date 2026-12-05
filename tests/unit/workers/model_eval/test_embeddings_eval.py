@@ -603,7 +603,9 @@ def test_arms_are_compared_on_the_queries_every_arm_scored(tmp_path: Path) -> No
 
 def _lose_a_batch_before_the_queries(inputs: tuple[Path, Path], out: Path) -> Path:
     # Calls 1-3 are the corpus's three batches; call 4 is the first query.
-    with pytest.raises(KeyboardInterrupt):
+    # Its log lines are captured so that a caller reading stdout as JSON
+    # reads only the command's output.
+    with capture_logs(), pytest.raises(KeyboardInterrupt):
         run_eval(
             *inputs,
             [_arm("lost")],

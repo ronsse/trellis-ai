@@ -46,7 +46,8 @@ unsupported extra. Entity types and edge kinds are compared after the
 canonicalisers production applies, ignoring case. A predicted edge resolves
 each endpoint against the row's expected entities the same way; it is
 matched when both endpoints resolve and an unmatched expected edge joins the
-same two entities in the same direction.
+same two entities in the same direction; among several such edges, one of the
+predicted kind is taken first.
 
 Per arm, for each view: entity ``precision`` (over rows with a predicted
 entity), ``recall`` (over rows expecting one) and ``f1`` (over rows with
@@ -78,7 +79,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -121,6 +121,8 @@ from trellis_workers.model_eval.contract import (
     EvalConfigError,
     EvalStage,
     describe_unusable_file,
+    no_llm_client_message,
+    refuse_unset_api_key_env,
 )
 from trellis_workers.model_eval.embeddings import bootstrap_ci, file_sha256
 from trellis_workers.model_eval.files import read_jsonl, write_private
@@ -156,6 +158,14 @@ SCORED_OUTCOMES = frozenset({OUTCOME_OK, OUTCOME_EMPTY})
 
 #: The two views every figure is reported in.
 VIEWS: tuple[str, ...] = ("raw", "policy_kept")
+
+#: Printed with every report: production's prompt asks for no edges, so an
+#: edge figure measures how often a model ignores that, not its quality.
+EDGE_CAVEAT = (
+    "edge figures are not a model-quality score: production's prompt tells "
+    "the model not to produce edges, and its parser keeps only edges keyed "
+    "source_id/target_id, which this stage compares as entity names"
+)
 
 EXIT_OK = 0
 EXIT_CONFIG = 1
@@ -375,18 +385,10 @@ def arm_route_is_local(arm: LLMExtractionArm) -> bool:
 def build_arm_client(arm: LLMExtractionArm) -> LLMClient:
     """The arm's ``LLMClient``, built by the registry's own provider code.
 
-    An unset ``api_key_env`` variable is refused here, before the registry
-    runs, because the registry's debug log names the variable, and a key
-    typed into ``api_key_env`` would be logged.
+    An unset ``api_key_env`` variable is refused before the registry runs,
+    because the registry's debug event names the variable.
     """
-    unset = (
-        # Never the variable's name: a key typed into api_key_env would be
-        # printed here.
-        f"arm {arm.name!r}: no LLM client could be built; is the "
-        f"environment variable named by api_key_env of arm {arm.name!r} set?"
-    )
-    if arm.api_key_env and not os.environ.get(arm.api_key_env):
-        raise EvalConfigError(unset)
+    refuse_unset_api_key_env(arm.name, arm.api_key_env)
     try:
         client = _arm_registry(arm).build_llm_client(
             consumer=LLMConsumer.MEMORY_EXTRACTION
@@ -395,7 +397,7 @@ def build_arm_client(arm: LLMExtractionArm) -> LLMClient:
         msg = f"arm {arm.name!r}: no LLM client could be built ({type(exc).__name__})"
         raise EvalConfigError(msg) from None
     if client is None:
-        raise EvalConfigError(unset)
+        raise EvalConfigError(no_llm_client_message(arm.name))
     return client
 
 
@@ -745,23 +747,28 @@ def score_row(
         if source is None or target is None:
             endpoint_unmatched += 1
             continue
+        same_pair = [
+            i for i, (s, t, _e) in enumerate(open_edges) if (s, t) == (source, target)
+        ]
+        if not same_pair:
+            continue
+        got_kind = str(draft.get("edge_kind") or "")
+        # Prefer an open edge of the same kind, so kind agreement does not
+        # depend on the order the extractor listed its edges in.
         hit = next(
             (
                 i
-                for i, (s, t, _e) in enumerate(open_edges)
-                if (s, t) == (source, target)
+                for i in same_pair
+                if open_edges[i][2].edge_kind is not None
+                and _same_kind(open_edges[i][2].edge_kind or "", got_kind)
             ),
-            None,
+            same_pair[0],
         )
-        if hit is None:
-            continue
         _s, _t, want_edge = open_edges.pop(hit)
         edge_matched += 1
         if want_edge.edge_kind is not None:
             kinded += 1
-            kinded_right += int(
-                _same_kind(want_edge.edge_kind, str(draft.get("edge_kind") or ""))
-            )
+            kinded_right += int(_same_kind(want_edge.edge_kind, got_kind))
     counts.update(
         edges_expected=len(expected.edges),
         edges_predicted=len(edges),
@@ -926,6 +933,7 @@ class ExtractionScorer:
             "output_dir": str(out_dir),
             "sample": self._sample_block(),
             "common_rows": len(common),
+            "edge_caveat": EDGE_CAVEAT,
             "arms": summaries,
         }
 
@@ -1012,6 +1020,7 @@ def _text_report(report: Mapping[str, Any]) -> str:
             f"(in {sample['rows_expecting_edges']} rows)"
         ),
         f"common rows (scored by every arm): {report['common_rows']}",
+        f"note: {report['edge_caveat']}",
     ]
     for name, arm in sorted(report["arms"].items()):
         outcomes = " ".join(f"{k}={v}" for k, v in arm["outcomes"].items())

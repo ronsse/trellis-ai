@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import typing
 from collections.abc import Callable, Sequence
@@ -80,6 +81,29 @@ _UNFINGERPRINTED = frozenset(
 
 class EvalConfigError(ValueError):
     """The arm file, gold file or output directory cannot be used."""
+
+
+def no_llm_client_message(arm_name: str) -> str:
+    """Why an arm's ``LLMClient`` could not be built, without the variable's name.
+
+    Never the variable's name: a key typed into ``api_key_env`` would be
+    printed.
+    """
+    return (
+        f"arm {arm_name!r}: no LLM client could be built; is the "
+        f"environment variable named by api_key_env of arm {arm_name!r} set?"
+    )
+
+
+def refuse_unset_api_key_env(arm_name: str, api_key_env: str) -> None:
+    """Raise :class:`EvalConfigError` when *api_key_env* names an unset variable.
+
+    Call it before the registry builds a client: the registry's
+    ``llm_api_key_env_unset`` debug event names the variable, so a key typed
+    into ``api_key_env`` would reach the logs at ``TRELLIS_LOG_LEVEL=DEBUG``.
+    """
+    if not os.environ.get(api_key_env):
+        raise EvalConfigError(no_llm_client_message(arm_name))
 
 
 #: What a ``loc`` segment that is not a schema word is printed as.
