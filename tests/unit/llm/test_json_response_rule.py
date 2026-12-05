@@ -33,6 +33,11 @@ NOT_JSON_SITES: dict[str, str] = {
     # exact shape and record anything else as ``unparsed``: the shared parser's
     # fence stripping and salvage would be the repair that tier refuses.
     "trellis/learning/precedent_local.py": "exact-shape JSON, parsed strictly",
+    # The tag eval's ``GuardedClient.generate`` is a pass-through client wrapper
+    # (timeout, clock, exception class name): it returns the arm's reply
+    # untouched to ``EnrichmentService``, whose own generate site parses it with
+    # ``parse_json_response``. A parser call here would parse the reply twice.
+    "trellis_workers/model_eval/tags.py": "pass-through wrapper; parsed by caller",
 }
 
 

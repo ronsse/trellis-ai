@@ -6313,6 +6313,61 @@ Ties in cosine similarity keep corpus order. The arm summary also carries the co
 
 **Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: the two calls files, `vectors/<arm>/<batch_id>.npz` (the batch's ids and float32 vectors, written before the batch's row), and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `queries` block and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the common-set count and one line per arm (its own figures, then the common set's, then any `vectors_error`). The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
 
+### `trellis-session-capture eval-tags`
+
+The third stage of the shared model-eval harness ([model-eval-stages.md](model-eval-stages.md)). An offline check of tagging: for documents whose tags a human wrote down, how often does each arm assign the same ones? No store is opened and nothing is written to one.
+
+```bash
+trellis-session-capture eval-tags \
+  --sample sample.jsonl \
+  --arms arms.yaml \
+  --output /scratch/tag-eval-1 \
+  [--timeout 60] [--format json|text]
+```
+
+**Inputs.** Both are the operator's own files; none ships in the repo.
+
+- Sample JSONL, one row per document: `{"id": "r1", "text": "...", "expected": {"domain": ["gardening"], "content_type": "procedure", "scope": "project", "signal_quality": "high"}, "sensitivity": "internal", "metadata": {"title": "..."}}`. `expected` must name at least one of the four `ContentTags` facets, and a facet it leaves out is not scored for that row; `domain` is a list or one string, and `"domain": []` is scored (it expects no domain). The other three take their `ContentTags` values. `metadata` is optional and is what production's classifiers read beside the text (`title`, `source_system`, `file_path`, `entity_type`), built into the classification context by `default_context_builder` as the refresh and shadow passes build it. `sensitivity` is optional; see Egress. Unknown keys, an empty `expected`, a value outside a facet's vocabulary and a duplicate `id` exit `1` naming the line, never the row's text.
+- Arm file (YAML or JSON), `{"arms": [...]}`; unknown keys are refused, and `kind` picks the arm's shape:
+
+```yaml
+arms:
+  - name: deterministic          # file-name safe; used in summary-<name>.json
+    kind: deterministic          # the ingestion pipeline: no model, no key, no cost
+    domain_keywords:             # optional; stands in for classify.domain_keywords
+      gardening: [tomato, compost]
+  - name: some-model
+    kind: llm                    # production's LLM tagger on one model
+    model: some-chat-model
+    base_url: http://127.0.0.1:11434/v1   # omit for the provider's hosted default
+    api_key_env: TAG_EVAL_KEY    # the NAME of the variable; an endpoint that needs no key still needs it set
+    provider: openai             # or anthropic
+    local: true                  # same meaning as llm.local in config.yaml; never inferred
+    reasoning_effort: low        # optional
+    concurrency: 1               # optional, never fingerprinted
+    input_usd_per_mtok: 0.10     # optional prices for estimated_cost_usd
+    output_usd_per_mtok: 0.40
+```
+
+**What each kind runs.** A `deterministic` arm runs `build_ingestion_pipeline` (the structural, keyword-domain and source-system classifiers), with `domain_keywords` merged over the built-in keyword map as `classify.domain_keywords` is; its prices default to `0`, so its `estimated_cost_usd` is `0.0`. An `llm` arm builds its client with the registry's own provider code (`build_llm_client` for the `classify_shadow` consumer, from an `llm:` block holding only the arm's fields) and runs `LLMFacetClassifier` over an `EnrichmentService` with its defaults, called as the shadow pass calls it: the production prompt and parser, unchanged. That classifier maps the model's tags to `domain` and its classification to `document_form` (recorded on the call row, not scored), and assigns none of `content_type`, `scope` or `signal_quality`, so an `llm` arm's coverage of those three is `0` by construction. The eval wraps the arm's client only to apply `--timeout`, time the call and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint (no `base_url`) exits `1` naming the arm.
+
+**What is scored** is each facet as the classifier returned it: before `to_content_tags` fills a missing `signal_quality` with `standard`, and before classify-on-write drops `domain`. It measures what a classifier says, not what a write keeps. A single-valued facet is its first value; `domain` values on both sides pass through the enrichment parser's `normalize_tag` before they are compared as sets. Comparison is otherwise exact.
+
+**Egress.** A row reaches an `llm` arm only when `may_reach_route` admits its label on that arm's route, and the route is local only when the arm says `local: true`, read through `EgressGate.for_route` as production reads `llm.local`. **A row with no `sensitivity` is judged `restricted`**, so an unlabelled row reaches only a local arm. A withheld row is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored. A `deterministic` arm sends nothing and sees every row.
+
+**Outcomes.** `ok` (some facet got a value), `empty` (the classifier answered with no tags), `failed` (with `failure_kind`: the enrichment parser's own `parse_error`, `model_error` for a transport error or a timeout, or `model_identity_missing`; `error` names the exception class when one was raised) and `withheld`. Rows that are `ok` or `empty` are scored; `failed` and `withheld` rows are counted and not.
+
+**Metrics**, per arm over its own scored rows (`facets`) and again over the **common set**, the rows every arm scored (`common.rows` and `common.facets` per arm, `common_rows` in the report). Compare arms on the common set: a row withheld from a hosted arm leaves only that arm's denominator. Each mean carries a seeded bootstrap 95% interval (`ci95`, `null` under two rows); a mean over no rows is `null`.
+
+- `content_type`, `scope`, `signal_quality`: `expected` (rows naming the facet), `answered` (of those, rows the arm gave a value), `coverage` (answered over expected), `accuracy` (exact matches over expected: a blank counts as wrong) and `accuracy_when_answered`.
+- `domain`: `exact_set` (predicted set equals expected set, over rows naming `domain`), `precision` (over rows where the arm predicted a domain), `recall` (over rows expecting a non-empty domain), each a mean of per-row values, and `coverage`.
+
+Each arm's summary also carries `parse_failures`, `failure_kinds`, the core summary (outcomes, token totals, `mean_latency_s`, `estimated_cost_usd` when both prices are set) and, for an `llm` arm, `model` and `local`. The report's `sample` block counts rows, unlabelled rows and rows naming each facet.
+
+**Resume and refusals.** `calls.jsonl` has one row per arm and sample row, with what the arm predicted. A rerun skips every pair already recorded, failures included. Resuming an arm whose `kind`, `domain_keywords`, `model`, `base_url`, `provider`, `local` or `reasoning_effort` changed exits `1`, as does a changed sample file (every row records `sample_sha256`). The key's variable name, `concurrency` and the prices are not fingerprinted, and neither is the production prompt's text: a resume across a change to it mixes rows from both prompts. `local` must be a YAML or JSON boolean (the string `"true"` is refused), and `api_key_env` must look like a variable name. Neither a load error nor a build error prints a value from the arm file: a load error names the field and the rule (or a YAML or JSON position and a fixed phrase, and an unknown `kind` a fixed message), and a missing key is reported as "is the environment variable named by api_key_env of arm <name> set?", so a key typed into the file is not echoed.
+
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+
 ## API Authentication
 
 The REST API authenticates with scoped API keys (roadmap item E.5, issue #191).
