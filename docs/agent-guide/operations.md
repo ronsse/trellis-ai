@@ -6366,7 +6366,60 @@ Each arm's summary also carries `parse_failures`, `failure_kinds`, the core summ
 
 **Resume and refusals.** `calls.jsonl` has one row per arm and sample row, with what the arm predicted. A rerun skips every pair already recorded, failures included. Resuming an arm whose `kind`, `domain_keywords`, `model`, `base_url`, `provider`, `local` or `reasoning_effort` changed exits `1`, as does a changed sample file (every row records `sample_sha256`). The key's variable name, `concurrency` and the prices are not fingerprinted, and neither is the production prompt's text: a resume across a change to it mixes rows from both prompts. `local` must be a YAML or JSON boolean (the string `"true"` is refused), and `api_key_env` must look like a variable name. Neither a load error nor a build error prints a value from the arm file: a load error names the field and the rule, with any position segment the schema does not declare (a dict key, an unknown field's name) shown as `<key>` (or a YAML or JSON position and a fixed phrase, and an unknown `kind` a fixed message), and a missing key is reported as "is the environment variable named by api_key_env of arm <name> set?", so a key typed into the file is not echoed.
 
-**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows`, `edge_caveat` (edge figures are not a model-quality score) and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count, the edge caveat as a `note:` line and, per arm, its outcomes and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+
+### `trellis-session-capture eval-extraction`
+
+The fourth stage of the shared model-eval harness ([model-eval-stages.md](model-eval-stages.md)). An offline check of memory extraction: for texts whose entities a human wrote down, how many does each arm's run of production's extractor find, and how much does it add? No store is opened and nothing is written to one.
+
+```bash
+trellis-session-capture eval-extraction \
+  --sample sample.jsonl \
+  --arms arms.yaml \
+  --output /scratch/extraction-eval-1 \
+  [--timeout 60] [--format json|text]
+```
+
+**Inputs.** Both are the operator's own files; none ships in the repo.
+
+- Sample JSONL, one row per source text: `{"id": "r1", "text": "...", "expected": {"entities": [{"name": "Example Org", "entity_type": "organization", "aliases": ["ExOrg"]}], "edges": [{"source": "ExOrg", "target": "Example Tool", "edge_kind": "uses"}]}, "sensitivity": "internal", "participant_names": ["Speaker A"], "metadata": {}}`. `entity_type`, `aliases`, `edges`, `edge_kind`, `sensitivity`, `participant_names` and `metadata` are optional. `"entities": []` is scored (it expects no entity); a row without `edges` is not scored on edges. An edge endpoint names an expected entity by its name or an alias. `participant_names` is the one field added for the extractor's path: the speaker labels corpus sync hands the draft policy for a conversation, read only for the `policy_kept` figures. `metadata` is kept on the row and read by nothing. Unknown keys, a blank alias, two expected entities sharing a name or alias, an edge endpoint naming no expected entity and a duplicate `id` exit `1` naming the line, never the row's text.
+- Arm file (YAML or JSON), `{"arms": [...]}`; unknown keys are refused. `kind` is `llm`, the only kind:
+
+```yaml
+arms:
+  - name: some-model             # file-name safe; used in summary-<name>.json
+    kind: llm                    # production's memory extractor on one model
+    model: some-chat-model
+    base_url: http://127.0.0.1:11434/v1   # omit for the provider's hosted default
+    api_key_env: EXTRACT_EVAL_KEY  # the NAME of the variable; an endpoint that needs no key still needs it set
+    provider: openai             # or anthropic
+    local: true                  # same meaning as llm.local in config.yaml; never inferred
+    reasoning_effort: low        # optional
+    concurrency: 1               # optional, never fingerprinted
+    input_usd_per_mtok: 0.10     # optional prices for estimated_cost_usd
+    output_usd_per_mtok: 0.40
+```
+
+**What an arm runs.** Production's memory extractor, `build_save_memory_extractor` (the path MCP `save_memory` and corpus sync run), built per row around a client the registry's own provider code builds for the arm (`build_llm_client` for the `memory_extraction` consumer), and called as `run_memory_extraction` calls it: `source_hint="save_memory"` and the same call and token budget (one call, `max_tokens` 400). The prompt (`MEMORY_EXTRACTION_V1`) and the parser are production's, unchanged. The extractor's alias-match stage answers no match, because the eval opens no graph, so every draft comes from the LLM stage. There is no deterministic arm: no shipped deterministic extractor reads prose. The eval wraps the arm's client only to apply `--timeout`, time the call and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint (no `base_url`) exits `1` naming the arm.
+
+**Which figure is which.** `raw` scores the extractor's result as returned, before the memory draft policy and before any write. `policy_kept` scores the subset of the same drafts that `apply_memory_draft_policy` would keep: it drops a person-typed draft named as a conversation participant (the built-in labels plus the row's `participant_names`) and every edge naming one. Neither figure is what a write stores. `MEMORY_EXTRACTION_V1` tells the model not to produce edges, so the edge figures measure output the production prompt forbids.
+
+**Matching.** Names on both sides pass through `normalize_entity_name` (trim, collapse whitespace, `casefold`, NFC); an expected entity matches a predicted name equal to its name or any alias. Matching is one to one in the extractor's order, so a second draft of an already matched entity is an unsupported extra. Types and kinds are compared after production's canonicalisers, ignoring case. A predicted edge is matched when both endpoints resolve to expected entities and an unmatched expected edge joins the same two in the same direction; among several such expected edges, one of the predicted edge's kind is taken first; an edge whose endpoint names no expected entity is counted in `endpoint_unmatched` and in `unsupported`. Production's parser keeps only edges keyed `source_id`/`target_id`, and those values are compared as names.
+
+**Egress.** A row reaches an arm only when `may_reach_route` admits its label on that arm's route, and the route is local only when the arm says `local: true`, read through `EgressGate.for_route`. **A row with no `sensitivity` is judged `restricted`**, so an unlabelled row reaches only a local arm. A withheld row is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored.
+
+**Outcomes.** `ok` (at least one draft), `empty` (the extractor answered with none), `failed` (with `failure_kind`: the extractor's own, such as `parse_error`, or `error` for a transport error or a timeout, with `error` naming the exception class) and `withheld`. Rows that are `ok` or `empty` are scored; `failed` and `withheld` rows are counted and not. A reply the parser read only by salvage is scored and counted in `salvaged` by salvage kind.
+
+**Metrics**, per arm, for `raw` and `policy_kept`, over the arm's own scored rows and again over the **common set**, the rows every arm scored (`common.rows`, `common.raw` and `common.policy_kept` per arm, `common_rows` in the report). Compare arms on the common set.
+
+- `entities`: `precision` (over rows with a predicted entity), `recall` (over rows expecting one) and `f1`, each a mean of per-row values with a seeded bootstrap 95% interval (`ci95`, `null` under two rows); `micro`, the same three pooled over all rows, with the counts; `type_accuracy` over matched entities whose expected entity names a type; `unsupported`, the predicted entities that matched nothing.
+- `edges`, over rows that state `edges`: `precision`, `recall`, `f1` and `micro` as for entities; `kind_accuracy` over matched edges whose expected edge names a kind; `unsupported` and `endpoint_unmatched`.
+
+An empty denominator is `null`, never `0.0`. Each arm's summary also carries `parse_failures`, `failure_kinds`, `salvaged`, `llm_calls`, `model`, `local` and the core summary (outcomes, token totals, `mean_latency_s`, `estimated_cost_usd` when both prices are set). The report's `sample` block counts rows, unlabelled rows, expected entities, rows expecting edges and expected edges.
+
+**Resume and refusals.** `calls.jsonl` has one row per arm and sample row, with what the arm extracted and each draft's `policy_kept` mark. A rerun skips every pair already recorded, failures included. Resuming an arm whose `model` or `local` changed exits `1`, as does a changed sample file (every row records `sample_sha256`). The key's variable name, `concurrency` and the prices are not fingerprinted, and neither is the production prompt's text. `local` must be a YAML or JSON boolean (the string `"true"` is refused). Neither a load error nor a build error prints a value from the arm file, whether it was typed as a value, a dict key or an unknown field's name, and a missing key is reported as "is the environment variable named by api_key_env of arm <name> set?". A failed call prints and logs nothing from the row.
+
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes and its own and common figures for both views. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
 
 ## API Authentication
 

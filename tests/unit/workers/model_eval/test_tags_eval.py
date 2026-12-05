@@ -642,7 +642,7 @@ def test_a_key_typed_into_api_key_env_is_never_printed(
         )
     )
     sample = _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS[:1])
-    with capture_logs():
+    with capture_logs() as logs:
         code = tv.eval_tags_main(
             [
                 "--sample",
@@ -662,7 +662,10 @@ def test_a_key_typed_into_api_key_env_is_never_printed(
         payload = json.loads(captured.out)
         assert payload["status"] == "error"
         assert _NAME_SHAPED_KEY not in json.dumps(payload)
-    assert _NAME_SHAPED_KEY not in captured.out
+    # The registry's debug event names the variable, so the build is refused
+    # before the registry runs.
+    for text in (captured.out, captured.err, repr(logs)):
+        assert _NAME_SHAPED_KEY not in text
     assert _NAME_SHAPED_KEY not in captured.err
 
 

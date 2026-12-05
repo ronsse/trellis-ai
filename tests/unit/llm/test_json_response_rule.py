@@ -45,6 +45,11 @@ NOT_JSON_SITE_FUNCTIONS: dict[tuple[str, str], str] = {
     ("trellis_workers/model_eval/tags.py", "generate"): (
         "pass-through client wrapper; the caller parses the reply"
     ),
+    # The extraction eval's client guard hands its reply untouched to
+    # ``LLMExtractor.extract``, which parses it with its own salvaging parser.
+    ("trellis_workers/model_eval/extraction.py", "generate"): (
+        "pass-through client wrapper; the caller parses the reply"
+    ),
 }
 
 

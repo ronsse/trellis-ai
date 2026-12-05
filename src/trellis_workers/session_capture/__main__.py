@@ -28,6 +28,8 @@ tree, opening no store. See :mod:`~trellis_workers.session_capture.judge_eval`.
 same way; see :mod:`~trellis_workers.model_eval.embeddings`. ``eval-tags``
 scores tagging (the deterministic ingestion pipeline and production's LLM
 tagger) against expected tags; see :mod:`~trellis_workers.model_eval.tags`.
+``eval-extraction`` scores production's memory extractor against expected
+entities and edges; see :mod:`~trellis_workers.model_eval.extraction`.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ from trellis.logging import configure_stderr_logging
 from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
 from trellis_workers.model_eval.embeddings import eval_embeddings_main
+from trellis_workers.model_eval.extraction import eval_extraction_main
 from trellis_workers.model_eval.tags import eval_tags_main
 from trellis_workers.session_capture.judge_eval import eval_main
 from trellis_workers.session_capture.sweep import (
@@ -115,7 +118,10 @@ def _run_rejoin(since: datetime, registry: StoreRegistry, *, dry_run: bool) -> i
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Dispatch ``eval-judge``, ``eval-embeddings`` and ``eval-tags`` offline.
+    """Dispatch the ``eval-*`` stages, or run session capture.
+
+    ``eval-judge``, ``eval-embeddings``, ``eval-tags`` and ``eval-extraction``
+    each run offline.
 
     Anything else runs the sweep.
     """
@@ -129,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["eval-tags"]:
         configure_stderr_logging()
         return eval_tags_main(argv[1:])
+    if argv[:1] == ["eval-extraction"]:
+        configure_stderr_logging()
+        return eval_extraction_main(argv[1:])
     return _sweep_main(argv)
 
 
