@@ -160,6 +160,13 @@ _EVAL_TAGS = Entry(
     "trellis_workers/model_eval/tags.py", "classify_with_llm", via="may_send"
 )
 
+# The offline extraction eval: ``extract_with_llm`` asks ``may_send`` (the same
+# predicate, an unlabelled row read as ``restricted``) before it builds the memory
+# extractor whose ``LLMExtractor.extract`` sends the row.
+_EVAL_EXTRACTION = Entry(
+    "trellis_workers/model_eval/extraction.py", "extract_with_llm", via="may_send"
+)
+
 # The local precedent senders ask ``_egress_skip``, which asks the predicate of
 # each stored document a trace or candidate names, before ``_ask_local`` sends anything.
 _DISTILL_LOCAL = Entry(
@@ -175,7 +182,11 @@ _PACK_JUDGE = Entry("trellis/learning/pack_judge.py", "judge_window")
 
 #: Inner sender -> the entry points that reach it. Hand-written.
 _GATED: dict[tuple[str, str], tuple[Entry, ...]] = {
-    ("trellis/extract/llm.py", "extract"): (_SERVER_EXTRACTION, _SYNC_EXTRACTION),
+    ("trellis/extract/llm.py", "extract"): (
+        _SERVER_EXTRACTION,
+        _SYNC_EXTRACTION,
+        _EVAL_EXTRACTION,
+    ),
     ("trellis_workers/enrichment/service.py", "enrich"): (
         _ENRICH_BATCH,
         _SHADOW_ITEM,
@@ -194,6 +205,9 @@ _GATED: dict[tuple[str, str], tuple[Entry, ...]] = {
     # The tag eval's client guard forwards what ``enrich`` built; it is reached
     # only through the classifier ``classify_with_llm`` builds.
     ("trellis_workers/model_eval/tags.py", "generate"): (_EVAL_TAGS,),
+    # The extraction eval's client guard forwards what ``LLMExtractor.extract``
+    # built; it is reached only through the extractor ``extract_with_llm`` builds.
+    ("trellis_workers/model_eval/extraction.py", "generate"): (_EVAL_EXTRACTION,),
     ("trellis/learning/pack_judge.py", "_ask_judge"): (_PACK_JUDGE,),
     ("trellis/learning/precedent_local.py", "_ask_local"): (
         _DISTILL_LOCAL,
@@ -239,13 +253,15 @@ _CONSTRUCT_ONLY: dict[tuple[str, str], str] = {
 }
 
 #: Hand-read off ``src/``: extract, enrich, judge_reconcile, distill, _ask_llm,
-#: _ask_judge, ``_ask_local``, the tag eval's client guard (8 in the tree; the
-#: floor sits below the count, as it did before the tag eval).
+#: _ask_judge, ``_ask_local``, the tag eval's and the extraction eval's client
+#: guards (9 in the tree; the floor sits below the count, as it did before the
+#: tag eval).
 _SENDER_FLOOR = 7
 #: Hand-read: two extraction sites, enrich batch, shadow item, three reconcile
 #: (the write path, the capture pass, the re-judge sweep), the miner's plan, the
 #: capture distillation, the offline judge eval, the pack judge, the local
-#: precedent distil and merge, the offline tag eval (14 in the roster).
+#: precedent distil and merge, the offline tag eval, the offline extraction eval
+#: (15 in the roster).
 _ENTRY_FLOOR = 12
 #: Hand-read: judge_reconcile x3, run_memory_extraction x2,
 #: EnrichmentService x3 (the CLI builder, batch enrichment, the tag eval's
