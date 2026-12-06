@@ -29,7 +29,9 @@ from trellis_wire.loop_text import mcp_instructions
 #   * feedback arrived without item attribution, which cannot join to the pack
 #     in ``trellis.learning.pack_observations`` and so drove nothing;
 #   * ``domain=`` was widely believed unsafe after a since-fixed hard-exclusion
-#     defect, so callers avoided a working scope.
+#     defect, so callers avoided a working scope. (Superseded: scoping still
+#     drops items tagged with another domain, so the paragraph now says what
+#     it drops and to omit ``domain=`` to search across projects.)
 # Keep it short — it is injected into every session on every client.
 #
 # The text lives in ``trellis_wire.loop_text``, beside every other statement of
