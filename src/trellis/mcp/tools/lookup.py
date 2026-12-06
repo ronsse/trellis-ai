@@ -70,7 +70,8 @@ def get_lessons(
     cannot read is left out.
 
     Args:
-        domain: Optional domain filter.
+        domain: Optional domain filter: the project or system the work
+            belongs to (a repository, service, dataset or product name).
         limit: Maximum lessons to return (default 10).
         max_tokens: Maximum response size in tokens (default 2000).
 

@@ -216,8 +216,9 @@ class TestTheSkill:
         assert "CLAUDE.md" in body
         assert "trellis admin show-prompt" in body
 
-    def test_is_version_one(self):
-        assert "\nversion: 1.0.0\n" in self._skill()
+    def test_version_is_pinned(self):
+        """A content change bumps the version, so an installed copy is datable."""
+        assert "\nversion: 1.1.0\n" in self._skill()
 
 
 class TestTheDocsPage:

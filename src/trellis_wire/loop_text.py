@@ -35,6 +35,12 @@ _WRAP_WIDTH = 75
 #: Said by the system prompt and the CLAUDE.md section alike.
 NAME_ITEM_IDS = "Feedback that names no item ids does not reach the learning loop."
 
+#: What ``domain`` means, wherever a surface asks for one.
+DOMAIN_MEANING = (
+    "A domain names the project or system the work belongs to (a repository, "
+    "service, dataset or product), never a kind of work."
+)
+
 #: The rule a dispatched subagent must see in its own definition. The
 #: ``agent-rule`` prompt variant and the ``trellis-loop`` skill carry it.
 AGENT_RULE = (
@@ -72,9 +78,11 @@ MCP_INSTRUCTION_PARAGRAPHS: tuple[str, ...] = (
     (
         "1. BEFORE non-trivial work, call `get_context(intent=...)`. Prior "
         "traces and precedents are cheap; re-deriving them is not. Pass "
-        "`session_id` to dedup across calls in one conversation. `domain=` is "
-        "safe to pass — it scopes with default-pass semantics and never "
-        "hard-excludes memories that carry no domain. The pack header carries "
+        "`session_id` to dedup across calls in one conversation. `domain=` "
+        "(a project or system, not a kind of work) is default-pass for "
+        "memories with none but drops other domains', so omit it to search "
+        "across projects. "
+        "The pack header carries "
         "its `pack_id`, and each item's id is in backticks. An empty pack is a "
         "real answer: it means greenfield, so say so; a `**Withheld:**` line, "
         "when present, counts what matched but was not served."
@@ -143,11 +151,11 @@ def system_prompt() -> str:
         _wrap(
             "Before any non-trivial task, call get_context(intent=<one "
             "sentence: what you are about to do and why>, "
-            "session_id=<a stable id for this conversation>, "
-            "domain=<area, if you know it>). Read the pack before you read "
-            'anything else. Its header carries the pack_id on a "**pack_id:**" '
+            "session_id=<a stable id for this conversation>). Read the pack "
+            "before you read anything else. "
+            'Its header carries the pack_id on a "**pack_id:**" '
             'line, and each item is headed "## [type] `item_id`": keep both. '
-            'If the response says "No context found", that is a real answer: '
+            'If the reply says "No context found", that is a real answer: '
             "proceed, and skip step 3 unless a pack_id was shown.",
             marker="1. ",
         ),
@@ -159,16 +167,20 @@ def system_prompt() -> str:
                 "unhelpful_item_ids=[ids that cost you time or were wrong]). "
                 f"{NAME_ITEM_IDS} If the pack listed advisories and you acted on "
                 "one, add followed_advisory_ids=[...]. An honest low rating is "
-                "worth more than a polite high one."
+                "worth more than a polite high one. If a served item is wrong, "
+                "propose_correction(item_id=..., corrected_content=..., "
+                "reason=...) records a correction for review."
             ),
             marker="3. ",
         ),
         _wrap(
             "When you learn a durable fact about a named thing (a service, a "
             "host, a dataset), call save_knowledge(name=..., content=<the "
-            'fact and where it lives>, properties={"domain": ...}). It '
-            "always creates a new node, so call search(query=<name>) first "
-            "if the node may already exist.",
+            'fact and where it lives>, properties={"domain": <the trace\'s '
+            "domain>}). It always creates a new node, so call "
+            "find_entity(query=<name>) or search(query=<name>) first if the "
+            "node may already exist. "
+            f"{DOMAIN_MEANING}",
             marker="4. ",
         ),
         _wrap(
@@ -196,8 +208,10 @@ def claude_md_section() -> str:
         (
             "Grade the pack: record_feedback(pack_id=..., rating=0.0-1.0, "
             f"helpful_item_ids=[...], unhelpful_item_ids=[...]). {NAME_ITEM_IDS} "
-            "Skip it only if no pack_id was shown."
+            "Skip it only if no pack_id was shown. If a served item is wrong, "
+            "propose_correction(item_id=..., corrected_content=..., reason=...)."
         ),
+        "To look up a graph entity by name, call find_entity(query=...).",
         (
             "This applies to every dispatched subagent. Retrieval and grading "
             "are part of the task, not extra scope."
@@ -207,7 +221,17 @@ def claude_md_section() -> str:
     return (
         "## Trellis memory\n\n"
         "Trellis memory tools are connected. Use them as a loop, not a "
-        "lookup.\n\n" + body + "\n"
+        "lookup.\n\n"
+        + _wrap(
+            "Trellis domain for this repository: `<repo-name>`. Put it in "
+            "context.domain in every trace. "
+            + DOMAIN_MEANING
+            + " Leave domain= off get_context unless you want only this "
+            "project's items: it drops items tagged with another domain."
+        )
+        + "\n\n"
+        + body
+        + "\n"
     )
 
 
@@ -229,7 +253,7 @@ _LOOP_SKILL_DESCRIPTION = (
 _LOOP_SKILL_TEMPLATE = """---
 name: trellis-loop
 description: {description}
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Trellis Loop
@@ -250,6 +274,9 @@ For a client that gets no skills at all (a model called with an API key, Cursor
 rules, a framework system message), `trellis admin show-prompt` prints the full
 system prompt. `--variant claude-md` prints a section for CLAUDE.md or
 AGENTS.md, and `--variant agent-rule` prints the paragraph above.
+
+Two more tools close the loop: `find_entity` looks up a graph entity by name,
+and `propose_correction` records a correction to a served item for review.
 """
 
 
@@ -390,6 +417,7 @@ def hook_grading_ask(pack_id: str | None, *, ask_trace: bool = False) -> str | N
 
 __all__ = [
     "AGENT_RULE",
+    "DOMAIN_MEANING",
     "HOOK_EDIT_DENY_REASON",
     "HOOK_NOT_WARRANTED",
     "HOOK_PREWORK_NUDGE",

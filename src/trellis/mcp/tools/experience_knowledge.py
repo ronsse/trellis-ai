@@ -84,7 +84,9 @@ def save_experience(trace_json: str) -> str:
             all-or-nothing: an unknown top-level or context field rejects the
             **entire trace** and nothing is recorded — not just that field. So
             put additional data in top-level ``metadata`` (or outcome
-            measurements in ``outcome.metrics``).
+            measurements in ``outcome.metrics``). ``context.domain`` names
+            the project or system the work belongs to (a repository, service,
+            dataset or product name), not a kind of work.
 
             Example valid trace:
             {
@@ -92,7 +94,7 @@ def save_experience(trace_json: str) -> str:
               "intent": "Fix a failing test",
               "context": {
                 "agent_id": "coder-1",
-                "domain": "bugfix",
+                "domain": "payments-service",
                 "started_at": "2026-08-27T00:00:00Z",
                 "ended_at": "2026-08-27T00:01:00Z"
               },
@@ -548,9 +550,10 @@ def save_knowledge(
             "service" also count). Default: "concept".
             {well_known_entity_types}
         properties: Optional additional properties. A ``domain`` string (or
-            list of strings) also links the entity ``appliesTo`` each
-            existing ``domain:`` node it names; a domain with no node is
-            reported, never created.
+            list of strings) names the project or system the fact belongs to
+            (a repository, service, dataset or product name) and also links
+            the entity ``appliesTo`` each existing ``domain:`` node it names;
+            a domain with no node is reported, never created.
         relates_to: Optional entity to create a relationship to — a node id,
             or a name such as a tool, domain, agent, team or artifact name.
             A name linking to more than one node creates no edge and lists
