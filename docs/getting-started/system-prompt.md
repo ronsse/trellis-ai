@@ -44,11 +44,12 @@ You have Trellis memory tools. Use them as a loop, not a lookup.
 
 1. Before any non-trivial task, call get_context(intent=<one sentence: what
    you are about to do and why>, session_id=<a stable id for this
-   conversation>, domain=<area, if you know it>). Read the pack before you
-   read anything else. Its header carries the pack_id on a "**pack_id:**"
-   line, and each item is headed "## [type] `item_id`": keep both. If the
-   response says "No context found", that is a real answer: proceed, and
-   skip step 3 unless a pack_id was shown.
+   conversation>, domain=<the project or system the work belongs to, such
+   as the repository name; omit it if there is none>). Read the pack before
+   you read anything else. Its header carries the pack_id on a
+   "**pack_id:**" line, and each item is headed "## [type] `item_id`": keep
+   both. If the response says "No context found", that is a real answer:
+   proceed, and skip step 3 unless a pack_id was shown.
 
 2. After the work, call save_experience(trace_json=<a JSON string>) with a
    trace: source "agent", intent, context {domain}, 2-6 steps (each has a
@@ -63,24 +64,30 @@ You have Trellis memory tools. Use them as a loop, not a lookup.
    unhelpful_item_ids=[ids that cost you time or were wrong]). Feedback
    that names no item ids does not reach the learning loop. If the pack
    listed advisories and you acted on one, add followed_advisory_ids=[...].
-   An honest low rating is worth more than a polite high one.
+   An honest low rating is worth more than a polite high one. If a served
+   item is wrong, propose_correction(item_id=..., corrected_content=...,
+   reason=...) records a correction for review.
 
 4. When you learn a durable fact about a named thing (a service, a host, a
    dataset), call save_knowledge(name=..., content=<the fact and where it
-   lives>, properties={"domain": ...}). It always creates a new node, so
-   call search(query=<name>) first if the node may already exist.
+   lives>, properties={"domain": <the same domain>}). It always creates a
+   new node, so call find_entity(query=<name>) or search(query=<name>)
+   first if the node may already exist. A domain names the project or
+   system the work belongs to (a repository, service, dataset or product),
+   never a kind of work.
 
 Retrieval that never happens is the common failure, not retrieval that
 returns nothing.
 ```
 
 It names the MCP tools (`get_context`, `save_experience`, `record_feedback`,
-`save_knowledge`, `search`). If you wrap Trellis under other tool names, change
-the names in the text to match. The LangGraph template in
-`examples/integrations/langgraph/` is one such wrapper: its tools are named
-`trellis_get_context`, `trellis_save_trace` and so on, and it has no grading
-tool, so grade packs from your own code with `TrellisClient.record_feedback`
-and delete step 3 from the text you give the model.
+`propose_correction`, `save_knowledge`, `find_entity`, `search`). If you wrap
+Trellis under other tool names, change the names in the text to match. The
+LangGraph template in `examples/integrations/langgraph/` is one such wrapper:
+its tools are named `trellis_get_context`, `trellis_save_trace` and so on, and
+it has no grading tool, so grade packs from your own code with
+`TrellisClient.record_feedback` and delete step 3 from the text you give the
+model.
 
 ## Where to paste it
 
@@ -147,17 +154,24 @@ that it applies to every dispatched subagent.
 
 Trellis memory tools are connected. Use them as a loop, not a lookup.
 
+Trellis domain for this repository: `<repo-name>`. Pass it as domain= to
+get_context and as context.domain in every trace. A domain names the
+project or system the work belongs to (a repository, service, dataset or
+product), never a kind of work.
+
 - Before non-trivial work, call get_context(intent=<what you are about to
-  do and why>, session_id=<a stable id for this session>). Keep the pack_id
-  from the pack header and the item ids in backticks. "No context found" is
-  a real answer: proceed.
+  do and why>, session_id=<a stable id for this session>, domain=<the
+  domain above>). Keep the pack_id from the pack header and the item ids in
+  backticks. "No context found" is a real answer: proceed.
 - After meaningful work, call save_experience with a trace. A step's
   `result` is a JSON object, never a bare string; a failure goes in the
   step's `error` as a string.
 - Grade the pack: record_feedback(pack_id=..., rating=0.0-1.0,
   helpful_item_ids=[...], unhelpful_item_ids=[...]). Feedback that names no
   item ids does not reach the learning loop. Skip it only if no pack_id was
-  shown.
+  shown. If a served item is wrong, propose_correction(item_id=...,
+  corrected_content=..., reason=...).
+- To look up a graph entity by name, call find_entity(query=...).
 - This applies to every dispatched subagent. Retrieval and grading are part
   of the task, not extra scope.
 ```

@@ -27,3 +27,6 @@ For a client that gets no skills at all (a model called with an API key, Cursor
 rules, a framework system message), `trellis admin show-prompt` prints the full
 system prompt. `--variant claude-md` prints a section for CLAUDE.md or
 AGENTS.md, and `--variant agent-rule` prints the paragraph above.
+
+Two more tools close the loop: `find_entity` looks up a graph entity by name,
+and `propose_correction` records a correction to a served item for review.

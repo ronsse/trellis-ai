@@ -27,7 +27,7 @@ Trellis holds what earlier agents learned. Ask it before re-deriving anything.
 get_context(
   intent="<one sentence: what you are about to do>",
   session_id="<one string, reused for every call this session>",
-  domain="<area>",   # optional, see below
+  domain="<project>",   # optional, see below
 )
 ```
 
@@ -38,9 +38,11 @@ get_context(
 - **`refresh=True`** bypasses that dedup for one call. Pass it after
   compaction: the items are gone from your window, but the server still counts
   them as served, so without it the pack comes back thin.
-- **`domain=`** is safe to pass when the task sits in one area. Scoping is
-  default-pass: an item carrying no domain is never excluded, only an explicit
-  mismatch is. Leave it off when the task spans areas.
+- **`domain=`** names the project or system the work belongs to: the
+  repository, service, dataset or product name, never a kind of work. An agent
+  with a fixed job passes the same value on every call; leave it off when the
+  task belongs to no one project. Scoping is default-pass: an item carrying no
+  domain is never excluded, only an explicit mismatch is.
 - **`index=True`** returns one line per item (id, type, title, read cost)
   instead of excerpts, so the same budget surveys many more items. Fetch the
   bodies you pick with `get_items(item_ids=[...], pack_id="<that pack>")`.
@@ -69,7 +71,7 @@ User: "Add rate limiting to the orders API."
 
 ```
 get_context(intent="add rate limiting to the orders API",
-            session_id="orders-rate-limit-2026-04-02", domain="backend")
+            session_id="orders-rate-limit-2026-04-02", domain="orders-api")
 ```
 
 Read the pack, name the prior art you are building on by item id, and plan

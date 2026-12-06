@@ -42,7 +42,7 @@ save_experience(trace_json='{
     "summary": "<2-3 sentences: what changed and why it works>",
     "metrics": {"tests_passed": 12}
   },
-  "context": {"domain": "<backend/frontend/data-platform/infra/...>",
+  "context": {"domain": "payments",
               "agent_id": "claude-code"},
   "metadata": {"repo": "acme/payments"}
 }')
@@ -105,7 +105,9 @@ The rest of the trace:
   the lesson in the summary. `trellis worker mine-precedents` learns from
   failures as much as from successes.
 - **`context.domain`**, always: untagged traces are nearly invisible to
-  retrieval.
+  retrieval. It names the project or system the work belongs to (the
+  repository, service, dataset or product name, here the `acme/payments`
+  repo), never a kind of work, and matches the `domain=` you retrieved with.
 
 ## 2. Grade the packs you were served
 

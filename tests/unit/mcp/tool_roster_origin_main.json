@@ -18,7 +18,7 @@
       }
      ],
      "default": null,
-     "description": "Optional domain scope (e.g., \"platform\", \"data\"). Scoped\nwith default-pass semantics \u2014 a memory that carries no domain is\nnever hard-excluded; only an explicit mismatch is dropped."
+     "description": "Optional domain scope: the project or system the work\nbelongs to (a repository, service, dataset or product name), not\na kind of work; pass the same value on every call. Scoped\nwith default-pass semantics — a memory that carries no domain is\nnever hard-excluded; only an explicit mismatch is dropped."
     },
     "max_tokens": {
      "anyOf": [
@@ -40,7 +40,7 @@
     "run_id": {
      "default": "",
      "type": "string",
-     "description": "Optional identifier for the unit of work this context is\nfor (one task / job / workflow run \u2014 narrower than a session).\nRecorded on the pack so later feedback can credit the runs a\nmemory actually helped. Leave empty when you have no such id."
+     "description": "Optional identifier for the unit of work this context is\nfor (one task / job / workflow run — narrower than a session).\nRecorded on the pack so later feedback can credit the runs a\nmemory actually helped. Leave empty when you have no such id."
     },
     "sections": {
      "anyOf": [
@@ -56,7 +56,7 @@
       }
      ],
      "default": null,
-     "description": "Optional custom section layout \u2014 a list of section config\ndicts (each with ``name`` plus optional ``retrieval_affinities``,\n``content_types``, ``scopes``, ``entity_ids``, ``max_tokens``,\n``max_items``). When provided, context is organised into\nindependently budgeted sections instead of a flat list."
+     "description": "Optional custom section layout — a list of section config\ndicts (each with ``name`` plus optional ``retrieval_affinities``,\n``content_types``, ``scopes``, ``entity_ids``, ``max_tokens``,\n``max_items``). When provided, context is organised into\nindependently budgeted sections instead of a flat list."
     },
     "refresh": {
      "default": false,
@@ -66,7 +66,7 @@
     "index": {
      "default": false,
      "type": "boolean",
-     "description": "Return an id index instead of excerpt bodies (default\nFalse): one compact line per item \u2014 ``item_id``, type, title,\nestimated read cost \u2014 so the same ``max_tokens`` surveys many\nmore items. The pack is real (same ``pack_id``, same\ntelemetry), so ``record_feedback`` works unchanged; fetch the\nbodies you choose with ``get_items``. Because it is a real\npack, an index survey **counts as a serve**: with a\n``session_id``, every id it listed is deduped out of later\npacks in that session, so pass ``refresh=True`` on a\nfollow-up full retrieval that needs them back. Flat layout\nonly \u2014 combining with ``sections`` is an error."
+     "description": "Return an id index instead of excerpt bodies (default\nFalse): one compact line per item — ``item_id``, type, title,\nestimated read cost — so the same ``max_tokens`` surveys many\nmore items. The pack is real (same ``pack_id``, same\ntelemetry), so ``record_feedback`` works unchanged; fetch the\nbodies you choose with ``get_items``. Because it is a real\npack, an index survey **counts as a serve**: with a\n``session_id``, every id it listed is deduped out of later\npacks in that session, so pass ``refresh=True`` on a\nfollow-up full retrieval that needs them back. Flat layout\nonly — combining with ``sections`` is an error."
     },
     "retrieval_phase": {
      "anyOf": [
@@ -78,7 +78,7 @@
       }
      ],
      "default": null,
-     "description": "Optional \u2014 when in the task this retrieval\nhappens, relative to the work it's meant to inform: one of\n\"pre_work\", \"mid_task\", \"post_hoc\". Pass \"post_hoc\" when\nretrieving after the work is done, e.g. to check conclusions.\nLeave unset when you don't know."
+     "description": "Optional — when in the task this retrieval\nhappens, relative to the work it's meant to inform: one of\n\"pre_work\", \"mid_task\", \"post_hoc\". Pass \"post_hoc\" when\nretrieving after the work is done, e.g. to check conclusions.\nLeave unset when you don't know."
     }
    },
    "required": [
@@ -94,7 +94,7 @@
    "properties": {
     "trace_json": {
      "type": "string",
-     "description": "JSON string conforming to the Trace schema. The required\ntop-level keys are ``source``, ``intent``, and ``context``.\n``source`` must be one of ``agent``, ``human``, ``workflow``, or\n``system``. Put execution details such as ``agent_id``, ``domain``,\n``started_at``, and ``ended_at`` inside ``context``. A step takes\n``step_type`` and ``name`` (both required) and, optionally,\n``args``, ``result``, ``error``, ``duration_ms``, and\n``started_at``; there is no ``action`` or ``observation`` field.\nA step's ``args`` and ``result`` are objects, never a bare string:\nwrite ``{\"summary\": \"12 passed\"}``, not ``\"12 passed\"``. Record a\nstep that failed in its ``error`` string. Put how the work ended\nin top-level ``outcome``: ``status`` (``success``, ``failure``,\n``partial`` or ``unknown``) and ``summary``. Validation is\nall-or-nothing: an unknown top-level or context field rejects the\n**entire trace** and nothing is recorded \u2014 not just that field. So\nput additional data in top-level ``metadata`` (or outcome\nmeasurements in ``outcome.metrics``).\n\nExample valid trace:\n{\n  \"source\": \"agent\",\n  \"intent\": \"Fix a failing test\",\n  \"context\": {\n    \"agent_id\": \"coder-1\",\n    \"domain\": \"bugfix\",\n    \"started_at\": \"2026-08-27T00:00:00Z\",\n    \"ended_at\": \"2026-08-27T00:01:00Z\"\n  },\n  \"steps\": [\n    {\n      \"step_type\": \"tool_call\",\n      \"name\": \"run_tests\",\n      \"args\": {\"path\": \"tests/unit\"},\n      \"result\": {\"summary\": \"1 failed, 11 passed\"}\n    },\n    {\n      \"step_type\": \"tool_call\",\n      \"name\": \"edit_file\",\n      \"args\": {\"path\": \"src/parser.py\"},\n      \"error\": \"patch did not apply: file changed on disk\"\n    },\n    {\n      \"step_type\": \"tool_call\",\n      \"name\": \"edit_file\",\n      \"args\": {\"path\": \"src/parser.py\"},\n      \"result\": {\"summary\": \"patched\"}\n    }\n  ],\n  \"outcome\": {\n    \"status\": \"success\",\n    \"summary\": \"Fixed the failing parser test\"\n  },\n  \"metadata\": {\"repo\": \"my/repo\"}\n}"
+     "description": "JSON string conforming to the Trace schema. The required\ntop-level keys are ``source``, ``intent``, and ``context``.\n``source`` must be one of ``agent``, ``human``, ``workflow``, or\n``system``. Put execution details such as ``agent_id``, ``domain``,\n``started_at``, and ``ended_at`` inside ``context``. A step takes\n``step_type`` and ``name`` (both required) and, optionally,\n``args``, ``result``, ``error``, ``duration_ms``, and\n``started_at``; there is no ``action`` or ``observation`` field.\nA step's ``args`` and ``result`` are objects, never a bare string:\nwrite ``{\"summary\": \"12 passed\"}``, not ``\"12 passed\"``. Record a\nstep that failed in its ``error`` string. Put how the work ended\nin top-level ``outcome``: ``status`` (``success``, ``failure``,\n``partial`` or ``unknown``) and ``summary``. Validation is\nall-or-nothing: an unknown top-level or context field rejects the\n**entire trace** and nothing is recorded — not just that field. So\nput additional data in top-level ``metadata`` (or outcome\nmeasurements in ``outcome.metrics``). ``context.domain`` names\nthe project or system the work belongs to (a repository, service,\ndataset or product name), not a kind of work.\n\nExample valid trace:\n{\n  \"source\": \"agent\",\n  \"intent\": \"Fix a failing test\",\n  \"context\": {\n    \"agent_id\": \"coder-1\",\n    \"domain\": \"payments-service\",\n    \"started_at\": \"2026-08-27T00:00:00Z\",\n    \"ended_at\": \"2026-08-27T00:01:00Z\"\n  },\n  \"steps\": [\n    {\n      \"step_type\": \"tool_call\",\n      \"name\": \"run_tests\",\n      \"args\": {\"path\": \"tests/unit\"},\n      \"result\": {\"summary\": \"1 failed, 11 passed\"}\n    },\n    {\n      \"step_type\": \"tool_call\",\n      \"name\": \"edit_file\",\n      \"args\": {\"path\": \"src/parser.py\"},\n      \"error\": \"patch did not apply: file changed on disk\"\n    },\n    {\n      \"step_type\": \"tool_call\",\n      \"name\": \"edit_file\",\n      \"args\": {\"path\": \"src/parser.py\"},\n      \"result\": {\"summary\": \"patched\"}\n    }\n  ],\n  \"outcome\": {\n    \"status\": \"success\",\n    \"summary\": \"Fixed the failing parser test\"\n  },\n  \"metadata\": {\"repo\": \"my/repo\"}\n}"
     }
    },
    "required": [
@@ -128,7 +128,7 @@
       }
      ],
      "default": null,
-     "description": "Optional additional properties. A ``domain`` string (or\nlist of strings) also links the entity ``appliesTo`` each\nexisting ``domain:`` node it names; a domain with no node is\nreported, never created."
+     "description": "Optional additional properties. A ``domain`` string (or\nlist of strings) names the project or system the fact belongs to\n(a repository, service, dataset or product name) and also links\nthe entity ``appliesTo`` each existing ``domain:`` node it names;\na domain with no node is reported, never created."
     },
     "relates_to": {
      "anyOf": [
@@ -140,7 +140,7 @@
       }
      ],
      "default": null,
-     "description": "Optional entity to create a relationship to \u2014 a node id,\nor a name such as a tool, domain, agent, team or artifact name.\nA name linking to more than one node creates no edge and lists\nthe candidates."
+     "description": "Optional entity to create a relationship to — a node id,\nor a name such as a tool, domain, agent, team or artifact name.\nA name linking to more than one node creates no edge and lists\nthe candidates."
     },
     "edge_kind": {
      "default": "entity_related_to",
@@ -169,7 +169,7 @@
       }
      ],
      "default": null,
-     "description": "Optional existing document id to point at. Must reference\na document that already exists \u2014 a nonexistent id is rejected\nbefore any mutation, because a graph pointer at a missing document\nis exactly the dangling state this tool exists to prevent. When\nset, no document is created and ``content`` is ignored (a notice\nis appended to the result)."
+     "description": "Optional existing document id to point at. Must reference\na document that already exists — a nonexistent id is rejected\nbefore any mutation, because a graph pointer at a missing document\nis exactly the dangling state this tool exists to prevent. When\nset, no document is created and ``content`` is ignored (a notice\nis appended to the result)."
     },
     "supersedes": {
      "anyOf": [
@@ -306,7 +306,7 @@
       }
      ],
      "default": null,
-     "description": "Optional domain filter."
+     "description": "Optional domain filter: the project or system the work\nbelongs to (a repository, service, dataset or product name)."
     },
     "limit": {
      "default": 10,
@@ -430,7 +430,7 @@
     "include_unconfirmed": {
      "default": false,
      "type": "boolean",
-     "description": "Also surface unconfirmed extraction mints\n(excluded by default \u2014 extraction attests mention, not fact)."
+     "description": "Also surface unconfirmed extraction mints\n(excluded by default — extraction attests mention, not fact)."
     },
     "max_tokens": {
      "default": 2000,
@@ -469,7 +469,7 @@
       }
      ],
      "default": null,
-     "description": "Whether the task succeeded. Omit when passing ``rating``\n\u2014 it is then derived from the grade. With neither ``success``\nnor ``rating``, the rating is derived from the cited ids:\nthe share of them that are helpful. A call citing only\n``unhelpful_item_ids`` records 0.0, not a success."
+     "description": "Whether the task succeeded. Omit when passing ``rating``\n— it is then derived from the grade. With neither ``success``\nnor ``rating``, the rating is derived from the cited ids:\nthe share of them that are helpful. A call citing only\n``unhelpful_item_ids`` records 0.0, not a success."
     },
     "rating": {
      "anyOf": [
@@ -631,7 +631,7 @@
     "index": {
      "default": false,
      "type": "boolean",
-     "description": "Return an id index instead of excerpt bodies (default\nFalse) \u2014 one compact line per item; raise ``limit`` to survey\nmore. Fetch chosen bodies with ``get_items``; feedback\nattribution via the ``pack_id`` is unchanged. The index is a\nreal pack, so a survey counts as a serve for session dedup \u2014\nuse ``get_context(..., refresh=True)`` if a later retrieval\nin the same session needs the surveyed items back."
+     "description": "Return an id index instead of excerpt bodies (default\nFalse) — one compact line per item; raise ``limit`` to survey\nmore. Fetch chosen bodies with ``get_items``; feedback\nattribution via the ``pack_id`` is unchanged. The index is a\nreal pack, so a survey counts as a serve for session dedup —\nuse ``get_context(..., refresh=True)`` if a later retrieval\nin the same session needs the surveyed items back."
     },
     "retrieval_phase": {
      "anyOf": [
@@ -643,7 +643,7 @@
       }
      ],
      "default": null,
-     "description": "Optional \u2014 when in the task this search happens:\none of \"pre_work\", \"mid_task\", \"post_hoc\". Pass \"post_hoc\"\nwhen searching after the work is done, e.g. to check\nconclusions. Leave unset when you don't know."
+     "description": "Optional — when in the task this search happens:\none of \"pre_work\", \"mid_task\", \"post_hoc\". Pass \"post_hoc\"\nwhen searching after the work is done, e.g. to check\nconclusions. Leave unset when you don't know."
     }
    },
    "required": [
@@ -664,7 +664,7 @@
     "domain": {
      "default": "",
      "type": "string",
-     "description": "Optional domain filter (e.g., \"orders\", \"data-pipeline\")."
+     "description": "Optional domain filter: the project or system the work\nbelongs to (a repository, service, dataset or product name)."
     },
     "max_tokens": {
      "default": 0,
@@ -686,7 +686,7 @@
       }
      ],
      "default": null,
-     "description": "Optional \u2014 when in the task this retrieval\nhappens: one of \"pre_work\", \"mid_task\", \"post_hoc\". Pass\n\"post_hoc\" when retrieving after the work is done, e.g. to\ncheck conclusions. Leave unset when you don't know."
+     "description": "Optional — when in the task this retrieval\nhappens: one of \"pre_work\", \"mid_task\", \"post_hoc\". Pass\n\"post_hoc\" when retrieving after the work is done, e.g. to\ncheck conclusions. Leave unset when you don't know."
     }
    },
    "required": [
@@ -722,7 +722,7 @@
     "domain": {
      "default": "",
      "type": "string",
-     "description": "Optional domain filter."
+     "description": "Optional domain filter: the project or system the work\nbelongs to (a repository, service, dataset or product name)."
     },
     "max_tokens": {
      "default": 0,
@@ -744,7 +744,7 @@
       }
      ],
      "default": null,
-     "description": "Optional \u2014 when in the task this retrieval\nhappens: one of \"pre_work\", \"mid_task\", \"post_hoc\". Pass\n\"post_hoc\" when retrieving after the work is done, e.g. to\ncheck conclusions. Leave unset when you don't know."
+     "description": "Optional — when in the task this retrieval\nhappens: one of \"pre_work\", \"mid_task\", \"post_hoc\". Pass\n\"post_hoc\" when retrieving after the work is done, e.g. to\ncheck conclusions. Leave unset when you don't know."
     }
    },
    "required": [
@@ -773,7 +773,7 @@
     "domain": {
      "default": "",
      "type": "string",
-     "description": "Optional domain filter applied across all sections."
+     "description": "Optional domain filter applied across all sections: the\nproject or system the work belongs to."
     },
     "max_tokens": {
      "default": 0,
@@ -795,7 +795,7 @@
       }
      ],
      "default": null,
-     "description": "Optional \u2014 when in the task this retrieval\nhappens: one of \"pre_work\", \"mid_task\", \"post_hoc\". Pass\n\"post_hoc\" when retrieving after the work is done, e.g. to\ncheck conclusions. Leave unset when you don't know."
+     "description": "Optional — when in the task this retrieval\nhappens: one of \"pre_work\", \"mid_task\", \"post_hoc\". Pass\n\"post_hoc\" when retrieving after the work is done, e.g. to\ncheck conclusions. Leave unset when you don't know."
     }
    },
    "required": [
@@ -853,7 +853,7 @@
       }
      ],
      "default": null,
-     "description": "Optional bag for conventional keys (kind, window_start,\nwindow_end, sample_size, method, \u2026). See ADR \u00a72.3."
+     "description": "Optional bag for conventional keys (kind, window_start,\nwindow_end, sample_size, method, …). See ADR §2.3."
     }
    },
    "required": [
@@ -902,7 +902,7 @@
     "args": {
      "additionalProperties": true,
      "type": "object",
-     "description": "Operation-specific argument map. Required keys depend on\nthe operation \u2014 see ``OperationRegistry`` in\n``trellis.mutate.commands``."
+     "description": "Operation-specific argument map. Required keys depend on\nthe operation — see ``OperationRegistry`` in\n``trellis.mutate.commands``."
     },
     "idempotency_key": {
      "anyOf": [
