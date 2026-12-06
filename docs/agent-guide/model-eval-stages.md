@@ -11,10 +11,12 @@ second, the tag-agreement stage (`trellis-session-capture eval-tags`, see
 [operations.md](operations.md#trellis-session-capture-eval-tags)) is the
 third, the extraction stage (`trellis-session-capture eval-extraction`,
 see [operations.md](operations.md#trellis-session-capture-eval-extraction))
-is the fourth, and the reconcile stage (`trellis-session-capture
+is the fourth, the reconcile stage (`trellis-session-capture
 eval-reconcile`, see
 [operations.md](operations.md#trellis-session-capture-eval-reconcile)) is the
-fifth. This page is what a stage supplies.
+fifth, and the precedent stage (`trellis-session-capture eval-precedent`, see
+[operations.md](operations.md#trellis-session-capture-eval-precedent)) is the
+sixth. This page is what a stage supplies.
 
 The package lives in `trellis_workers`, not in `trellis` core, because a
 stage's adapter imports the worker code it evaluates (the capture judge
@@ -208,11 +210,37 @@ extraction wrapper's roster entry names it as a second caller. A row carries
 one `sensitivity` for the pair, where production asks the predicate of both
 texts' labels.
 
+`trellis_workers.model_eval.precedent` (`eval-precedent`) evaluates the one
+precedent call production makes to a model per trace, `distill_trace_local`
+(the `precedent_distill` consumer behind `trellis worker
+distill-precedents-local`). The other precedent model call, the miner's
+`PrecedentMiner._ask_llm`, was not chosen: it reads a group of up to 20
+failure traces at once and returns loose legacy `Precedent` objects, and it is
+a manual-only job, where `distill_trace_local` is the accepted tier of
+[adr-precedent-record.md](../design/adr-precedent-record.md) and reads one
+trace into one verdict. The stage reuses the extraction stage's arm, arm
+loader, route, client build and client wrapper on that consumer, and builds a
+`LocalModelRunner` from the arm's own `llm:` block with no document store and
+no event log, so the call is production's (prompt, strict parser,
+restated-intent drop, confidence cap) and nothing is written; the judged event
+production emits per call is not. The scorer measures what the call is for:
+whether a run teaches a reusable lesson (its prompt says most do not), and in
+which direction. Its primary figure is verdict agreement as production
+records it (a lesson only when a record survives the drops), with
+`false_lesson`, a noise candidate, and `missed_lesson` as the costly errors;
+where a row lists expected lessons it also matches records to them by kind and
+terms. Its sender is rostered in the LLM egress rule (`_EVAL_PRECEDENT`): the
+entry asks `may_reach_route` itself, an unlabelled trace read as
+`restricted`, and is named under both `_ask_local` and the extraction
+wrapper. Production then refuses any route not declared local, so a hosted
+arm sends nothing and its rows read `withheld` (`route_not_local`).
+
 ## Not in the contract yet
 
 A stage-level labels file is still each stage's own (the judge's `--gold`,
 the embeddings stage's queries file, the tag and extraction stages'
-`expected` blocks, the reconcile stage's `expected` verdict); the
+`expected` blocks, the reconcile stage's `expected` verdict, the precedent stage's `expected`
+verdict and lessons); the
 harness passes `labels` through to the scorer and reads nothing in it. A corpus step's outputs are not
 fingerprinted by the harness: a stage that writes them must keep them
 consistent with its calls file, as the embeddings stage does by writing a

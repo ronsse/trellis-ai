@@ -172,6 +172,11 @@ _EVAL_EXTRACTION = Entry(
 # ``judge_reconcile``, whose client the extraction eval's guard wraps.
 _EVAL_RECONCILE = Entry("trellis_workers/model_eval/reconcile.py", "judge_with_llm")
 
+# The offline precedent eval: ``distill_with_llm`` asks the predicate itself (an
+# unlabelled trace read as ``restricted``) before it hands the trace to
+# ``distill_trace_local``, whose client the extraction eval's guard wraps.
+_EVAL_PRECEDENT = Entry("trellis_workers/model_eval/precedent.py", "distill_with_llm")
+
 # The local precedent senders ask ``_egress_skip``, which asks the predicate of
 # each stored document a trace or candidate names, before ``_ask_local`` sends anything.
 _DISTILL_LOCAL = Entry(
@@ -212,16 +217,19 @@ _GATED: dict[tuple[str, str], tuple[Entry, ...]] = {
     # only through the classifier ``classify_with_llm`` builds.
     ("trellis_workers/model_eval/tags.py", "generate"): (_EVAL_TAGS,),
     # The extraction eval's client guard forwards what ``LLMExtractor.extract``
-    # built, or what ``judge_reconcile`` sends for the reconcile eval; it is
-    # reached only through ``extract_with_llm`` and ``judge_with_llm``.
+    # built, what ``judge_reconcile`` sends for the reconcile eval, or what
+    # ``_ask_local`` sends for the precedent eval; it is reached only through
+    # ``extract_with_llm``, ``judge_with_llm`` and ``distill_with_llm``.
     ("trellis_workers/model_eval/extraction.py", "generate"): (
         _EVAL_EXTRACTION,
         _EVAL_RECONCILE,
+        _EVAL_PRECEDENT,
     ),
     ("trellis/learning/pack_judge.py", "_ask_judge"): (_PACK_JUDGE,),
     ("trellis/learning/precedent_local.py", "_ask_local"): (
         _DISTILL_LOCAL,
         _MERGE_LOCAL,
+        _EVAL_PRECEDENT,
     ),
 }
 
@@ -271,7 +279,7 @@ _SENDER_FLOOR = 7
 #: (the write path, the capture pass, the re-judge sweep), the miner's plan, the
 #: capture distillation, the offline judge eval, the pack judge, the local
 #: precedent distil and merge, the offline tag eval, the offline extraction eval,
-#: the offline reconcile eval (16 in the roster).
+#: the offline reconcile eval, the offline precedent eval (17 in the roster).
 _ENTRY_FLOOR = 12
 #: Hand-read: judge_reconcile x4 (the offline reconcile eval is the fourth),
 #: run_memory_extraction x2,

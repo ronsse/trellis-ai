@@ -32,6 +32,9 @@ tagger) against expected tags; see :mod:`~trellis_workers.model_eval.tags`.
 entities and edges; see :mod:`~trellis_workers.model_eval.extraction`.
 ``eval-reconcile`` scores production's reconcile judge against expected
 ADD/UPDATE/SUPERSEDE/NOOP verdicts; see :mod:`~trellis_workers.model_eval.reconcile`.
+``eval-precedent`` scores production's local precedent distiller against
+expected lesson/no_lesson verdicts and lessons; see
+:mod:`~trellis_workers.model_eval.precedent`.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
 from trellis_workers.model_eval.embeddings import eval_embeddings_main
 from trellis_workers.model_eval.extraction import eval_extraction_main
+from trellis_workers.model_eval.precedent import eval_precedent_main
 from trellis_workers.model_eval.reconcile import eval_reconcile_main
 from trellis_workers.model_eval.tags import eval_tags_main
 from trellis_workers.session_capture.judge_eval import eval_main
@@ -120,11 +124,11 @@ def _run_rejoin(since: datetime, registry: StoreRegistry, *, dry_run: bool) -> i
     return EXIT_OK
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911 - one return per stage
     """Dispatch the ``eval-*`` stages, or run session capture.
 
-    ``eval-judge``, ``eval-embeddings``, ``eval-tags``, ``eval-extraction`` and
-    ``eval-reconcile`` each run offline.
+    ``eval-judge``, ``eval-embeddings``, ``eval-tags``, ``eval-extraction``,
+    ``eval-reconcile`` and ``eval-precedent`` each run offline.
 
     Anything else runs the sweep.
     """
@@ -144,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["eval-reconcile"]:
         configure_stderr_logging()
         return eval_reconcile_main(argv[1:])
+    if argv[:1] == ["eval-precedent"]:
+        configure_stderr_logging()
+        return eval_precedent_main(argv[1:])
     return _sweep_main(argv)
 
 
