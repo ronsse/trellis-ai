@@ -39,8 +39,9 @@ def list_api_keys() -> str:
 
     Returns:
         A JSON object with ``status``, ``keys`` (each ``key_id``, ``name``,
-        ``scopes``, ``created_at``, ``revoked``, ``revoked_at``) and ``count``,
-        or ``message`` on failure. This tool never raises to MCP.
+        ``scopes``, ``created_at``, ``revoked``, ``revoked_at``, plus
+        ``defaults`` (e.g. ``{"domain": ...}``) on a key that sets one) and
+        ``count``, or ``message`` on failure. This tool never raises to MCP.
     """
     try:
         rows = [

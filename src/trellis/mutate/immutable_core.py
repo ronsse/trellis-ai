@@ -208,6 +208,9 @@ DESTRUCTIVE_OPERATIONS: frozenset[Operation] = frozenset(
         # closes one, neither of which a later read can undo.
         Operation.API_KEY_MINT,
         Operation.API_KEY_REVOKE,
+        # Changing a key's defaults changes the domain every trace it writes
+        # without one is stored under, and a stored trace is immutable.
+        Operation.API_KEY_UPDATE,
     }
 )
 

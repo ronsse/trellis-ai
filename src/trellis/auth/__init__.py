@@ -7,6 +7,7 @@ semantics, and ``trellis_api.auth`` for the FastAPI dependency layer.
 from trellis.auth.api_keys import (
     ALL_SCOPES,
     API_KEY_NAME_MAX_CHARS,
+    KEY_DEFAULT_MAX_CHARS,
     KEY_PRESETS,
     KEY_SCOPES,
     SCOPE_ADMIN,
@@ -19,10 +20,12 @@ from trellis.auth.api_keys import (
     SHOWN_ONCE_WARNING,
     TOKEN_PREFIX,
     api_key_name_refusal,
+    build_key_defaults,
     clearance_of,
     external_scope_refusal,
     generate_api_key,
     hash_secret,
+    key_default_refusal,
     parse_scope_list,
     parse_token,
     public_listing_row,
@@ -32,6 +35,9 @@ from trellis.auth.api_keys import (
 
 __all__ = [
     "ALL_SCOPES",
+    "KEY_DEFAULT_MAX_CHARS",
+    "build_key_defaults",
+    "key_default_refusal",
     "KEY_PRESETS",
     "KEY_SCOPES",
     "SCOPE_ADMIN",

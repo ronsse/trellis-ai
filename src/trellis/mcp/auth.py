@@ -58,6 +58,7 @@ from fastmcp.server.auth import AccessToken, TokenVerifier
 from trellis.auth import ALL_SCOPES, clearance_of, scopes_satisfy
 from trellis.auth import verify_token as verify_api_key
 from trellis.errors import ConfigError
+from trellis.stores.base.api_key import ApiKeyDefaults
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -414,6 +415,48 @@ def current_principal_id() -> str | None:
     return token.client_id if token is not None else None
 
 
+#: Claim on the :class:`AccessToken` carrying the key's defaults block.
+DEFAULTS_CLAIM = "trellis_defaults"
+
+
+def current_key_defaults() -> ApiKeyDefaults | None:
+    """The current MCP caller's key defaults, ``None`` when it has none.
+
+    Same transport detection as :func:`current_principal_id`: **stdio** and
+    **enforcement disabled** have no credential, so no defaults. Only the
+    trace-write tools read this (decision-ledger D-6); no read tool does.
+    A claim this build cannot parse, or any failure reading it, reads as no
+    defaults: the fill is a convenience, and an escaped exception would fail
+    the write. Wrapped whole for that reason.
+    """
+    try:
+        return _read_key_defaults()
+    except Exception:  # advisory; never fail a write
+        logger.warning("mcp_key_defaults_claim_unreadable", exc_info=True)
+        return None
+
+
+def _read_key_defaults() -> ApiKeyDefaults | None:
+    from fastmcp.server.context import _current_transport  # noqa: PLC0415
+
+    if _current_transport.get() == TRANSPORT_STDIO or not _auth_state.enforced:
+        return None
+
+    from fastmcp.server.dependencies import get_access_token  # noqa: PLC0415
+
+    token = get_access_token()
+    if token is None:
+        return None
+    claimed = (token.claims or {}).get(DEFAULTS_CLAIM)
+    if not isinstance(claimed, dict):
+        return None
+    try:
+        return ApiKeyDefaults.model_validate(claimed)
+    except ValueError:
+        logger.warning("mcp_key_defaults_claim_unreadable")
+        return None
+
+
 class TrellisApiKeyVerifier(TokenVerifier):
     """Verify ``Authorization: Bearer trellis_ak_…`` against the key store.
 
@@ -468,4 +511,9 @@ class TrellisApiKeyVerifier(TokenVerifier):
             client_id=record.key_id,
             scopes=list(record.scopes),
             expires_at=None,
+            claims=(
+                {DEFAULTS_CLAIM: record.defaults.model_dump(exclude_none=True)}
+                if record.defaults is not None and not record.defaults.is_empty()
+                else {}
+            ),
         )

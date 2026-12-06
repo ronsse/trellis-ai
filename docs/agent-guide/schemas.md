@@ -150,9 +150,46 @@ Context in which a trace was executed.
 {"domain_resolution": {"raw": "Payments_Service", "resolved": "payments-service", "how": "normalised"}}
 ```
 
-`how` is `empty`, `exact` (the value is a known name), `normalised` (stripped, casefolded, and runs of whitespace, `_` and `-` collapsed to one `-`, it matches a known name), `alias` (the value, or its normalised form, is an approved `classify.domain_aliases` entry or applied `domain_alias` overlay rule) or `new` (`resolved` is then the normalised form). Known names are alias targets, the keyword classifier's domains and the distinct `context.domain` values already stored, less stored spellings of alias keys (any name sharing an alias key's normalised form, unless it is itself an alias target; an exact alias hit is checked before a normalised match), read at most once a minute. The resolver never merges on similarity: a near name, including a prefix or suffix such as `ledger` vs `ledger-ai`, is only suggested. On `new` with close names, `save_experience` appends ` | domain "x" is new here; ...` naming up to three, on the same line, so the trace id stays the first token after `Trace saved:`. A prefix or suffix shorter than three characters suggests nothing. A caller-supplied `domain_resolution` key is kept as sent, and a resolver failure skips the record without failing the write. The generic REST `POST /commands/batch` route and the `trellis demo` seeder do not record it yet.
+`how` is `empty`, `exact` (the value is a known name), `normalised` (stripped, casefolded, and runs of whitespace, `_` and `-` collapsed to one `-`, it matches a known name), `alias` (the value, or its normalised form, is an approved `classify.domain_aliases` entry or applied `domain_alias` overlay rule) or `new` (`resolved` is then the normalised form). Known names are alias targets, the keyword classifier's domains and the distinct `context.domain` values already stored, less stored spellings of alias keys (any name sharing an alias key's normalised form, unless it is itself an alias target; an exact alias hit is checked before a normalised match), read at most once a minute. The resolver never merges on similarity: a near name, including a prefix or suffix such as `ledger` vs `ledger-ai`, is only suggested. On `new` with close names, `save_experience` appends ` | domain "x" is new here; ...` naming up to three, on the same line, so the trace id stays the first token after `Trace saved:`. A prefix or suffix shorter than three characters suggests nothing. A caller-supplied `domain_resolution` key is kept as sent, and a resolver failure skips the record without failing the write. A `trace.ingest` command in the generic REST `POST /commands/batch` route records it too; the `trellis demo` seeder does not yet.
 
 Nothing reads this record. Precedents, advisories, graph seeding, domain nodes, per-domain reports and budgets all still read `context.domain`. Readers switch to `resolved` only by a later decision, taken after the 2026-12-23 holdout readout.
+
+**A key's default domain.** A trace written over MCP (`save_experience`,
+`execute_mutation` `trace.ingest`), `POST /traces` or a `trace.ingest` command in
+`POST /commands/batch` with an API key that carries a
+default domain, and whose own `domain` is missing or blank, is stored with the key's
+domain and with `metadata["domain_source"] = "api_key_default"`; a different
+`domain_source` the caller sent is kept as `metadata["domain_source_unverified"]`; if
+the caller also sent `domain_source_unverified`, that is left alone and the caller's
+`domain_source` goes to the first free `domain_source_unverified_2`, `_3`, ..., so no
+caller-sent key is overwritten. A domain the trace set is stored as sent. The fill runs before the resolution record above,
+so `domain_resolution` describes the filled value. See
+[operations.md → Per-key default domain](operations.md#per-key-default-domain).
+
+---
+
+## ApiKeyRecord
+
+One scoped API credential, as the key store holds it. Listings
+(`trellis admin api-keys list`, `GET /api-keys`) never show `secret_hash`.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `key_id` | `string` | **Yes** | -- | 12 hex characters, the public half of the token |
+| `name` | `string` | **Yes** | -- | 1 to 120 characters, no control character |
+| `scopes` | `list[string]` | **Yes** | -- | `read`, `ingest`, `mutate`, `admin`, `external` |
+| `secret_hash` | `string` | **Yes** | -- | SHA-256 of the secret half; never listed |
+| `created_at` | `datetime` | No | UTC now | Mint time |
+| `revoked_at` | `datetime` or `null` | No | `null` | `null` while the key is live |
+| `defaults` | `ApiKeyDefaults` or `null` | No | `null` | Values filled into a write that omitted them |
+
+### ApiKeyDefaults
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `domain` | `string` or `null` | No | `null` | Filled into a trace's empty `context.domain` (write side only; reads ignore it) |
+
+Extra fields are forbidden, as everywhere. `{}` and `null` both mean "no defaults".
 
 ---
 
