@@ -49,6 +49,10 @@ from trellis.mutate import (
     build_curate_executor,
     ensure_evidence_document,
 )
+from trellis.ops.domain_resolution import (
+    describe_new_domain,
+    stamp_domain_resolution,
+)
 from trellis.ops.write_health import record_trace_coercion
 from trellis.schemas.trace_repair import describe_repairs, validate_trace_json
 from trellis.schemas.well_known import (
@@ -166,6 +170,9 @@ def save_experience(trace_json: str) -> str:
     # Stamped before ingest: a stored trace is immutable.
     trace = _stamp_trace_project(trace)
     registry = _get_registry()
+    # Recording only: how the domain resolves lands in metadata, and
+    # ``context.domain`` is stored exactly as sent.
+    trace, domain_resolution = stamp_domain_resolution(registry, trace)
     executor = build_curate_executor(registry, clearance=current_clearance())
     # Read before the write: the handler answers a stored trace_id as a
     # success that stores nothing, and only its message says which.
@@ -212,7 +219,9 @@ def save_experience(trace_json: str) -> str:
     # is durably stored. Fail-soft inside the hook -- never blocks the save.
     run_trace_extraction(registry, trace, requested_by="mcp:save_experience")
 
-    return f"Trace saved: {result.created_id}{repaired_note}"
+    domain_note = describe_new_domain(domain_resolution)
+    domain_line = f"\n{domain_note}" if domain_note else ""
+    return f"Trace saved: {result.created_id}{repaired_note}{domain_line}"
 
 
 # ---------------------------------------------------------------------------

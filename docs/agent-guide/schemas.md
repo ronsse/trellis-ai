@@ -142,6 +142,18 @@ Context in which a trace was executed.
 }
 ```
 
+### `metadata["domain_resolution"]` (recording only)
+
+`domain` is free text, so one project can arrive under several spellings. When a trace with a `domain` is ingested through MCP `save_experience`, MCP `execute_mutation(operation="trace.ingest")`, REST `POST /traces` or CLI `trellis ingest trace`, the surface records how that domain resolves in the trace's top-level metadata. `context.domain` is stored exactly as sent.
+
+```json
+{"domain_resolution": {"raw": "Payments_Service", "resolved": "payments-service", "how": "normalised"}}
+```
+
+`how` is `empty`, `exact` (the value is a known name), `normalised` (stripped, casefolded, and runs of whitespace, `_` and `-` collapsed to one `-`, it matches a known name), `alias` (its normalised form is an approved `classify.domain_aliases` entry or applied `domain_alias` overlay rule) or `new` (`resolved` is then the normalised form). Known names are alias targets, the keyword classifier's domains and the distinct `context.domain` values already stored, read at most once a minute. The resolver never merges on similarity: a near name, including a prefix or suffix such as `ledger` vs `ledger-ai`, is only suggested. On `new` with close names, `save_experience` adds one line naming up to three. A caller-supplied `domain_resolution` key is kept as sent, and a resolver failure skips the record without failing the write. The generic REST `POST /commands/batch` route and the `trellis demo` seeder do not record it yet.
+
+Nothing reads this record. Precedents, advisories, graph seeding, domain nodes, per-domain reports and budgets all still read `context.domain`. Readers switch to `resolved` only by a later decision, taken after the 2026-12-23 holdout readout.
+
 ---
 
 ## EvidenceRef
