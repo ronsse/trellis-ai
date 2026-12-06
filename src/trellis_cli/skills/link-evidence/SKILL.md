@@ -1,7 +1,7 @@
 ---
 name: link-evidence
 description: Store a durable fact (API contract, config value, gotcha) or a whole reference document in Trellis, anchored to its knowledge-graph entity so later work retrieves it. Not for opinions.
-version: 1.3.1
+version: 1.4.0
 ---
 
 # Link Evidence
@@ -33,7 +33,7 @@ save_knowledge(
   name="<the fact, as a short title>",
   content="<one or two sentences stating the fact, and where you learned it>",
   relates_to="<id or name of the entity the fact is about>",
-  properties={"domain": "<area>"}
+  properties={"domain": "<project or system>"}
 )
 ```
 
@@ -89,7 +89,7 @@ save_memory(
   content="<the full text>",
   summary="<what it concludes, in a few short paragraphs>",
   uri="<link to the original>",
-  metadata={"title": "<title>", "domain": "<area>"}
+  metadata={"title": "<title>", "domain": "<project or system>"}
 )
 # Memory saved: <doc_id>
 ```
