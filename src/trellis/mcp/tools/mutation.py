@@ -37,6 +37,7 @@ from trellis.mutate import (
     requires_admin_scope,
 )
 from trellis.mutate.evidence_pointer_keys import evidence_ingest_pointer_refusal
+from trellis.ops.domain_resolution import stamp_domain_resolution
 from trellis.schemas.trace import Trace
 
 logger = structlog.get_logger(__name__)
@@ -107,7 +108,10 @@ def _resolve_execute_mutation_target(
             trace = Trace.model_validate(args.get("trace"))
         except ValidationError:
             return None, None, args
-        stamped = {**args, "trace": _stamp_trace_project(trace)}
+        # Recording only: the domain resolution lands in metadata and
+        # ``context.domain`` is stored as sent.
+        trace, _ = stamp_domain_resolution(_get_registry(), _stamp_trace_project(trace))
+        stamped = {**args, "trace": trace}
         return trace.trace_id, "trace", stamped
     if op in (Operation.PRECEDENT_DEMOTE, Operation.PRECEDENT_REINSTATE):
         candidate = args.get("target_id")

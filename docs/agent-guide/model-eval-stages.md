@@ -11,12 +11,15 @@ second, the tag-agreement stage (`trellis-session-capture eval-tags`, see
 [operations.md](operations.md#trellis-session-capture-eval-tags)) is the
 third, the extraction stage (`trellis-session-capture eval-extraction`,
 see [operations.md](operations.md#trellis-session-capture-eval-extraction))
-is the fourth, the reconcile stage (`trellis-session-capture
+is the fourth, and the reconcile stage (`trellis-session-capture
 eval-reconcile`, see
 [operations.md](operations.md#trellis-session-capture-eval-reconcile)) is the
-fifth, and the precedent stage (`trellis-session-capture eval-precedent`, see
-[operations.md](operations.md#trellis-session-capture-eval-precedent)) is the
-sixth. This page is what a stage supplies.
+fifth. The pack-judge stage (`trellis-session-capture eval-pack-judge`, see
+[operations.md](operations.md#trellis-session-capture-eval-pack-judge)) scores
+the shadow pack judge, and the precedent stage (`trellis-session-capture
+eval-precedent`, see
+[operations.md](operations.md#trellis-session-capture-eval-precedent)) scores
+local precedent distillation. This page is what a stage supplies.
 
 The package lives in `trellis_workers`, not in `trellis` core, because a
 stage's adapter imports the worker code it evaluates (the capture judge
@@ -210,6 +213,27 @@ extraction wrapper's roster entry names it as a second caller. A row carries
 one `sensitivity` for the pair, where production asks the predicate of both
 texts' labels.
 
+`trellis_workers.model_eval.pack_judge` (`eval-pack-judge`) reuses the same
+arm, loader, route and client build on the pack-judge consumer
+(`LLMConsumer.PACK_JUDGE`). Its runner calls production's `_ask_judge` as
+`judge_window` does, with the row's `intent` and `item_text`, so the prompt,
+the elision limits, the temperature, the answer cap and `parse_label` are
+production's, imported rather than copied; nothing in
+`trellis.learning.pack_judge` changed for it. `_ask_judge` sets no timeout, so
+the client wrapper carries the run's (`GuardedClient(client, timeout=...)`),
+and a failed call is `failed` with `failure_kind` `timeout` or `error`. A reply
+`parse_label` reads as `unparsed` is `failed` with `failure_kind: unparsed`,
+counted as a parse failure and not scored; `agreement_as_served` counts it as
+a miss. `prompt_fingerprint()` and `PROMPT_VERSION` are run settings, so a
+resume under a changed prompt is refused. The scorer reports agreement, the
+3x3 `confusion[expected][predicted]` table, per-label precision and recall,
+and production's `cohens_kappa` over the helpful/unhelpful cells. Its sender
+is rostered in the LLM egress rule (`_EVAL_PACK_JUDGE`) under both
+`_ask_judge` and the extraction wrapper: the entry asks `may_reach_route`
+itself, with an unlabelled row read as `restricted`. A row carries one
+`sensitivity` for the (intent, item) pair, where production withholds a whole
+pack from a non-local route when any item in it is not permitted.
+
 `trellis_workers.model_eval.precedent` (`eval-precedent`) evaluates the one
 precedent call production makes to a model per trace, `distill_trace_local`
 (the `precedent_distill` consumer behind `trellis worker
@@ -242,9 +266,10 @@ every row and leave none common to every arm.
 
 A stage-level labels file is still each stage's own (the judge's `--gold`,
 the embeddings stage's queries file, the tag and extraction stages'
-`expected` blocks, the reconcile stage's `expected` verdict, the precedent
-stage's `expected` verdict and lessons); the harness passes `labels` through
-to the scorer and reads nothing in it. A corpus step's outputs are not
+`expected` blocks, the reconcile stage's `expected` verdict, the pack-judge
+stage's `expected` label, the precedent stage's `expected` verdict and
+lessons); the harness passes `labels` through to the scorer and reads nothing
+in it. A corpus step's outputs are not
 fingerprinted by the harness: a stage that writes them must keep them
 consistent with its calls file, as the embeddings stage does by writing a
 batch's vectors before its row.

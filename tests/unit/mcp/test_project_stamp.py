@@ -56,7 +56,8 @@ def _pack_events(registry: StoreRegistry, **filters: Any) -> list[Event]:
 def _ingest(surface: str, trace: dict[str, Any]) -> str:
     """Ingest *trace* through one MCP surface and return the stored id."""
     if surface == "save_experience":
-        return save_experience(json.dumps(trace)).split("Trace saved:")[1].strip()
+        reply = save_experience(json.dumps(trace))
+        return reply.split("Trace saved: ", 1)[1].split(" ")[0]
     payload = json.loads(
         execute_mutation(operation="trace.ingest", args={"trace": trace})
     )

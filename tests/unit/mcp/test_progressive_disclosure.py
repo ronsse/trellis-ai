@@ -317,7 +317,7 @@ class TestGetItemsResolution:
             "outcome": {"status": "success"},
         }
         saved = save_experience(json.dumps(trace))
-        trace_id = saved.split("Trace saved:")[1].strip()
+        trace_id = saved.split("Trace saved: ", 1)[1].split(" ")[0]
         result = get_items([trace_id])
         assert f"## [trace] `{trace_id}`" in result
         assert "drain the primary" in result

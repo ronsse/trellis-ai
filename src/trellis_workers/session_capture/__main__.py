@@ -32,6 +32,8 @@ tagger) against expected tags; see :mod:`~trellis_workers.model_eval.tags`.
 entities and edges; see :mod:`~trellis_workers.model_eval.extraction`.
 ``eval-reconcile`` scores production's reconcile judge against expected
 ADD/UPDATE/SUPERSEDE/NOOP verdicts; see :mod:`~trellis_workers.model_eval.reconcile`.
+``eval-pack-judge`` scores production's shadow pack judge against expected
+helpful/unhelpful/unsure labels; see :mod:`~trellis_workers.model_eval.pack_judge`.
 ``eval-precedent`` scores production's local precedent distiller against
 expected lesson/no_lesson verdicts and lessons; see
 :mod:`~trellis_workers.model_eval.precedent`.
@@ -42,6 +44,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from datetime import datetime
 
 import structlog
@@ -52,6 +55,7 @@ from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
 from trellis_workers.model_eval.embeddings import eval_embeddings_main
 from trellis_workers.model_eval.extraction import eval_extraction_main
+from trellis_workers.model_eval.pack_judge import eval_pack_judge_main
 from trellis_workers.model_eval.precedent import eval_precedent_main
 from trellis_workers.model_eval.reconcile import eval_reconcile_main
 from trellis_workers.model_eval.tags import eval_tags_main
@@ -124,33 +128,31 @@ def _run_rejoin(since: datetime, registry: StoreRegistry, *, dry_run: bool) -> i
     return EXIT_OK
 
 
-def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911 - one return per stage
+def main(argv: list[str] | None = None) -> int:
     """Dispatch the ``eval-*`` stages, or run session capture.
 
     ``eval-judge``, ``eval-embeddings``, ``eval-tags``, ``eval-extraction``,
-    ``eval-reconcile`` and ``eval-precedent`` each run offline.
+    ``eval-reconcile``, ``eval-pack-judge`` and ``eval-precedent`` each run
+    offline.
 
     Anything else runs the sweep.
     """
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["eval-judge"]:
+    # Built per call, so a test that replaces a module attribute replaces
+    # the stage.
+    stages: dict[str, Callable[[list[str]], int]] = {
+        "eval-judge": eval_main,
+        "eval-embeddings": eval_embeddings_main,
+        "eval-tags": eval_tags_main,
+        "eval-extraction": eval_extraction_main,
+        "eval-reconcile": eval_reconcile_main,
+        "eval-pack-judge": eval_pack_judge_main,
+        "eval-precedent": eval_precedent_main,
+    }
+    stage = stages.get(argv[0]) if argv else None
+    if stage is not None:
         configure_stderr_logging()
-        return eval_main(argv[1:])
-    if argv[:1] == ["eval-embeddings"]:
-        configure_stderr_logging()
-        return eval_embeddings_main(argv[1:])
-    if argv[:1] == ["eval-tags"]:
-        configure_stderr_logging()
-        return eval_tags_main(argv[1:])
-    if argv[:1] == ["eval-extraction"]:
-        configure_stderr_logging()
-        return eval_extraction_main(argv[1:])
-    if argv[:1] == ["eval-reconcile"]:
-        configure_stderr_logging()
-        return eval_reconcile_main(argv[1:])
-    if argv[:1] == ["eval-precedent"]:
-        configure_stderr_logging()
-        return eval_precedent_main(argv[1:])
+        return stage(argv[1:])
     return _sweep_main(argv)
 
 

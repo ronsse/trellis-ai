@@ -36,6 +36,7 @@ from trellis.mutate.commands import (
     CommandStatus,
     Operation,
 )
+from trellis.ops.domain_resolution import stamp_domain_resolution
 from trellis.ops.write_health import record_trace_coercion
 from trellis.retrieve.lifecycle import EVIDENCE_REF_KEY
 from trellis.retrieve.reference import (
@@ -110,6 +111,8 @@ def ingest_trace(
         ) from exc
 
     registry = get_registry()
+    # Recording only: ``context.domain`` is stored as sent.
+    trace, _ = stamp_domain_resolution(registry, trace)
     executor = build_curate_executor(registry, clearance=request_clearance(ctx))
     # Read before the write: the handler answers a stored trace_id as a
     # success that stores nothing, and only its message says which.
