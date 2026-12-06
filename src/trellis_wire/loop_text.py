@@ -253,7 +253,7 @@ _LOOP_SKILL_DESCRIPTION = (
 _LOOP_SKILL_TEMPLATE = """---
 name: trellis-loop
 description: {description}
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Trellis Loop
