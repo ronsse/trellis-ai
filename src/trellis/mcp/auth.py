@@ -425,9 +425,18 @@ def current_key_defaults() -> ApiKeyDefaults | None:
     Same transport detection as :func:`current_principal_id`: **stdio** and
     **enforcement disabled** have no credential, so no defaults. Only the
     trace-write tools read this (decision-ledger D-6); no read tool does.
-    A claim this build cannot parse reads as no defaults: the fill is a
-    convenience, and an escaped exception would fail the write.
+    A claim this build cannot parse, or any failure reading it, reads as no
+    defaults: the fill is a convenience, and an escaped exception would fail
+    the write. Wrapped whole for that reason.
     """
+    try:
+        return _read_key_defaults()
+    except Exception:  # advisory; never fail a write
+        logger.warning("mcp_key_defaults_claim_unreadable", exc_info=True)
+        return None
+
+
+def _read_key_defaults() -> ApiKeyDefaults | None:
     from fastmcp.server.context import _current_transport  # noqa: PLC0415
 
     if _current_transport.get() == TRANSPORT_STDIO or not _auth_state.enforced:

@@ -148,3 +148,35 @@ class TestSetDefaults:
 def test_the_block_refuses_a_field_this_build_does_not_know() -> None:
     with pytest.raises(ValidationError):
         ApiKeyDefaults.model_validate({"domain": "x", "agent_id": "y"})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ['{"domain": "x", "agent_id": "a later field"}', "not json", '["a list"]'],
+)
+def test_an_unreadable_block_reads_as_no_defaults_and_the_key_still_loads(
+    tmp_path: Path, raw: str
+) -> None:
+    """A corrupt or later-build block must never fail the key's lookup."""
+    db = tmp_path / "api_keys.db"
+    store = SQLiteApiKeyStore(db)
+    try:
+        _, record = generate_api_key("k", ["ingest"])
+        store.create(record)
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute(
+                "UPDATE trellis_api_keys SET defaults = ? WHERE key_id = ?",
+                (raw, record.key_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        loaded = store.get(record.key_id)
+        assert loaded is not None
+        assert loaded.secret_hash == record.secret_hash
+        assert loaded.defaults is None
+        (listed,) = store.list()
+        assert listed.defaults is None
+    finally:
+        store.close()

@@ -53,6 +53,7 @@ from trellis.mutate.commands import (
     CommandStatus,
     Operation,
 )
+from trellis.ops.domain_resolution import stamp_domain_resolution
 from trellis.retrieve.embed_ingest_hook import run_embed_on_ingest
 from trellis.schemas.evidence import Evidence
 from trellis.schemas.extraction import ExtractionResult
@@ -164,6 +165,8 @@ def ingest_trace(
 
     # Persist via the governed mutation pipeline
     registry = _get_registry()
+    # Recording only: ``context.domain`` is stored as sent.
+    trace, _ = stamp_domain_resolution(registry, trace)
     executor = build_curate_executor(
         registry,
         clearance="restricted",  # trusted: operator CLI

@@ -159,7 +159,7 @@ class SQLiteApiKeyStore(SQLiteStoreBase, ApiKeyStore):
             revoked_at=(
                 datetime.fromisoformat(row["revoked_at"]) if row["revoked_at"] else None
             ),
-            defaults=_load_defaults(row["defaults"]),
+            defaults=_load_defaults(row["key_id"], row["defaults"]),
         )
 
 
@@ -170,5 +170,17 @@ def _dump_defaults(defaults: ApiKeyDefaults | None) -> str | None:
     return defaults.model_dump_json(exclude_none=True)
 
 
-def _load_defaults(raw: str | None) -> ApiKeyDefaults | None:
-    return ApiKeyDefaults.model_validate_json(raw) if raw else None
+def _load_defaults(key_id: str, raw: str | None) -> ApiKeyDefaults | None:
+    """The stored block, or ``None`` when there is none or it cannot be read.
+
+    An unreadable block (corrupt, or written by a later build with a field this
+    one does not know) reads as no defaults with a warning, so it never fails
+    the key's lookup: the key still authenticates, it just fills nothing.
+    """
+    if not raw:
+        return None
+    try:
+        return ApiKeyDefaults.model_validate_json(raw)
+    except ValueError:
+        logger.warning("api_key_defaults_unreadable", key_id=key_id)
+        return None

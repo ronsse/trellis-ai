@@ -144,7 +144,7 @@ class PostgresApiKeyStore(PostgresStoreBase, ApiKeyStore):
             secret_hash=secret_hash,
             created_at=created_at,
             revoked_at=revoked_at,
-            defaults=_load_defaults(defaults),
+            defaults=_load_defaults(key_id, defaults),
         )
 
 
@@ -155,10 +155,20 @@ def _dump_defaults(defaults: ApiKeyDefaults | None) -> str | None:
     return defaults.model_dump_json(exclude_none=True)
 
 
-def _load_defaults(raw: Any) -> ApiKeyDefaults | None:
+def _load_defaults(key_id: str, raw: Any) -> ApiKeyDefaults | None:
+    """The stored block, or ``None`` when there is none or it cannot be read.
+
+    An unreadable block (corrupt, or written by a later build with a field this
+    one does not know) reads as no defaults with a warning, so it never fails
+    the key's lookup: the key still authenticates, it just fills nothing.
+    """
     if raw is None:
         return None
-    # psycopg decodes JSONB to a dict; tolerate the raw-string shape.
-    return ApiKeyDefaults.model_validate(
-        json.loads(raw) if isinstance(raw, str) else raw
-    )
+    try:
+        # psycopg decodes JSONB to a dict; tolerate the raw-string shape.
+        return ApiKeyDefaults.model_validate(
+            json.loads(raw) if isinstance(raw, str) else raw
+        )
+    except ValueError:  # json.JSONDecodeError and ValidationError both are
+        logger.warning("api_key_defaults_unreadable", key_id=key_id)
+        return None

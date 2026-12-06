@@ -142,12 +142,25 @@ Context in which a trace was executed.
 }
 ```
 
+### `metadata["domain_resolution"]` (recording only)
+
+`domain` is free text, so one project can arrive under several spellings. When a trace with a `domain` is ingested through MCP `save_experience`, MCP `execute_mutation(operation="trace.ingest")`, REST `POST /traces` or CLI `trellis ingest trace`, the surface records how that domain resolves in the trace's top-level metadata. `context.domain` is stored exactly as sent.
+
+```json
+{"domain_resolution": {"raw": "Payments_Service", "resolved": "payments-service", "how": "normalised"}}
+```
+
+`how` is `empty`, `exact` (the value is a known name), `normalised` (stripped, casefolded, and runs of whitespace, `_` and `-` collapsed to one `-`, it matches a known name), `alias` (the value, or its normalised form, is an approved `classify.domain_aliases` entry or applied `domain_alias` overlay rule) or `new` (`resolved` is then the normalised form). Known names are alias targets, the keyword classifier's domains and the distinct `context.domain` values already stored, less stored spellings of alias keys (any name sharing an alias key's normalised form, unless it is itself an alias target; an exact alias hit is checked before a normalised match), read at most once a minute. The resolver never merges on similarity: a near name, including a prefix or suffix such as `ledger` vs `ledger-ai`, is only suggested. On `new` with close names, `save_experience` appends ` | domain "x" is new here; ...` naming up to three, on the same line, so the trace id stays the first token after `Trace saved:`. A prefix or suffix shorter than three characters suggests nothing. A caller-supplied `domain_resolution` key is kept as sent, and a resolver failure skips the record without failing the write. The generic REST `POST /commands/batch` route and the `trellis demo` seeder do not record it yet.
+
+Nothing reads this record. Precedents, advisories, graph seeding, domain nodes, per-domain reports and budgets all still read `context.domain`. Readers switch to `resolved` only by a later decision, taken after the 2026-12-23 holdout readout.
+
 **A key's default domain.** A trace written over MCP (`save_experience`,
 `execute_mutation` `trace.ingest`) or `POST /traces` with an API key that carries a
 default domain, and whose own `domain` is missing or blank, is stored with the key's
 domain and with `metadata["domain_source"] = "api_key_default"`; a different
 `domain_source` the caller sent is kept as `metadata["domain_source_unverified"]`. A
-domain the trace set is stored as sent. See
+domain the trace set is stored as sent. The fill runs before the resolution record above,
+so `domain_resolution` describes the filled value. See
 [operations.md → Per-key default domain](operations.md#per-key-default-domain).
 
 ---

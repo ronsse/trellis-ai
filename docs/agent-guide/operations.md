@@ -7380,8 +7380,13 @@ it, so a key's default never narrows a pack (D-5).
   `defaults` for a key that has one; a key without one lists as before.
 - **Migration.** The key table gains a nullable `defaults` column on the first open
   after an upgrade (SQLite `ALTER TABLE`, Postgres `ADD COLUMN IF NOT EXISTS`). Every
-  existing key reads as having no default. The block forbids fields it does not know,
-  so if a later build adds one, rolling back to this build fails to read a key that uses it.
+  existing key reads as having no default. A stored block this build cannot read (corrupt,
+  or written by a later build with a field it does not know) reads as no default with the
+  warning `api_key_defaults_unreadable`; the key still authenticates and fills nothing.
+- **Order on the write.** The fill runs before the `domain_resolution` record (see
+  schemas.md), so that record describes the filled domain, and `save_experience`'s
+  ` | domain "x" is new here; ...` note can name it. Both are advisory: a failure in
+  either leaves the trace as sent and the write goes ahead.
 
 ### Production exposure
 

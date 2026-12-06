@@ -10,6 +10,7 @@ exactly the items, a key without one is (D-5: a fed domain would narrow it).
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+import trellis.auth.trace_defaults as trace_defaults_module
 import trellis_api.app as app_module
 from trellis.auth import (
     SCOPE_ADMIN,
@@ -29,6 +31,7 @@ from trellis.auth.trace_defaults import (
     DOMAIN_SOURCE_KEY,
 )
 from trellis.mutate.api_key_commands import build_mint_command
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 from trellis_api.app import create_app
@@ -274,6 +277,51 @@ class TestTraceIngestFill:
         # A key with a default exists, but auth off resolves no key at all.
         token, _ = _seed(registry, [SCOPE_INGEST], domain="platform")
         monkeypatch.setenv("TRELLIS_AUTH_MODE", "off")
+        trace = _stored(registry, _post_trace(client, token, _trace_body()))
+        assert trace.context.domain is None
+        assert DOMAIN_SOURCE_KEY not in trace.metadata
+
+    def test_the_fill_runs_before_the_domain_resolution_stamp(
+        self, client: TestClient, registry: StoreRegistry
+    ) -> None:
+        """The stamp sees the filled domain, so both records land on the trace."""
+        token, _ = _seed(registry, [SCOPE_INGEST], domain="payments-service")
+        trace = _stored(registry, _post_trace(client, token, _trace_body()))
+        assert trace.context.domain == "payments-service"
+        assert trace.metadata[DOMAIN_SOURCE_KEY] == DOMAIN_SOURCE_API_KEY_DEFAULT
+        resolution = trace.metadata[DOMAIN_RESOLUTION_KEY]
+        assert resolution["raw"] == "payments-service"
+        assert resolution["resolved"] == "payments-service"
+
+    def test_a_failing_fill_does_not_fail_the_write(
+        self,
+        client: TestClient,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError
+
+        monkeypatch.setattr(trace_defaults_module, "_fill", _boom)
+        token, _ = _seed(registry, [SCOPE_INGEST], domain="platform")
+        trace = _stored(registry, _post_trace(client, token, _trace_body()))
+        assert trace.context.domain is None
+        assert DOMAIN_SOURCE_KEY not in trace.metadata
+
+    def test_an_unreadable_stored_default_still_authenticates_and_writes(
+        self, client: TestClient, registry: StoreRegistry
+    ) -> None:
+        token, key_id = _seed(registry, [SCOPE_INGEST], domain="platform")
+        db_path = registry.operational.api_key_store._db_path  # type: ignore[attr-defined]
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE trellis_api_keys SET defaults = ? WHERE key_id = ?",
+                ('{"domain": "x", "agent_id": "a later field"}', key_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         trace = _stored(registry, _post_trace(client, token, _trace_body()))
         assert trace.context.domain is None
         assert DOMAIN_SOURCE_KEY not in trace.metadata

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import structlog
+
 if TYPE_CHECKING:
     from trellis.schemas.trace import Trace
     from trellis.stores.base.api_key import ApiKeyDefaults
@@ -33,6 +35,8 @@ DOMAIN_SOURCE_UNVERIFIED_KEY = "domain_source_unverified"
 #: :data:`DOMAIN_SOURCE_KEY`'s value on a trace the server filled.
 DOMAIN_SOURCE_API_KEY_DEFAULT = "api_key_default"
 
+logger = structlog.get_logger(__name__)
+
 
 def apply_key_default_domain(trace: Trace, defaults: ApiKeyDefaults | None) -> Trace:
     """``trace`` with the key's default domain filled in, when it applies.
@@ -40,7 +44,18 @@ def apply_key_default_domain(trace: Trace, defaults: ApiKeyDefaults | None) -> T
     Returns ``trace`` itself (the same object) when it does not apply: no
     default, or a ``context.domain`` the caller set. A blank
     ``context.domain`` counts as omitted.
+
+    Advisory, so wrapped whole: any failure returns ``trace`` unchanged with a
+    warning rather than failing the write.
     """
+    try:
+        return _fill(trace, defaults)
+    except Exception:  # advisory; never fail a write
+        logger.warning("key_default_domain_fill_failed", exc_info=True)
+        return trace
+
+
+def _fill(trace: Trace, defaults: ApiKeyDefaults | None) -> Trace:
     default = defaults.domain if defaults is not None else None
     declared = trace.context.domain
     if not default or (declared and declared.strip()):

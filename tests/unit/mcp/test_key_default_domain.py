@@ -19,6 +19,7 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.context import reset_transport, set_transport
 from mcp.server.auth.middleware.auth_context import AuthenticatedUser, auth_context_var
 
+import trellis.auth.trace_defaults as trace_defaults_module
 import trellis.mcp.auth as auth_mod
 from tests.unit.mcp.conftest import unwrap_tool
 from trellis.auth import SCOPE_INGEST, SCOPE_MUTATE, SCOPE_READ, generate_api_key
@@ -30,6 +31,7 @@ from trellis.mcp.auth import DEFAULTS_CLAIM, TrellisApiKeyVerifier, current_key_
 from trellis.mcp.server import execute_mutation as _execute_mutation
 from trellis.mcp.server import get_context as _get_context
 from trellis.mcp.server import save_experience as _save_experience
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.stores.base.api_key import ApiKeyDefaults
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
@@ -83,6 +85,18 @@ class TestCurrentKeyDefaults:
         with _as_http(_PLATFORM):
             assert current_key_defaults() is None
 
+    def test_a_failing_token_read_is_no_defaults(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import fastmcp.server.dependencies as deps
+
+        def _boom() -> Any:
+            raise RuntimeError
+
+        monkeypatch.setattr(deps, "get_access_token", _boom)
+        with _as_http(_PLATFORM):
+            assert current_key_defaults() is None
+
     @pytest.mark.parametrize(
         "claim", ["platform", {"domain": "x", "agent_id": "unknown-field"}]
     )
@@ -129,7 +143,8 @@ _TRACE: dict[str, Any] = {
 
 def _ingest(surface: str, trace: dict[str, Any]) -> str:
     if surface == "save_experience":
-        return save_experience(json.dumps(trace)).split("Trace saved:")[1].strip()
+        # The id is the first token; a ``| domain ... is new here`` note may follow.
+        return save_experience(json.dumps(trace)).split("Trace saved:")[1].split()[0]
     payload = json.loads(
         execute_mutation(operation="trace.ingest", args={"trace": trace})
     )
@@ -183,6 +198,62 @@ class TestTraceWritesFill:
         stored = _stored(temp_registry, trace_id)
         assert stored.context.domain is None
         assert DOMAIN_SOURCE_KEY not in stored.metadata
+
+
+class TestFillThenStamp:
+    """The fill runs before ``stamp_domain_resolution`` on both MCP surfaces."""
+
+    def test_the_stamp_records_the_filled_domain(
+        self, surface: str, temp_registry: StoreRegistry
+    ) -> None:
+        with _as_http({DEFAULTS_CLAIM: {"domain": "payments-service"}}):
+            trace_id = _ingest(surface, _TRACE)
+        stored = _stored(temp_registry, trace_id)
+        assert stored.context.domain == "payments-service"
+        assert stored.metadata[DOMAIN_SOURCE_KEY] == DOMAIN_SOURCE_API_KEY_DEFAULT
+        resolution = stored.metadata[DOMAIN_RESOLUTION_KEY]
+        assert resolution["raw"] == "payments-service"
+        assert resolution["resolved"] == "payments-service"
+
+    def test_a_failing_fill_does_not_fail_the_write(
+        self,
+        surface: str,
+        temp_registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError
+
+        monkeypatch.setattr(trace_defaults_module, "_fill", _boom)
+        with _as_http(_PLATFORM):
+            trace_id = _ingest(surface, _TRACE)
+        stored = _stored(temp_registry, trace_id)
+        assert stored.context.domain is None
+        assert DOMAIN_SOURCE_KEY not in stored.metadata
+
+
+class TestSaveExperienceReply:
+    def test_the_trace_id_stays_the_first_token_after_a_fill(
+        self, temp_registry: StoreRegistry
+    ) -> None:
+        """A filled domain gets the 'new here' note too; the id still leads."""
+        temp_registry.operational.trace_store.append(_trace_with_domain("payments-svc"))
+        with _as_http({DEFAULTS_CLAIM: {"domain": "payments-service"}}):
+            reply = save_experience(json.dumps(_TRACE))
+        assert reply.startswith("Trace saved: ")
+        trace_id = reply.split("Trace saved: ")[1].split()[0]
+        # The agent is told which domain its trace got, and what it is close to.
+        assert '| domain "payments-service" is new here' in reply
+        assert "payments-svc" in reply
+        assert _stored(temp_registry, trace_id).context.domain == "payments-service"
+
+
+def _trace_with_domain(domain: str) -> Any:
+    from trellis.schemas.trace import Trace
+
+    return Trace.model_validate(
+        {**_TRACE, "context": {**_TRACE["context"], "domain": domain}}
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -39,6 +39,7 @@ from trellis.mutate import (
     requires_admin_scope,
 )
 from trellis.mutate.evidence_pointer_keys import evidence_ingest_pointer_refusal
+from trellis.ops.domain_resolution import stamp_domain_resolution
 from trellis.schemas.trace import Trace
 
 logger = structlog.get_logger(__name__)
@@ -109,11 +110,13 @@ def _resolve_execute_mutation_target(
             trace = Trace.model_validate(args.get("trace"))
         except ValidationError:
             return None, None, args
-        # A key's default domain fills an omitted ``context.domain``; a
-        # domain the trace set is kept.
+        # A key's default domain fills an omitted ``context.domain`` (a domain
+        # the trace set is kept), then the resolution is recorded in metadata,
+        # so the stamp sees the filled value. ``context.domain`` is not rewritten.
         trace = apply_key_default_domain(
             _stamp_trace_project(trace), current_key_defaults()
         )
+        trace, _ = stamp_domain_resolution(_get_registry(), trace)
         stamped = {**args, "trace": trace}
         return trace.trace_id, "trace", stamped
     if op in (Operation.PRECEDENT_DEMOTE, Operation.PRECEDENT_REINSTATE):
