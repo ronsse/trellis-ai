@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import ValidationError
 
 from trellis.auth import SCOPE_ADMIN, scopes_satisfy
+from trellis.auth.trace_defaults import apply_key_default_domain
 from trellis.mutate import (
     BatchStrategy,
     Command,
@@ -20,6 +24,9 @@ from trellis.mutate import (
     requires_admin_scope,
 )
 from trellis.mutate.evidence_pointer_keys import evidence_ingest_pointer_refusal
+from trellis.ops.domain_resolution import stamp_domain_resolution
+from trellis.schemas.trace import Trace
+from trellis.stores.base.api_key import ApiKeyDefaults
 from trellis_api.app import get_registry
 from trellis_api.auth import AuthContext, authenticate
 from trellis_api.routes._principal import request_clearance, resolve_requested_by
@@ -62,11 +69,31 @@ def _refused_operations(operations: list[Operation]) -> list[str]:
     return sorted({op.value for op in operations if requires_admin_scope(op)})
 
 
+def _fill_and_stamp_trace(
+    args: dict[str, Any], defaults: ApiKeyDefaults | None
+) -> dict[str, Any]:
+    """A ``trace.ingest`` item's args with the key's default domain filled,
+    then the domain resolution stamped, as MCP ``execute_mutation`` does.
+
+    A trace that does not validate goes on as sent, for the handler to
+    refuse. The fill and the stamp each wrap themselves whole, so neither
+    can fail the write.
+    """
+    try:
+        trace = Trace.model_validate(args.get("trace"))
+    except ValidationError:
+        return args
+    trace = apply_key_default_domain(trace, defaults)
+    trace, _ = stamp_domain_resolution(get_registry(), trace)
+    return {**args, "trace": trace}
+
+
 def _build_command(
     item: BatchCommandItem,
     operation: Operation,
     requested_by: str,
     requested_by_claim: str | None,
+    defaults: ApiKeyDefaults | None = None,
 ) -> Command:
     """Build one batch item's :class:`Command`.
 
@@ -92,11 +119,16 @@ def _build_command(
             idempotency_key=item.idempotency_key,
             command_metadata=metadata,
         )
+    args = item.args
+    if operation is Operation.TRACE_INGEST:
+        # A key's default domain fills an omitted ``context.domain`` (a domain
+        # the trace set is kept), then the resolution is recorded in metadata.
+        args = _fill_and_stamp_trace(args, defaults)
     return Command(
         operation=operation,
         target_id=item.target_id,
         target_type=item.target_type,
-        args=item.args,
+        args=args,
         idempotency_key=item.idempotency_key,
         metadata=metadata,
         requested_by=requested_by,
@@ -218,7 +250,9 @@ def execute_batch(
     # is a forgery, not harmless decoration.
     try:
         commands = [
-            _build_command(item, operation, requested_by, requested_by_claim)
+            _build_command(
+                item, operation, requested_by, requested_by_claim, ctx.defaults
+            )
             for item, operation in zip(req.commands, operations, strict=True)
         ]
         # The batch's own metadata, not any one command's. Nothing reads

@@ -32,7 +32,7 @@ import structlog
 from trellis.schemas.classification import (
     Sensitivity,
 )
-from trellis.stores.base.api_key import ApiKeyRecord
+from trellis.stores.base.api_key import ApiKeyDefaults, ApiKeyRecord
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -248,8 +248,12 @@ KEY_PRESETS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 
 def public_listing_row(record: ApiKeyRecord) -> dict[str, Any]:
-    """The listable shape of a key: never the secret hash, never any of the secret."""
-    return {
+    """The listable shape of a key: never the secret hash, never any of the secret.
+
+    ``defaults`` appears only on a key that sets one, so the row of every key
+    without defaults is exactly what it was before the block existed.
+    """
+    row: dict[str, Any] = {
         "key_id": record.key_id,
         "name": record.name,
         "scopes": list(record.scopes),
@@ -257,6 +261,53 @@ def public_listing_row(record: ApiKeyRecord) -> dict[str, Any]:
         "revoked": record.revoked_at is not None,
         "revoked_at": (record.revoked_at.isoformat() if record.revoked_at else None),
     }
+    if record.defaults is not None and not record.defaults.is_empty():
+        row["defaults"] = record.defaults.model_dump(exclude_none=True)
+    return row
+
+
+#: The longest default value any surface accepts, after stripping.
+KEY_DEFAULT_MAX_CHARS = 120
+
+
+def key_default_refusal(field: str, value: str) -> str | None:
+    """Why ``value`` cannot be the key's default ``field``, or ``None``.
+
+    A trace's ``context.domain`` has no validator of its own (it is a free
+    string, stored as sent), so the stored default follows the key-name rule
+    instead: non-empty, bounded, no control, format or separator-line
+    character. It is echoed in listings and stamped on every trace the key
+    writes, so a newline or an escape sequence in one would forge what a
+    reader sees. Stripped, never case-folded, as a call's own value is.
+    """
+    if not value or not value.strip():
+        return f"default {field} must be a non-empty string"
+    if len(value.strip()) > KEY_DEFAULT_MAX_CHARS:
+        return (
+            f"default {field} is {len(value.strip())} characters; "
+            f"the limit is {KEY_DEFAULT_MAX_CHARS}"
+        )
+    if any(
+        unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+        for c in value
+    ):
+        return f"default {field} must not contain control or non-printing characters"
+    return None
+
+
+def build_key_defaults(*, domain: str | None = None) -> ApiKeyDefaults | None:
+    """A validated defaults block, or ``None`` when no field is given.
+
+    The one build every surface (CLI flags, the REST body) calls. Raises
+    :class:`ValueError` on a value :func:`key_default_refusal` refuses;
+    nothing has been written then.
+    """
+    if domain is None:
+        return None
+    refusal = key_default_refusal("domain", domain)
+    if refusal is not None:
+        raise ValueError(refusal)
+    return ApiKeyDefaults(domain=domain.strip())
 
 
 def hash_secret(secret: str) -> str:

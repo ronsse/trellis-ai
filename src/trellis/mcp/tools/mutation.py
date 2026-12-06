@@ -12,12 +12,14 @@ import structlog
 from pydantic import ValidationError
 
 from trellis.auth import SCOPE_ADMIN, SCOPE_MUTATE
+from trellis.auth.trace_defaults import apply_key_default_domain
 from trellis.core.error_sanitize import describe_validation_error
 from trellis.errors import TrellisError
 from trellis.mcp.app import mcp
 from trellis.mcp.auth import (
     caller_has_scope,
     current_clearance,
+    current_key_defaults,
     current_principal_id,
     trellis_scope,
 )
@@ -108,9 +110,14 @@ def _resolve_execute_mutation_target(
             trace = Trace.model_validate(args.get("trace"))
         except ValidationError:
             return None, None, args
-        # Recording only: the domain resolution lands in metadata and
-        # ``context.domain`` is stored as sent.
-        trace, _ = stamp_domain_resolution(_get_registry(), _stamp_trace_project(trace))
+        # A key's default domain fills an omitted ``context.domain`` (a domain
+        # the trace set is kept), then the resolution is recorded in metadata,
+        # so the stamp sees the filled value. The stamp itself does not
+        # rewrite ``context.domain``; only the fill can.
+        trace = apply_key_default_domain(
+            _stamp_trace_project(trace), current_key_defaults()
+        )
+        trace, _ = stamp_domain_resolution(_get_registry(), trace)
         stamped = {**args, "trace": trace}
         return trace.trace_id, "trace", stamped
     if op in (Operation.PRECEDENT_DEMOTE, Operation.PRECEDENT_REINSTATE):

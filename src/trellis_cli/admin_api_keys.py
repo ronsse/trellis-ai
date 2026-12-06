@@ -1,4 +1,4 @@
-"""``trellis admin api-keys create`` / ``list`` / ``revoke``.
+"""``trellis admin api-keys create`` / ``list`` / ``revoke`` / ``set-defaults``.
 
 Operator surface for the scoped REST credentials introduced by
 roadmap item E.5 (issue #191):
@@ -11,13 +11,17 @@ roadmap item E.5 (issue #191):
   state for every key. The secret hash is never printed.
 * ``revoke`` — close a live key. Unknown or already-revoked key ids
   exit non-zero (loud), per the POC loud-on-misuse directive.
+* ``set-defaults`` — set (``--domain``) or ``--clear`` a live key's default
+  domain, filled into a trace the key writes without ``context.domain``. A
+  governed ``api_key.update``. Reads never use it (decision-ledger D-6).
 
 Exit codes follow :mod:`trellis_cli.exit_codes`:
 
 * :data:`EXIT_OK` (0) — success.
 * :data:`EXIT_VALIDATION` (2) — unknown scope on ``create``, or ``external``
-  beside anything but ``read``; unknown
-  or already-revoked key id on ``revoke``. Operator input problem.
+  beside anything but ``read``; an invalid default domain; unknown
+  or already-revoked key id on ``revoke`` or ``set-defaults``. Operator input
+  problem.
 * :data:`EXIT_STORE` (5) — backend failure during read/write, or a
   ``policies.json`` that will not load (Stage 2 fails closed, so ``create`` and
   ``revoke`` refuse until that file is fixed; the message names it).
@@ -39,6 +43,7 @@ from rich.table import Table
 from trellis.auth import (
     SCOPE_EXTERNAL,
     SHOWN_ONCE_WARNING,
+    build_key_defaults,
     public_listing_row,
 )
 from trellis.core.error_sanitize import sanitize_error_message
@@ -48,7 +53,11 @@ from trellis.mutate import (
     CommandStatus,
     build_api_keys_executor,
 )
-from trellis.mutate.api_key_commands import build_mint_command, build_revoke_command
+from trellis.mutate.api_key_commands import (
+    build_mint_command,
+    build_revoke_command,
+    build_update_command,
+)
 from trellis_cli.exit_codes import (
     EXIT_OK,
     EXIT_STORE,
@@ -134,6 +143,31 @@ def _render_refusal(result: CommandResult, key_id: str, output_format: str) -> N
         console.print(f"[red]{escape(message)}[/red]", soft_wrap=True)
 
 
+def _render_validation_error(message: str, output_format: str) -> None:
+    """Print an operator-input problem (the caller raises ``EXIT_VALIDATION``)."""
+    if output_format == "json":
+        print(
+            json.dumps(
+                {
+                    "error": "validation_error",
+                    "message": sanitize_error_message(message),
+                }
+            )
+        )
+    else:
+        console.print(f"[red]{escape(message)}[/red]", soft_wrap=True)
+
+
+def _defaults_lines(defaults: dict[str, str] | None) -> list[str]:
+    """Text lines naming a defaults block, empty when there is none."""
+    if not defaults:
+        return []
+    return [
+        f"  default {field}: {escape(_printable(value))}"
+        for field, value in defaults.items()
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Command bodies (programmatic entry points, pulled out for testability)
 # ---------------------------------------------------------------------------
@@ -144,24 +178,16 @@ def create_api_key_command(
     name: str,
     scopes: str,
     output_format: str,
+    default_domain: str | None = None,
 ) -> None:
     """CLI body for ``api-keys create``."""
     try:
+        defaults = build_key_defaults(domain=default_domain)
         token, record, command = build_mint_command(
-            name, scopes, requested_by=_CLI_ACTOR
+            name, scopes, requested_by=_CLI_ACTOR, defaults=defaults
         )
     except ValueError as exc:
-        if output_format == "json":
-            print(
-                json.dumps(
-                    {
-                        "error": "validation_error",
-                        "message": sanitize_error_message(str(exc)),
-                    }
-                )
-            )
-        else:
-            console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
+        _render_validation_error(str(exc), output_format)
         raise typer.Exit(code=EXIT_VALIDATION) from exc
 
     try:
@@ -191,6 +217,8 @@ def create_api_key_command(
             f"({escape(_printable(record.name))})"
         )
         console.print(f"  scopes: {', '.join(record.scopes)}")
+        for line in _defaults_lines(public_listing_row(record).get("defaults")):
+            console.print(line, soft_wrap=True)
         if SCOPE_EXTERNAL in record.scopes:
             console.print(
                 "  [dim]external: reads only documents someone labelled public; "
@@ -226,6 +254,7 @@ def list_api_keys_command(*, output_format: str) -> None:
         table.add_column("scopes")
         table.add_column("created_at")
         table.add_column("revoked")
+        table.add_column("defaults")
         for row in rows:
             table.add_row(
                 escape(_printable(row["key_id"])),
@@ -233,6 +262,13 @@ def list_api_keys_command(*, output_format: str) -> None:
                 ",".join(row["scopes"]),
                 row["created_at"],
                 "yes" if row["revoked"] else "no",
+                escape(
+                    _printable(
+                        ", ".join(
+                            f"{k}={v}" for k, v in row.get("defaults", {}).items()
+                        )
+                    )
+                ),
             )
         console.print(table)
     raise typer.Exit(code=EXIT_OK)
@@ -255,6 +291,67 @@ def revoke_api_key_command(*, key_id: str, output_format: str) -> None:
         print(json.dumps({"status": "revoked", "key_id": key_id, **_warnings(result)}))
     else:
         console.print(f"[green]Revoked API key {escape(key_id)}.[/green]")
+        _print_warnings(result, output_format)
+    raise typer.Exit(code=EXIT_OK)
+
+
+def set_defaults_command(
+    *,
+    key_id: str,
+    domain: str | None,
+    clear: bool,
+    output_format: str,
+) -> None:
+    """CLI body for ``api-keys set-defaults``.
+
+    The block is replaced, not merged, so the command line is the whole truth
+    about the key's defaults afterwards.
+    """
+    try:
+        defaults = build_key_defaults(domain=domain)
+        if clear and defaults is not None:
+            msg = "--clear cannot be combined with --domain; pass one or the other"
+            raise ValueError(msg)  # noqa: TRY301
+        if not clear and defaults is None:
+            msg = "Nothing to set. Pass --domain, or --clear to remove the default."
+            raise ValueError(msg)  # noqa: TRY301
+    except ValueError as exc:
+        _render_validation_error(str(exc), output_format)
+        raise typer.Exit(code=EXIT_VALIDATION) from exc
+
+    try:
+        result = _execute(
+            build_update_command(key_id, defaults=defaults, requested_by=_CLI_ACTOR)
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        raise _store_error(exc, output_format) from exc
+    if result.status != CommandStatus.SUCCESS:
+        _render_refusal(result, key_id, output_format)
+        raise typer.Exit(code=refusal_exit_code(result))
+
+    shown = defaults.model_dump(exclude_none=True) if defaults is not None else {}
+    if output_format == "json":
+        print(
+            json.dumps(
+                {
+                    "status": "updated",
+                    "key_id": key_id,
+                    "defaults": shown or None,
+                    **_warnings(result),
+                }
+            )
+        )
+    else:
+        if shown:
+            console.print(f"[green]Set defaults on API key {escape(key_id)}.[/green]")
+            for line in _defaults_lines(shown):
+                console.print(line, soft_wrap=True)
+        else:
+            console.print(
+                f"[green]Cleared defaults on API key {escape(key_id)}.[/green]"
+            )
         _print_warnings(result, output_format)
     raise typer.Exit(code=EXIT_OK)
 
@@ -282,6 +379,14 @@ def create(  # pragma: no cover — Typer wrapper only
             "labelled public."
         ),
     ),
+    default_domain: str | None = typer.Option(
+        None,
+        "--default-domain",
+        help=(
+            "Domain stored on a trace this key writes without context.domain. "
+            "Write side only: reads never use it."
+        ),
+    ),
     output_format: str = typer.Option(
         "text",
         "--format",
@@ -289,7 +394,12 @@ def create(  # pragma: no cover — Typer wrapper only
     ),
 ) -> None:
     """Mint a new scoped API key. The token is printed exactly once."""
-    create_api_key_command(name=name, scopes=scopes, output_format=output_format)
+    create_api_key_command(
+        name=name,
+        scopes=scopes,
+        output_format=output_format,
+        default_domain=default_domain,
+    )
 
 
 @api_keys_app.command("list")
@@ -320,6 +430,29 @@ def revoke(  # pragma: no cover — Typer wrapper only
     revoke_api_key_command(key_id=key_id, output_format=output_format)
 
 
+@api_keys_app.command("set-defaults")
+def set_defaults(  # pragma: no cover — Typer wrapper only
+    key_id: str = typer.Argument(
+        ..., help="The key_id to update (see 'api-keys list')."
+    ),
+    domain: str | None = typer.Option(
+        None,
+        "--domain",
+        help="Domain stored on a trace this key writes without context.domain.",
+    ),
+    clear: bool = typer.Option(False, "--clear", help="Remove the key's defaults."),
+    output_format: str = typer.Option(
+        "text",
+        "--format",
+        help="Output format: text or json.",
+    ),
+) -> None:
+    """Set or clear a live key's default domain (write side only)."""
+    set_defaults_command(
+        key_id=key_id, domain=domain, clear=clear, output_format=output_format
+    )
+
+
 def register(admin_app: typer.Typer) -> None:
     """Mount the ``api-keys`` sub-app onto the ``admin`` Typer app.
 
@@ -334,4 +467,5 @@ __all__ = [
     "list_api_keys_command",
     "register",
     "revoke_api_key_command",
+    "set_defaults_command",
 ]

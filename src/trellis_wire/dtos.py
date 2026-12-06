@@ -841,6 +841,28 @@ class RuntimeResponse(WireModel):
 # -- Settings (PR 3, governed settings write) --
 
 
+class ApiKeyDefaultsBody(WireRequestModel):
+    """A key's defaults: filled into a write that omits the field.
+
+    One field, ``domain``: stored on a trace the key writes without a
+    ``context.domain`` (a value the trace sets wins). Write side only; no read
+    route uses it. Omitted or ``null``, the key sets no default.
+    """
+
+    domain: str | None = None
+
+
+class ApiKeySetDefaultsRequest(WireRequestModel):
+    """Body for ``PUT /api/v1/api-keys/{key_id}/defaults``.
+
+    Replaces the whole block; ``{"defaults": null}``, ``{"defaults":
+    {"domain": null}}`` or the empty object ``{}`` removes it. A request with
+    no body at all is 422.
+    """
+
+    defaults: ApiKeyDefaultsBody | None = None
+
+
 class ApiKeyMintRequest(WireRequestModel):
     """Body for ``POST /api/v1/api-keys``.
 
@@ -851,6 +873,8 @@ class ApiKeyMintRequest(WireRequestModel):
 
     name: str
     scopes: str | list[str]
+    #: Optional per-key defaults (see :class:`ApiKeyDefaultsBody`).
+    defaults: ApiKeyDefaultsBody | None = None
 
 
 class SettingUpdateRequest(WireRequestModel):

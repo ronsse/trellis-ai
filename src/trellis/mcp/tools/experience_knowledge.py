@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any, NoReturn, TypeVar
 
 from trellis.auth import SCOPE_INGEST
+from trellis.auth.trace_defaults import apply_key_default_domain
 from trellis.core.error_sanitize import (
     describe_validation_error,
     sanitize_error_message,
@@ -22,7 +23,7 @@ from trellis.extract.trace_ingest_hook import (
 )
 from trellis.mcp import supersession as _supersession
 from trellis.mcp.app import mcp
-from trellis.mcp.auth import current_clearance, trellis_scope
+from trellis.mcp.auth import current_clearance, current_key_defaults, trellis_scope
 from trellis.mcp.boundary import (
     _raise_invalid_params,
     _raise_mutation_failed,
@@ -171,9 +172,12 @@ def save_experience(trace_json: str) -> str:
 
     # Stamped before ingest: a stored trace is immutable.
     trace = _stamp_trace_project(trace)
+    # A key's default domain fills an omitted ``context.domain``; a domain
+    # the trace set is kept.
+    trace = apply_key_default_domain(trace, current_key_defaults())
     registry = _get_registry()
-    # Recording only: how the domain resolves lands in metadata, and
-    # ``context.domain`` is stored exactly as sent.
+    # Recording only: how the domain resolves lands in metadata, and the
+    # stamp leaves ``context.domain`` as it stands after the fill above.
     trace, domain_resolution = stamp_domain_resolution(registry, trace)
     executor = build_curate_executor(registry, clearance=current_clearance())
     # Read before the write: the handler answers a stored trace_id as a

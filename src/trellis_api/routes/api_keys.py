@@ -1,4 +1,4 @@
-"""API-key management routes: list, mint and revoke.
+"""API-key management routes: list, mint, revoke and set defaults.
 
 Mounted with the admin scope only (see ``trellis_api/app.py``), so an
 ``external`` key, which satisfies ``read`` and nothing else, is refused on
@@ -11,6 +11,11 @@ alike and each write emits an ``api_key.minted`` / ``api_key.revoked`` event.
 The token is generated outside the pipeline: only the hashed record enters a
 command, so no event or result can carry the secret. The full token appears
 in the mint response and nowhere else; the list never returns a hash.
+
+``PUT /api-keys/{key_id}/defaults`` sets or clears a live key's defaults block
+(``Operation.API_KEY_UPDATE``, event ``api_key.updated``). Its one field,
+``domain``, is filled into a trace the key writes without ``context.domain``;
+no read route uses it (decision-ledger D-6).
 
 A stored key cannot revoke itself. That is the whole last-admin guard: the shared
 secret has no key id, so it can revoke the only stored admin, and the CLI can
@@ -34,7 +39,7 @@ rather than an error, because a mint's token is for a key that now exists.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -43,17 +48,29 @@ from trellis.auth import (
     KEY_PRESETS,
     SCOPE_ADMIN,
     SHOWN_ONCE_WARNING,
+    build_key_defaults,
     public_listing_row,
     scopes_satisfy,
 )
 from trellis.core.error_sanitize import sanitize_error_message
 from trellis.mutate import CommandResult, CommandStatus, build_api_keys_executor
-from trellis.mutate.api_key_commands import build_mint_command, build_revoke_command
+from trellis.mutate.api_key_commands import (
+    build_mint_command,
+    build_revoke_command,
+    build_update_command,
+)
 from trellis.mutate.commands import STORE_REFUSAL_REASONS
 from trellis_api.app import get_registry
 from trellis_api.auth import AuthContext, authenticate
 from trellis_api.routes._principal import resolve_requested_by
-from trellis_wire.dtos import ApiKeyMintRequest
+from trellis_wire.dtos import (
+    ApiKeyDefaultsBody,
+    ApiKeyMintRequest,
+    ApiKeySetDefaultsRequest,
+)
+
+if TYPE_CHECKING:
+    from trellis.stores.base.api_key import ApiKeyDefaults
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -67,6 +84,18 @@ _REVOKE_STATUS = {
     "already_revoked": 409,
     "cannot_revoke_own_key": 409,
 }
+
+
+def _defaults_from_body(body: ApiKeyDefaultsBody | None) -> ApiKeyDefaults | None:
+    """The validated defaults block for a request body (400 on a bad value)."""
+    if body is None:
+        return None
+    try:
+        return build_key_defaults(domain=body.domain)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=sanitize_error_message(str(exc))
+        ) from exc
 
 
 def _actor(ctx: AuthContext) -> str:
@@ -172,6 +201,7 @@ async def mint_api_key(
 ) -> dict[str, Any]:
     """Mint a key. The full token is in this response and never again."""
     _require_identified_admin(ctx, "Minting an API key")
+    defaults = _defaults_from_body(req.defaults)
     try:
         token, record, command = build_mint_command(
             req.name,
@@ -179,6 +209,7 @@ async def mint_api_key(
             requested_by=_actor(ctx),
             actor_key_id=ctx.key_id,
             actor_key_name=ctx.name,
+            defaults=defaults,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -215,5 +246,38 @@ async def revoke_api_key(
     return {
         "status": "revoked",
         "key_id": key_id,
+        **({"warnings": list(result.warnings)} if result.warnings else {}),
+    }
+
+
+@router.put("/api-keys/{key_id}/defaults")
+async def set_api_key_defaults(
+    key_id: str,
+    req: ApiKeySetDefaultsRequest,
+    ctx: AuthContext = Depends(authenticate),  # noqa: B008 -- FastAPI DI idiom
+) -> dict[str, Any]:
+    """Replace a live key's defaults block.
+
+    ``{"defaults": null}``, ``{"defaults": {"domain": null}}`` or the empty
+    object ``{}`` clears it; a request with no body at all is 422.
+    """
+    _require_identified_admin(ctx, "Updating an API key")
+    defaults = _defaults_from_body(req.defaults)
+    command = build_update_command(
+        key_id,
+        defaults=defaults,
+        requested_by=_actor(ctx),
+        actor_key_id=ctx.key_id,
+        actor_key_name=ctx.name,
+    )
+    result = build_api_keys_executor(get_registry()).execute(command)
+    if result.status != CommandStatus.SUCCESS:
+        raise _refuse(result, _REVOKE_STATUS)
+    return {
+        "status": "updated",
+        "key_id": key_id,
+        "defaults": (
+            defaults.model_dump(exclude_none=True) if defaults is not None else None
+        ),
         **({"warnings": list(result.warnings)} if result.warnings else {}),
     }
