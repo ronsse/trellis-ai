@@ -235,6 +235,18 @@ def test_lessons_match_one_to_one_by_kind_and_every_term() -> None:
     assert match_lessons([{**hit, "trigger": "wet wood"}], [lesson]) == 0
 
 
+def test_lesson_matching_does_not_depend_on_order() -> None:
+    # The broad lesson fits both records, the narrow one only the first: a
+    # greedy pass that hands the first record to the broad lesson scores 1.
+    broad = ExpectedLesson(kind="avoid", terms=["primer"])
+    narrow = ExpectedLesson(kind="avoid", terms=["primer", "damp"])
+    damp = {"kind": "avoid", "action": "Avoid primer on damp wood"}
+    cheap = {"kind": "avoid", "action": "Avoid cheap primer"}
+    for records in ([damp, cheap], [cheap, damp]):
+        for lessons in ([broad, narrow], [narrow, broad]):
+            assert match_lessons(records, lessons) == 2
+
+
 def test_an_empty_denominator_is_none_never_zero() -> None:
     m = precedent_metrics([])
     assert m["accuracy"] == {"mean": None, "ci95": None}
@@ -338,7 +350,7 @@ def test_a_failed_call_is_counted_not_scored_and_served_as_no_lesson(
     kind: str,
     error: str | None,
 ) -> None:
-    rows = [_row("f1", "lesson"), _row("f2", "no_lesson")]
+    rows = [_row("f1", "lesson"), _row("f2", "no_lesson"), _row("f3", "no_lesson")]
     with capture_logs() as logs:
         report = run_eval(
             _write_jsonl(tmp_path / "s.jsonl", rows),
@@ -347,12 +359,15 @@ def test_a_failed_call_is_counted_not_scored_and_served_as_no_lesson(
             build_client=_builder([], **fake),
         )
     arm = report["arms"]["llm-a"]
-    assert arm["outcomes"] == {"failed": 2}
-    assert arm["failure_kinds"] == {kind: 2}
+    assert arm["outcomes"] == {"failed": 3}
+    assert arm["failure_kinds"] == {kind: 3}
     assert arm["rows_scored"] == 0
     assert arm["accuracy"]["mean"] is None
-    # Production records nothing for a failed call: right for f2 only.
-    assert arm["accuracy_as_served"] == {"mean": 0.5, "ci95": [0.0, 1.0], "rows": 2}
+    # Production records nothing for a failed call: right for f2 and f3, wrong
+    # for f1 (reading a failure as a lesson would give 1/3).
+    served = arm["accuracy_as_served"]
+    assert served["mean"] == 0.6667
+    assert served["rows"] == 3
     row = read_jsonl(tmp_path / "out/calls.jsonl")[0]
     assert row.get("error") == error
     captured = capsys.readouterr()
@@ -392,64 +407,85 @@ _EGRESS_ROWS = [
 ]
 
 
-def test_a_hosted_arm_sends_nothing_and_a_local_arm_sends_every_row(
-    tmp_path: Path,
-) -> None:
-    hosted: list[list[Any]] = []
+def test_a_local_arm_sends_every_row_whatever_its_label(tmp_path: Path) -> None:
     local: list[list[Any]] = []
-
-    def build(arm: LLMPrecedentArm) -> FakeLLM:
-        return FakeLLM(local if arm.local else hosted)
-
     with capture_logs():
         report = run_eval(
             _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS),
-            [_arm(name="llm-hosted", local=False), _arm()],
+            [_arm()],
             tmp_path / "out",
-            build_client=build,
+            build_client=_builder(local),
         )
-    assert hosted == []
     assert len(local) == 4
-    hosted_arm = report["arms"]["llm-hosted"]
-    assert hosted_arm["outcomes"] == {"withheld": 4}
-    # Above internal (and unlabelled, read restricted) the label stops the row;
-    # below it production's own local-only refusal does.
-    assert hosted_arm["egress_reasons"] == {
-        "label_above_route": 2,
-        "route_not_local": 2,
-    }
-    by_id = {
-        row["case_id"]: row["egress_reason"]
-        for row in read_jsonl(tmp_path / "out/calls.jsonl")
-        if row["arm"] == "llm-hosted"
-    }
-    assert by_id == {
-        "e1": "route_not_local",
-        "e2": "route_not_local",
-        "e3": "label_above_route",
-        "e4": "label_above_route",
-    }
     assert report["arms"]["llm-a"]["outcomes"] == {"ok": 4}
     assert report["sample"]["unlabelled"] == 1
-    assert report["common_rows"] == 0
+    assert report["common_rows"] == 4
 
 
-def test_the_label_check_runs_before_production_is_reached(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A deliberately broken gate that admits everything: the hosted arm then
-    # reaches production, whose own local-only check still sends nothing.
-    monkeypatch.setattr(pv, "may_reach_route", lambda *_a, **_k: True)
-    hosted: list[list[Any]] = []
-    with capture_logs():
-        report = run_eval(
-            _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS[2:3]),
-            [_arm(local=False)],
+def test_a_hosted_arm_is_refused_before_any_row_runs(tmp_path: Path) -> None:
+    # Production refuses a non-local route for this consumer; a hosted arm
+    # would withhold every row and leave no row common to every arm.
+    sent: list[list[Any]] = []
+    with capture_logs(), pytest.raises(EvalConfigError) as refused:
+        run_eval(
+            _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS),
+            [_arm(), _arm(name="llm-hosted", local=False)],
             tmp_path / "out",
-            build_client=_builder(hosted),
+            build_client=_builder(sent),
         )
-    assert hosted == []
-    assert report["arms"]["llm-a"]["egress_reasons"] == {"route_not_local": 1}
+    assert "'llm-hosted'" in str(refused.value)
+    assert "precedent_distill" in str(refused.value)
+    assert "non-local" in str(refused.value)
+    assert sent == []
+    assert not (tmp_path / "out").exists()
+
+
+def _sample_row(row_id: str, sensitivity: str | None) -> pv.PrecedentSample:
+    return pv.PrecedentSample.model_validate(
+        _row(row_id, "no_lesson", sensitivity=sensitivity)
+    )
+
+
+def test_the_label_check_withholds_a_row_before_production_is_reached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(*_a: Any, **_k: Any) -> None:
+        msg = "production was reached"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(pv, "distill_trace_local", refuse)
+    sent: list[list[Any]] = []
+    for sensitivity in ("confidential", None):
+        result = pv.distill_with_llm(
+            _sample_row("w1", sensitivity),
+            FakeLLM(sent),
+            arm=_arm(local=False),
+            local=False,
+            timeout=5.0,
+        )
+        assert result.outcome == "withheld"
+        assert result.columns == {"egress_reason": "label_above_route"}
+    assert sent == []
+
+
+def test_production_still_refuses_a_hosted_route_the_label_check_admits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defence in depth behind run_eval's refusal: with a deliberately broken
+    # gate that admits everything, production's own local-only check (which
+    # reads the arm's route, not the caller's word) still sends nothing.
+    monkeypatch.setattr(pv, "may_reach_route", lambda *_a, **_k: True)
+    sent: list[list[Any]] = []
+    result = pv.distill_with_llm(
+        _sample_row("w2", "confidential"),
+        FakeLLM(sent),
+        arm=_arm(local=False),
+        local=True,
+        timeout=5.0,
+    )
+    assert sent == []
+    assert result.outcome == "withheld"
+    assert result.columns == {"egress_reason": "route_not_local"}
 
 
 def test_the_route_locality_is_read_for_the_precedent_consumer() -> None:
@@ -574,6 +610,28 @@ def test_a_duplicate_sample_id_is_refused(tmp_path: Path) -> None:
 def _argv(tmp_path: Path, arms: Path, output_format: str) -> list[str]:
     sample = _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS[:1])
     return ["--sample", str(sample), "--arms", str(arms), "--format", output_format]
+
+
+@pytest.mark.parametrize("output_format", ["json", "text"])
+def test_the_command_refuses_a_hosted_arm_whatever_the_format(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    output_format: str,
+) -> None:
+    arms = tmp_path / "arms.json"
+    arms.write_text(json.dumps({"arms": [_arm_dict(name="llm-h", local=False)]}))
+    argv = _argv(tmp_path, arms, output_format)
+    with capture_logs():
+        code = pv.eval_precedent_main([*argv, "--output", str(tmp_path / "out")])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "arm 'llm-h' is not declared local" in captured.err
+    assert "precedent_distill" in captured.err
+    if output_format == "json":
+        payload = json.loads(captured.out)
+        assert payload["status"] == "error"
+        assert "llm-h" in payload["error"]
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("output_format", ["json", "text"])

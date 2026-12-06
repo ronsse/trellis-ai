@@ -59,9 +59,11 @@ the reason, and never reaches a model.
 route, the route local only when the arm says ``local: true``, read through
 :meth:`~trellis.llm.egress.EgressGate.for_route`. A row with no label is judged
 ``restricted``. Production then refuses any route not declared local for this
-consumer, whatever the label (``RouteNotLocalError``), before any call; such a
-row is ``withheld`` with ``egress_reason`` ``route_not_local``. A hosted arm
-therefore sends nothing: this stage compares local models.
+consumer, whatever the label (``RouteNotLocalError``), before any call, and
+its worker stops on that refusal. So does this stage: an arm not declared
+``local: true`` is refused before any row runs, since it would withhold every
+row and leave none common to every arm. The ``RouteNotLocalError`` catch stays
+as a second line (a row would read ``withheld``, ``route_not_local``).
 
 Output, in a directory refused inside a git work tree: ``calls.jsonl`` (one
 row per arm and sample row, with the records' text) and ``summary-<arm>.json``.
@@ -413,16 +415,29 @@ def _matches(record: Mapping[str, Any], lesson: ExpectedLesson) -> bool:
 def match_lessons(
     records: Sequence[Mapping[str, Any]], lessons: Sequence[ExpectedLesson]
 ) -> int:
-    """How many expected lessons a distinct record matches, one to one, in order."""
-    used: set[int] = set()
-    matched = 0
-    for lesson in lessons:
-        for index, record in enumerate(records):
-            if index not in used and _matches(record, lesson):
-                used.add(index)
-                matched += 1
-                break
-    return matched
+    """The most expected lessons distinct records can match, one record to one lesson.
+
+    A maximum bipartite matching (augmenting paths), so the count does not
+    depend on the order of the records or the lessons: a record that fits two
+    lessons is given to the one no other record can take.
+    """
+    edges = [
+        [index for index, record in enumerate(records) if _matches(record, lesson)]
+        for lesson in lessons
+    ]
+    owner: dict[int, int] = {}  # record index -> lesson index
+
+    def assign(lesson: int, seen: set[int]) -> bool:
+        for index in edges[lesson]:
+            if index in seen:
+                continue
+            seen.add(index)
+            if index not in owner or assign(owner[index], seen):
+                owner[index] = lesson
+                return True
+        return False
+
+    return sum(1 for lesson in range(len(lessons)) if assign(lesson, set()))
 
 
 #: One scored row: (expected, recorded verdict, model verdict, records, lessons).
@@ -612,6 +627,15 @@ def run_eval(
     """
     sample = load_sample(sample_path)
     locality = {arm.name: arm_route_is_local(arm) for arm in arms}
+    hosted = [name for name, local in locality.items() if not local]
+    if hosted:
+        # Production stops the same way (the worker's EXIT_POLICY): a hosted
+        # arm would withhold every row and leave no row common to every arm.
+        msg = (
+            f"arm {hosted[0]!r} is not declared local: the precedent_distill "
+            "consumer refuses non-local routes, so this stage runs local arms only"
+        )
+        raise EvalConfigError(msg)
     stage = EvalStage(
         name="precedent",
         builder=PrecedentSamples(sample),

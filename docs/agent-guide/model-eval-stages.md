@@ -229,19 +229,22 @@ which direction. Its primary figure is verdict agreement as production
 records it (a lesson only when a record survives the drops), with
 `false_lesson`, a noise candidate, and `missed_lesson` as the costly errors;
 where a row lists expected lessons it also matches records to them by kind and
-terms. Its sender is rostered in the LLM egress rule (`_EVAL_PRECEDENT`): the
+terms, as a maximum one-to-one matching, so the count does not depend on
+order. Its sender is rostered in the LLM egress rule (`_EVAL_PRECEDENT`): the
 entry asks `may_reach_route` itself, an unlabelled trace read as
 `restricted`, and is named under both `_ask_local` and the extraction
-wrapper. Production then refuses any route not declared local, so a hosted
-arm sends nothing and its rows read `withheld` (`route_not_local`).
+wrapper. Production refuses any route not declared local for this consumer,
+and its worker stops on that refusal; the stage refuses an arm without
+`local: true` the same way, before any row runs, since it would withhold
+every row and leave none common to every arm.
 
 ## Not in the contract yet
 
 A stage-level labels file is still each stage's own (the judge's `--gold`,
 the embeddings stage's queries file, the tag and extraction stages'
-`expected` blocks, the reconcile stage's `expected` verdict, the precedent stage's `expected`
-verdict and lessons); the
-harness passes `labels` through to the scorer and reads nothing in it. A corpus step's outputs are not
+`expected` blocks, the reconcile stage's `expected` verdict, the precedent
+stage's `expected` verdict and lessons); the harness passes `labels` through
+to the scorer and reads nothing in it. A corpus step's outputs are not
 fingerprinted by the harness: a stage that writes them must keep them
 consistent with its calls file, as the embeddings stage does by writing a
 batch's vectors before its row.
