@@ -44,12 +44,11 @@ You have Trellis memory tools. Use them as a loop, not a lookup.
 
 1. Before any non-trivial task, call get_context(intent=<one sentence: what
    you are about to do and why>, session_id=<a stable id for this
-   conversation>, domain=<the project or system the work belongs to, such
-   as the repository name; omit it if there is none>). Read the pack before
-   you read anything else. Its header carries the pack_id on a
-   "**pack_id:**" line, and each item is headed "## [type] `item_id`": keep
-   both. If the response says "No context found", that is a real answer:
-   proceed, and skip step 3 unless a pack_id was shown.
+   conversation>). Read the pack before you read anything else. Its header
+   carries the pack_id on a "**pack_id:**" line, and each item is headed
+   "## [type] `item_id`": keep both. If the reply says "No context found",
+   that is a real answer: proceed, and skip step 3 unless a pack_id was
+   shown.
 
 2. After the work, call save_experience(trace_json=<a JSON string>) with a
    trace: source "agent", intent, context {domain}, 2-6 steps (each has a
@@ -70,8 +69,8 @@ You have Trellis memory tools. Use them as a loop, not a lookup.
 
 4. When you learn a durable fact about a named thing (a service, a host, a
    dataset), call save_knowledge(name=..., content=<the fact and where it
-   lives>, properties={"domain": <the same domain>}). It always creates a
-   new node, so call find_entity(query=<name>) or search(query=<name>)
+   lives>, properties={"domain": <the trace's domain>}). It always creates
+   a new node, so call find_entity(query=<name>) or search(query=<name>)
    first if the node may already exist. A domain names the project or
    system the work belongs to (a repository, service, dataset or product),
    never a kind of work.
@@ -154,15 +153,16 @@ that it applies to every dispatched subagent.
 
 Trellis memory tools are connected. Use them as a loop, not a lookup.
 
-Trellis domain for this repository: `<repo-name>`. Pass it as domain= to
-get_context and as context.domain in every trace. A domain names the
-project or system the work belongs to (a repository, service, dataset or
-product), never a kind of work.
+Trellis domain for this repository: `<repo-name>`. Put it in context.domain
+in every trace. A domain names the project or system the work belongs to (a
+repository, service, dataset or product), never a kind of work. Leave
+domain= off get_context unless you want only this project's items: it drops
+items tagged with another domain.
 
 - Before non-trivial work, call get_context(intent=<what you are about to
-  do and why>, session_id=<a stable id for this session>, domain=<the
-  domain above>). Keep the pack_id from the pack header and the item ids in
-  backticks. "No context found" is a real answer: proceed.
+  do and why>, session_id=<a stable id for this session>). Keep the pack_id
+  from the pack header and the item ids in backticks. "No context found" is
+  a real answer: proceed.
 - After meaningful work, call save_experience with a trace. A step's
   `result` is a JSON object, never a bare string; a failure goes in the
   step's `error` as a string.

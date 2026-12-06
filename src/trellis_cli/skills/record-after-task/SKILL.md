@@ -1,7 +1,7 @@
 ---
 name: record-after-task
 description: Save a Trellis trace after meaningful work — a fix, feature, refactor, instructive failure, or non-obvious discovery — so future agents inherit it. Skip trivial edits and conversational turns.
-version: 1.2.0
+version: 1.3.0
 ---
 
 # Record After Task
@@ -107,7 +107,7 @@ The rest of the trace:
 - **`context.domain`**, always: untagged traces are nearly invisible to
   retrieval. It names the project or system the work belongs to (the
   repository, service, dataset or product name, here the `acme/payments`
-  repo), never a kind of work, and matches the `domain=` you retrieved with.
+  repo), never a kind of work.
 
 ## 2. Grade the packs you were served
 

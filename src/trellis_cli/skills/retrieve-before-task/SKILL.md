@@ -1,7 +1,7 @@
 ---
 name: retrieve-before-task
 description: Pull prior traces and precedents from Trellis before non-trivial work, again after a pivot or compaction, and in every dispatched subagent. Skip greetings and trivial edits.
-version: 1.2.0
+version: 1.3.0
 ---
 
 # Retrieve Before Task
@@ -27,7 +27,7 @@ Trellis holds what earlier agents learned. Ask it before re-deriving anything.
 get_context(
   intent="<one sentence: what you are about to do>",
   session_id="<one string, reused for every call this session>",
-  domain="<project>",   # optional, see below
+  # domain="<project>",  optional; narrows the pack, see below
 )
 ```
 
@@ -39,10 +39,11 @@ get_context(
   compaction: the items are gone from your window, but the server still counts
   them as served, so without it the pack comes back thin.
 - **`domain=`** names the project or system the work belongs to: the
-  repository, service, dataset or product name, never a kind of work. An agent
-  with a fixed job passes the same value on every call; leave it off when the
-  task belongs to no one project. Scoping is default-pass: an item carrying no
-  domain is never excluded, only an explicit mismatch is.
+  repository, service, dataset or product name, never a kind of work. It
+  narrows the pack: an item carrying no domain still passes, but one tagged
+  with a different domain is dropped. Leave it off by default so other
+  projects' lessons can reach you; pass it only when you want this project's
+  items alone, and drop it again at a pivot to another system.
 - **`index=True`** returns one line per item (id, type, title, read cost)
   instead of excerpts, so the same budget surveys many more items. Fetch the
   bodies you pick with `get_items(item_ids=[...], pack_id="<that pack>")`.
@@ -71,7 +72,7 @@ User: "Add rate limiting to the orders API."
 
 ```
 get_context(intent="add rate limiting to the orders API",
-            session_id="orders-rate-limit-2026-04-02", domain="orders-api")
+            session_id="orders-rate-limit-2026-04-02")
 ```
 
 Read the pack, name the prior art you are building on by item id, and plan

@@ -78,10 +78,10 @@ MCP_INSTRUCTION_PARAGRAPHS: tuple[str, ...] = (
     (
         "1. BEFORE non-trivial work, call `get_context(intent=...)`. Prior "
         "traces and precedents are cheap; re-deriving them is not. Pass "
-        "`session_id` to dedup across calls in one conversation. Pass "
-        "`domain=` the project or system the work belongs to (a repo or "
-        "service, not a kind of work); it is default-pass: memories without "
-        "one still pass. "
+        "`session_id` to dedup across calls in one conversation. `domain=` "
+        "(a project or system, not a kind of work) is default-pass for "
+        "memories with none but drops other domains', so omit it to search "
+        "across projects. "
         "The pack header carries "
         "its `pack_id`, and each item's id is in backticks. An empty pack is a "
         "real answer: it means greenfield, so say so; a `**Withheld:**` line, "
@@ -151,13 +151,11 @@ def system_prompt() -> str:
         _wrap(
             "Before any non-trivial task, call get_context(intent=<one "
             "sentence: what you are about to do and why>, "
-            "session_id=<a stable id for this conversation>, "
-            "domain=<the project or system the work belongs to, such as the "
-            "repository name; omit it if there is none>). Read the pack before "
-            "you read "
-            'anything else. Its header carries the pack_id on a "**pack_id:**" '
+            "session_id=<a stable id for this conversation>). Read the pack "
+            "before you read anything else. "
+            'Its header carries the pack_id on a "**pack_id:**" '
             'line, and each item is headed "## [type] `item_id`": keep both. '
-            'If the response says "No context found", that is a real answer: '
+            'If the reply says "No context found", that is a real answer: '
             "proceed, and skip step 3 unless a pack_id was shown.",
             marker="1. ",
         ),
@@ -178,7 +176,7 @@ def system_prompt() -> str:
         _wrap(
             "When you learn a durable fact about a named thing (a service, a "
             "host, a dataset), call save_knowledge(name=..., content=<the "
-            'fact and where it lives>, properties={"domain": <the same '
+            'fact and where it lives>, properties={"domain": <the trace\'s '
             "domain>}). It always creates a new node, so call "
             "find_entity(query=<name>) or search(query=<name>) first if the "
             "node may already exist. "
@@ -198,8 +196,7 @@ def claude_md_section() -> str:
     bullets = (
         (
             "Before non-trivial work, call get_context(intent=<what you are "
-            "about to do and why>, session_id=<a stable id for this session>, "
-            "domain=<the domain above>). "
+            "about to do and why>, session_id=<a stable id for this session>). "
             "Keep the pack_id from the pack header and the item ids in "
             'backticks. "No context found" is a real answer: proceed.'
         ),
@@ -226,9 +223,11 @@ def claude_md_section() -> str:
         "Trellis memory tools are connected. Use them as a loop, not a "
         "lookup.\n\n"
         + _wrap(
-            "Trellis domain for this repository: `<repo-name>`. Pass it as "
-            "domain= to get_context and as context.domain in every trace. "
+            "Trellis domain for this repository: `<repo-name>`. Put it in "
+            "context.domain in every trace. "
             + DOMAIN_MEANING
+            + " Leave domain= off get_context unless you want only this "
+            "project's items: it drops items tagged with another domain."
         )
         + "\n\n"
         + body

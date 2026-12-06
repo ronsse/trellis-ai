@@ -18,7 +18,7 @@
       }
      ],
      "default": null,
-     "description": "Optional domain scope: the project or system the work\nbelongs to (a repository, service, dataset or product name), not\na kind of work; pass the same value on every call. Scoped\nwith default-pass semantics — a memory that carries no domain is\nnever hard-excluded; only an explicit mismatch is dropped."
+     "description": "Optional domain scope: the project or system the work\nbelongs to (a repository, service, dataset or product name), not\na kind of work. Scoped with default-pass semantics — a memory\nthat carries no domain is never hard-excluded, but one tagged\nwith a different domain is dropped, so omit it to search across\nprojects."
     },
     "max_tokens": {
      "anyOf": [

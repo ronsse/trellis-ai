@@ -621,9 +621,10 @@ def get_context(
         intent: What you're trying to do or learn about.
         domain: Optional domain scope: the project or system the work
             belongs to (a repository, service, dataset or product name), not
-            a kind of work; pass the same value on every call. Scoped
-            with default-pass semantics — a memory that carries no domain is
-            never hard-excluded; only an explicit mismatch is dropped.
+            a kind of work. Scoped with default-pass semantics — a memory
+            that carries no domain is never hard-excluded, but one tagged
+            with a different domain is dropped, so omit it to search across
+            projects.
         max_tokens: Maximum response size in tokens. Leave unset to use the
             deployment's configured default (2000 unless an operator has
             overridden it via settings).
