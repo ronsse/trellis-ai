@@ -9,9 +9,12 @@ first stage built on it, and the embeddings recall stage
 [operations.md](operations.md#trellis-session-capture-eval-embeddings)) is the
 second, the tag-agreement stage (`trellis-session-capture eval-tags`, see
 [operations.md](operations.md#trellis-session-capture-eval-tags)) is the
-third, and the extraction stage (`trellis-session-capture eval-extraction`,
+third, the extraction stage (`trellis-session-capture eval-extraction`,
 see [operations.md](operations.md#trellis-session-capture-eval-extraction))
-is the fourth. This page is what a stage supplies.
+is the fourth, and the reconcile stage (`trellis-session-capture
+eval-reconcile`, see
+[operations.md](operations.md#trellis-session-capture-eval-reconcile)) is the
+fifth. This page is what a stage supplies.
 
 The package lives in `trellis_workers`, not in `trellis` core, because a
 stage's adapter imports the worker code it evaluates (the capture judge
@@ -185,11 +188,31 @@ arm and the field (`the environment variable named by api_key_env of arm …`),
 never the variable's name: a key typed into an arm file must not reach stdout,
 stderr or a JSON error.
 
+`trellis_workers.model_eval.reconcile` (`eval-reconcile`) reuses the
+extraction stage's arm, arm loader, route, client build and client wrapper on
+the reconcile consumer (`LLMConsumer.RECONCILE`). Its runner calls
+production's `judge_reconcile` as `save_memory` does, with the arm's client,
+the row's `new` text, a `ReconcileCandidate` built from the row's `candidate`
+text and `similarity`, the run's timeout and the arm's model id; the prompt
+and the parser are production's, unchanged. `judge_reconcile` reads no store
+and emits no event (the reconcile events belong to its callers), so nothing
+else is stubbed. The client wrapper is built with no timeout of its own
+(`GuardedClient(client, timeout=None)`), so `judge_reconcile`'s own timeout
+still reports a `timeout` fallback apart from a `model_error` one, and an
+exception reaches the judge's log as its class name only. A fallback is
+counted by reason and not scored; `accuracy_as_served` reads it as the ADD
+production stores. Its sender is rostered in the LLM egress rule
+(`_EVAL_RECONCILE`): the entry asks `may_reach_route` itself, with an
+unlabelled pair read as `restricted`, before the judge is called, and the
+extraction wrapper's roster entry names it as a second caller. A row carries
+one `sensitivity` for the pair, where production asks the predicate of both
+texts' labels.
+
 ## Not in the contract yet
 
 A stage-level labels file is still each stage's own (the judge's `--gold`,
 the embeddings stage's queries file, the tag and extraction stages'
-`expected` blocks); the
+`expected` blocks, the reconcile stage's `expected` verdict); the
 harness passes `labels` through to the scorer and reads nothing in it. A corpus step's outputs are not
 fingerprinted by the harness: a stage that writes them must keep them
 consistent with its calls file, as the embeddings stage does by writing a

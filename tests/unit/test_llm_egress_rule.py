@@ -167,6 +167,11 @@ _EVAL_EXTRACTION = Entry(
     "trellis_workers/model_eval/extraction.py", "extract_with_llm", via="may_send"
 )
 
+# The offline reconcile eval: ``judge_with_llm`` asks the predicate itself (an
+# unlabelled pair read as ``restricted``) before it hands the pair to
+# ``judge_reconcile``, whose client the extraction eval's guard wraps.
+_EVAL_RECONCILE = Entry("trellis_workers/model_eval/reconcile.py", "judge_with_llm")
+
 # The local precedent senders ask ``_egress_skip``, which asks the predicate of
 # each stored document a trace or candidate names, before ``_ask_local`` sends anything.
 _DISTILL_LOCAL = Entry(
@@ -196,6 +201,7 @@ _GATED: dict[tuple[str, str], tuple[Entry, ...]] = {
         _SERVER_RECONCILE,
         _CAPTURE_RECONCILE,
         _REJUDGE_WITHHELD,
+        _EVAL_RECONCILE,
     ),
     ("trellis_workers/session_capture/distill.py", "distill_session"): (
         _CAPTURE_DISTILL,
@@ -206,8 +212,12 @@ _GATED: dict[tuple[str, str], tuple[Entry, ...]] = {
     # only through the classifier ``classify_with_llm`` builds.
     ("trellis_workers/model_eval/tags.py", "generate"): (_EVAL_TAGS,),
     # The extraction eval's client guard forwards what ``LLMExtractor.extract``
-    # built; it is reached only through the extractor ``extract_with_llm`` builds.
-    ("trellis_workers/model_eval/extraction.py", "generate"): (_EVAL_EXTRACTION,),
+    # built, or what ``judge_reconcile`` sends for the reconcile eval; it is
+    # reached only through ``extract_with_llm`` and ``judge_with_llm``.
+    ("trellis_workers/model_eval/extraction.py", "generate"): (
+        _EVAL_EXTRACTION,
+        _EVAL_RECONCILE,
+    ),
     ("trellis/learning/pack_judge.py", "_ask_judge"): (_PACK_JUDGE,),
     ("trellis/learning/precedent_local.py", "_ask_local"): (
         _DISTILL_LOCAL,
@@ -260,16 +270,17 @@ _SENDER_FLOOR = 7
 #: Hand-read: two extraction sites, enrich batch, shadow item, three reconcile
 #: (the write path, the capture pass, the re-judge sweep), the miner's plan, the
 #: capture distillation, the offline judge eval, the pack judge, the local
-#: precedent distil and merge, the offline tag eval, the offline extraction eval
-#: (15 in the roster).
+#: precedent distil and merge, the offline tag eval, the offline extraction eval,
+#: the offline reconcile eval (16 in the roster).
 _ENTRY_FLOOR = 12
-#: Hand-read: judge_reconcile x3, run_memory_extraction x2,
+#: Hand-read: judge_reconcile x4 (the offline reconcile eval is the fourth),
+#: run_memory_extraction x2,
 #: EnrichmentService x3 (the CLI builder, batch enrichment, the tag eval's
 #: ``RecordingEnrichmentService`` subclass), build_llm_facet_classifier x1,
 #: LLMExtractor x1, LLMFacetClassifier x2 (the CLI builder, the offline tag
 #: eval), distill_session x2 (the sweep, the offline judge eval),
 #: ``_ask_llm`` x1 (in ``PrecedentMiner.mine``), ``_ask_judge`` x1 (in
-#: ``judge_window``), ``_ask_local`` x2 (distil and merge): 18 in the tree.
+#: ``judge_window``), ``_ask_local`` x2 (distil and merge): 19 in the tree.
 _SINK_CALL_FLOOR = 15
 #: Hand-read: ``trellis worker mine-precedents`` builds the only ``PrecedentMiner``.
 _MINER_CONSTRUCTION_FLOOR = 1
