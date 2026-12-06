@@ -627,7 +627,7 @@ class TestSaveExperience:
     ) -> None:
         monkeypatch.setenv("TRELLIS_ENABLE_TRACE_EXTRACTION", "1")
         result = save_experience(json.dumps(self._rich_trace()))
-        trace_id = result.split("Trace saved:")[1].strip()
+        trace_id = result.split("Trace saved: ", 1)[1].split(" ")[0]
 
         graph = temp_registry.knowledge.graph_store
         assert graph.count_nodes() > 0
