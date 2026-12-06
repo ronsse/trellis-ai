@@ -33,7 +33,8 @@ from typing import Any, Literal
 #: How a raw domain resolved. ``empty``: nothing but whitespace or
 #: separators. ``exact``: the raw value is a known name as sent.
 #: ``normalised``: its normalised spelling matches a known name. ``alias``:
-#: its normalised spelling is an approved alias. ``new``: none of those;
+#: the raw value exactly, or its normalised spelling, is an approved alias
+#: key. ``new``: none of those;
 #: ``resolved`` is the normalised spelling.
 DomainResolutionHow = Literal["empty", "exact", "normalised", "alias", "new"]
 
@@ -127,8 +128,9 @@ def _suggest(form: str, by_form: Mapping[str, str]) -> tuple[str, ...]:
     scored: list[tuple[float, str]] = []
     for known_form, name in by_form.items():
         score = difflib.SequenceMatcher(None, form, known_form).ratio()
-        # A prefix/suffix relation (``ledger`` vs ``ledger-ai``) always
-        # qualifies, however short the shared part; it still ranks by ratio.
+        # A prefix/suffix relation (``ledger`` vs ``ledger-ai``) qualifies
+        # below the cutoff when the shorter name is at least
+        # MIN_AFFIX_LENGTH long; it still ranks by ratio.
         if score >= SUGGESTION_CUTOFF or _is_affix(form, known_form):
             scored.append((score, name))
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
@@ -157,6 +159,8 @@ def resolve_domain(
         known: The deployment's existing domain names. Alias keys, and names
             sharing an alias key's normalised form, should not be in it: a
             name that is itself an approved alias is not a destination.
+            Alias targets are the exception and stay, since a target is a
+            destination whatever its spelling.
     """
     text = raw or ""
     form = normalise_domain(text)

@@ -84,6 +84,51 @@ class TestVocabulary:
             reg.close()
             clear_domain_vocabulary_cache()
 
+    @staticmethod
+    def _resolve_under(
+        tmp_path: Path, aliases: dict[str, str], sent: str
+    ) -> DomainResolution:
+        clear_domain_vocabulary_cache()
+        reg = StoreRegistry(
+            stores_dir=tmp_path / "target-stores",
+            classify_config={"domain_aliases": aliases},
+        )
+        try:
+            _, resolution = stamp_domain_resolution(reg, _trace(sent))
+            assert resolution is not None
+            return resolution
+        finally:
+            reg.close()
+            clear_domain_vocabulary_cache()
+
+    def test_an_alias_target_sharing_a_keys_form_is_exact(self, tmp_path: Path) -> None:
+        """The key ``Payments_Service`` normalises to its own target.
+
+        The target is still a destination, so sending it is an exact hit,
+        not an alias hop onto itself.
+        """
+        aliases = {"Payments_Service": "payments-service"}
+        resolution = self._resolve_under(tmp_path, aliases, "payments-service")
+        assert (resolution.how, resolution.resolved) == ("exact", "payments-service")
+
+    def test_an_alias_target_is_exact_even_when_another_key_shares_its_form(
+        self, tmp_path: Path
+    ) -> None:
+        """``ledger`` is the target of ``ldgr`` and the form of key ``Ledger``.
+
+        The operator named ``ledger`` as a destination, so an exact match on
+        it wins: hopping it on to ``ledger-ai`` would record a merge nobody
+        approved for that spelling. The key ``Ledger`` sent as typed still
+        takes its own alias.
+        """
+        aliases = {"ldgr": "ledger", "Ledger": "ledger-ai"}
+        resolution = self._resolve_under(tmp_path, aliases, "ledger")
+        assert (resolution.how, resolution.resolved) == ("exact", "ledger")
+        resolution = self._resolve_under(tmp_path, aliases, "ldgr")
+        assert (resolution.how, resolution.resolved) == ("alias", "ledger")
+        resolution = self._resolve_under(tmp_path, aliases, "Ledger")
+        assert (resolution.how, resolution.resolved) == ("alias", "ledger-ai")
+
     def test_cached_within_the_ttl(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:

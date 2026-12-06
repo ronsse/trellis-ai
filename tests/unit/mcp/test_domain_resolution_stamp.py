@@ -143,7 +143,8 @@ class TestSaveExperienceEcho:
         payload["trace_id"] = "echo-trace-1"
         text = save_experience(json.dumps(payload))
         # One line, ``repaired_note`` style: the id stays the first token
-        # after ``Trace saved:``, so existing parsers still find it.
+        # after ``Trace saved:``, so a parser that takes the first token finds
+        # it. One that takes the whole tail (``.strip()``) gets the note too.
         assert "\n" not in text
         assert text.split("Trace saved: ", 1)[1].split(" ")[0] == "echo-trace-1"
         assert text == (

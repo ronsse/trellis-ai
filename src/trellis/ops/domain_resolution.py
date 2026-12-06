@@ -86,9 +86,16 @@ def read_domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
     )
     # A stored spelling of an alias key (``ledger`` for the key ``Ledger``)
     # is the alias, not a destination; left in, its normalised match would
-    # shadow the alias.
+    # shadow the alias. An alias target stays even when it shares a key's
+    # form: it is a destination by definition, and dropping it would turn an
+    # exact hit on the target into an alias hop (or a hop elsewhere).
+    targets = set(aliases.values())
     alias_forms = {normalise_domain(str(key)) for key in aliases}
-    known = {name for name in known if normalise_domain(name) not in alias_forms}
+    known = {
+        name
+        for name in known
+        if name in targets or normalise_domain(name) not in alias_forms
+    }
     return DomainVocabulary(aliases=dict(aliases), known=frozenset(known))
 
 
