@@ -7429,20 +7429,31 @@ key whose `context.domain` is missing or blank is stored with the key's value, s
 scheduled agent cannot omit its project. **Write side only:** no read route consumes
 it, so a key's default never narrows a pack (D-5).
 
+**Serving.** No retrieval code changes, but a filled trace is domain-tagged like any
+other: its embedded document carries the domain, and precedent distillation keys on it.
+So setting a default on a key makes that key's later traces domain-tagged, and reads
+scoped to a different domain stop returning them. With no default set, serving is
+unchanged. **Do not set a default on a production key before the holdout readout
+(2026-12-23)**, for the same reason as D-5: it changes what the holdout arms are served.
+
 | Surface | Set at mint | Set or clear later |
 |---|---|---|
 | CLI | `trellis admin api-keys create --default-domain X` | `trellis admin api-keys set-defaults <KEY_ID> --domain X` / `--clear` |
-| REST (admin scope) | `POST /api/v1/api-keys` `{"name", "scopes", "defaults": {"domain"}}` | `PUT /api/v1/api-keys/{key_id}/defaults` `{"defaults": {"domain"}}`; `null`, `{}` or no body clears |
+| REST (admin scope) | `POST /api/v1/api-keys` `{"name", "scopes", "defaults": {"domain"}}` | `PUT /api/v1/api-keys/{key_id}/defaults` `{"defaults": {"domain"}}`; `{"defaults": null}`, `{"defaults": {"domain": null}}` or `{}` clears (a PUT with no body is 422) |
 
-- **Where it is filled.** MCP `save_experience`, MCP `execute_mutation` with
-  `trace.ingest`, and REST `POST /traces`, before the trace is ingested (a stored trace
-  is immutable). The CLI, stdio MCP and auth mode `off` hold no key, so they fill
-  nothing. Bulk ingest, evidence, documents and every read route (`POST /packs`,
-  `get_context`, `search` and the rest) ignore the default.
+- **Where it is filled.** Every route that ingests a trace with a key: MCP
+  `save_experience`, MCP `execute_mutation` with `trace.ingest`, REST `POST /traces`,
+  and REST `POST /commands/batch` for each `trace.ingest` command, before the trace is
+  ingested (a stored trace is immutable). The CLI, stdio MCP and auth mode `off` hold no
+  key, so they fill nothing. Bulk ingest (entities, edges and aliases), evidence,
+  documents and every read route (`POST /packs`, `get_context`, `search` and the rest)
+  ignore the default.
 - **The caller wins.** A `context.domain` the call set is stored as sent; a blank one
   counts as omitted. A filled trace carries `metadata["domain_source"] =
   "api_key_default"`, and a different `domain_source` the caller sent moves to
-  `domain_source_unverified`. Trace metadata is caller-writable, so the key records a
+  `domain_source_unverified` (or, if the caller also sent that key, to the first free
+  `domain_source_unverified_2`, `_3`, ...; nothing the caller sent is overwritten).
+  Trace metadata is caller-writable, so the key records a
   fill but does not prove one.
 - **Values.** 1 to 120 characters after stripping, with no control, format or line- or
   paragraph-separator character, as for key names; never case-folded. A refused value
@@ -7460,8 +7471,10 @@ it, so a key's default never narrows a pack (D-5).
 - **Migration.** The key table gains a nullable `defaults` column on the first open
   after an upgrade (SQLite `ALTER TABLE`, Postgres `ADD COLUMN IF NOT EXISTS`). Every
   existing key reads as having no default. A stored block this build cannot read (corrupt,
-  or written by a later build with a field it does not know) reads as no default with the
-  warning `api_key_defaults_unreadable`; the key still authenticates and fills nothing.
+  nested too deep to decode, or written by a later build with a field it does not know),
+  or whose value the write path would refuse (a newline, say, from a row edited outside
+  the API), reads as no default with the warning `api_key_defaults_unreadable`; the key
+  still authenticates and fills nothing.
 - **Order on the write.** The fill runs before the `domain_resolution` record (see
   schemas.md), so that record describes the filled domain, and `save_experience`'s
   ` | domain "x" is new here; ...` note can name it. Both are advisory: a failure in

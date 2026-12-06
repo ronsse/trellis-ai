@@ -115,7 +115,8 @@ def ingest_trace(
     trace = apply_key_default_domain(trace, ctx.defaults)
 
     registry = get_registry()
-    # Recording only: ``context.domain`` is stored as sent.
+    # Recording only: the stamp leaves ``context.domain`` as it stands after
+    # the fill above.
     trace, _ = stamp_domain_resolution(registry, trace)
     executor = build_curate_executor(registry, clearance=request_clearance(ctx))
     # Read before the write: the handler answers a stored trace_id as a

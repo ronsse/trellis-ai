@@ -855,7 +855,9 @@ class ApiKeyDefaultsBody(WireRequestModel):
 class ApiKeySetDefaultsRequest(WireRequestModel):
     """Body for ``PUT /api/v1/api-keys/{key_id}/defaults``.
 
-    Replaces the whole block; ``null`` (or an empty body) removes it.
+    Replaces the whole block; ``{"defaults": null}``, ``{"defaults":
+    {"domain": null}}`` or the empty object ``{}`` removes it. A request with
+    no body at all is 422.
     """
 
     defaults: ApiKeyDefaultsBody | None = None

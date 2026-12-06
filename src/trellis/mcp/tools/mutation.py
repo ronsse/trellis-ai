@@ -112,7 +112,8 @@ def _resolve_execute_mutation_target(
             return None, None, args
         # A key's default domain fills an omitted ``context.domain`` (a domain
         # the trace set is kept), then the resolution is recorded in metadata,
-        # so the stamp sees the filled value. ``context.domain`` is not rewritten.
+        # so the stamp sees the filled value. The stamp itself does not
+        # rewrite ``context.domain``; only the fill can.
         trace = apply_key_default_domain(
             _stamp_trace_project(trace), current_key_defaults()
         )

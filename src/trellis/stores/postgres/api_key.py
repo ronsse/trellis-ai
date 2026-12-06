@@ -9,7 +9,12 @@ import structlog
 
 from trellis.core.base import utc_now
 from trellis.errors import StoreError
-from trellis.stores.base.api_key import ApiKeyDefaults, ApiKeyRecord, ApiKeyStore
+from trellis.stores.base.api_key import (
+    ApiKeyDefaults,
+    ApiKeyRecord,
+    ApiKeyStore,
+    read_stored_defaults,
+)
 from trellis.stores.postgres.base import PostgresStoreBase
 
 logger = structlog.get_logger(__name__)
@@ -158,17 +163,15 @@ def _dump_defaults(defaults: ApiKeyDefaults | None) -> str | None:
 def _load_defaults(key_id: str, raw: Any) -> ApiKeyDefaults | None:
     """The stored block, or ``None`` when there is none or it cannot be read.
 
-    An unreadable block (corrupt, or written by a later build with a field this
-    one does not know) reads as no defaults with a warning, so it never fails
-    the key's lookup: the key still authenticates, it just fills nothing.
+    An unreadable or refused block reads as no defaults with a warning; see
+    :func:`~trellis.stores.base.api_key.read_stored_defaults`.
     """
     if raw is None:
         return None
-    try:
-        # psycopg decodes JSONB to a dict; tolerate the raw-string shape.
-        return ApiKeyDefaults.model_validate(
+    # psycopg decodes JSONB to a dict; tolerate the raw-string shape.
+    return read_stored_defaults(
+        key_id,
+        lambda: ApiKeyDefaults.model_validate(
             json.loads(raw) if isinstance(raw, str) else raw
-        )
-    except ValueError:  # json.JSONDecodeError and ValidationError both are
-        logger.warning("api_key_defaults_unreadable", key_id=key_id)
-        return None
+        ),
+    )

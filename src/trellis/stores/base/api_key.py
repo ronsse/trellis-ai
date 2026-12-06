@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
+from typing import TYPE_CHECKING
 
+import structlog
 from pydantic import Field
 
 from trellis.core.base import TrellisModel, utc_now
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+logger = structlog.get_logger(__name__)
 
 
 class ApiKeyDefaults(TrellisModel):
@@ -27,6 +34,37 @@ class ApiKeyDefaults(TrellisModel):
     def is_empty(self) -> bool:
         """Whether the block sets nothing (and so is stored as no block)."""
         return not self.domain
+
+
+def read_stored_defaults(
+    key_id: str, decode: Callable[[], ApiKeyDefaults]
+) -> ApiKeyDefaults | None:
+    """A store's decoded defaults block, or ``None`` when it cannot be used.
+
+    Shared by every :class:`ApiKeyStore` backend. *decode* parses the stored
+    column. Wrapped whole: any failure (corrupt JSON, a later build's field, a
+    nesting deep enough to raise ``RecursionError``) reads as no defaults with
+    the ``api_key_defaults_unreadable`` warning, so it never fails the key's
+    lookup; the key still authenticates and fills nothing. A decoded value the
+    write path would refuse (:func:`trellis.auth.api_keys.key_default_refusal`,
+    e.g. one with a newline) degrades the same way, so a row edited outside the
+    API cannot stamp what the API itself would not store.
+    """
+    try:
+        defaults = decode()
+        # Imported here: trellis.auth.api_keys imports this module.
+        from trellis.auth.api_keys import key_default_refusal  # noqa: PLC0415
+
+        for field, value in defaults.model_dump(exclude_none=True).items():
+            if key_default_refusal(field, value) is not None:
+                logger.warning(
+                    "api_key_defaults_unreadable", key_id=key_id, field=field
+                )
+                return None
+    except Exception:  # advisory; never fail a key lookup
+        logger.warning("api_key_defaults_unreadable", key_id=key_id)
+        return None
+    return defaults
 
 
 class ApiKeyRecord(TrellisModel):

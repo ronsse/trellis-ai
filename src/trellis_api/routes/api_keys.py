@@ -256,7 +256,11 @@ async def set_api_key_defaults(
     req: ApiKeySetDefaultsRequest,
     ctx: AuthContext = Depends(authenticate),  # noqa: B008 -- FastAPI DI idiom
 ) -> dict[str, Any]:
-    """Replace a live key's defaults block; ``null`` or an empty body clears it."""
+    """Replace a live key's defaults block.
+
+    ``{"defaults": null}``, ``{"defaults": {"domain": null}}`` or the empty
+    object ``{}`` clears it; a request with no body at all is 422.
+    """
     _require_identified_admin(ctx, "Updating an API key")
     defaults = _defaults_from_body(req.defaults)
     command = build_update_command(

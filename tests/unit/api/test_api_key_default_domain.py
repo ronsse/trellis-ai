@@ -23,13 +23,16 @@ import trellis_api.app as app_module
 from trellis.auth import (
     SCOPE_ADMIN,
     SCOPE_INGEST,
+    SCOPE_MUTATE,
     SCOPE_READ,
     build_key_defaults,
 )
 from trellis.auth.trace_defaults import (
     DOMAIN_SOURCE_API_KEY_DEFAULT,
     DOMAIN_SOURCE_KEY,
+    DOMAIN_SOURCE_UNVERIFIED_KEY,
 )
+from trellis.core.ids import generate_ulid
 from trellis.mutate.api_key_commands import build_mint_command
 from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.stores.base.event_log import EventType
@@ -363,6 +366,85 @@ _DOCS = {
 _VOLATILE_KEY = re.compile(
     r"(^pack_id$|_at$|^timestamp$|duration|latency|elapsed|_ms$|^trace_id$)"
 )
+
+
+def _batch_trace(client: TestClient, token: str | None, body: dict[str, Any]) -> str:
+    """Ingest *body* as one ``trace.ingest`` command on the batch route."""
+    trace_id = generate_ulid()
+    headers = _h(token) if token else {}
+    resp = client.post(
+        "/api/v1/commands/batch",
+        json={
+            "commands": [
+                {
+                    "operation": "trace.ingest",
+                    "args": {"trace": {**body, "trace_id": trace_id}},
+                }
+            ]
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["succeeded"] == 1, resp.text
+    return trace_id
+
+
+class TestBatchTraceIngestFill:
+    """``POST /commands/batch`` with ``trace.ingest`` fills, then stamps, as
+    MCP ``execute_mutation`` does."""
+
+    def test_the_fill_runs_before_the_domain_resolution_stamp(
+        self, client: TestClient, registry: StoreRegistry
+    ) -> None:
+        token, _ = _seed(registry, [SCOPE_MUTATE], domain="payments-service")
+        trace = _stored(registry, _batch_trace(client, token, _trace_body()))
+        assert trace.context.domain == "payments-service"
+        assert trace.metadata[DOMAIN_SOURCE_KEY] == DOMAIN_SOURCE_API_KEY_DEFAULT
+        resolution = trace.metadata[DOMAIN_RESOLUTION_KEY]
+        assert resolution["raw"] == "payments-service"
+        assert resolution["resolved"] == "payments-service"
+
+    def test_the_callers_domain_wins(
+        self, client: TestClient, registry: StoreRegistry
+    ) -> None:
+        token, _ = _seed(registry, [SCOPE_MUTATE], domain="platform")
+        trace = _stored(
+            registry, _batch_trace(client, token, _trace_body(domain="data"))
+        )
+        assert trace.context.domain == "data"
+        assert DOMAIN_SOURCE_KEY not in trace.metadata
+        assert trace.metadata[DOMAIN_RESOLUTION_KEY]["raw"] == "data"
+
+    def test_a_failing_fill_does_not_fail_the_write(
+        self,
+        client: TestClient,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError
+
+        monkeypatch.setattr(trace_defaults_module, "_fill", _boom)
+        token, _ = _seed(registry, [SCOPE_MUTATE], domain="platform")
+        trace = _stored(registry, _batch_trace(client, token, _trace_body()))
+        assert trace.context.domain is None
+        assert DOMAIN_SOURCE_KEY not in trace.metadata
+
+    def test_a_callers_own_unverified_value_is_kept(
+        self, client: TestClient, registry: StoreRegistry
+    ) -> None:
+        token, _ = _seed(registry, [SCOPE_MUTATE], domain="platform")
+        body = {
+            **_trace_body(),
+            "metadata": {
+                DOMAIN_SOURCE_KEY: "declared",
+                DOMAIN_SOURCE_UNVERIFIED_KEY: "earlier",
+            },
+        }
+        trace = _stored(registry, _batch_trace(client, token, body))
+        assert trace.metadata[DOMAIN_SOURCE_KEY] == DOMAIN_SOURCE_API_KEY_DEFAULT
+        assert trace.metadata[DOMAIN_SOURCE_UNVERIFIED_KEY] == "earlier"
+        assert trace.metadata[f"{DOMAIN_SOURCE_UNVERIFIED_KEY}_2"] == "declared"
 
 
 def _scrub(value: Any) -> Any:

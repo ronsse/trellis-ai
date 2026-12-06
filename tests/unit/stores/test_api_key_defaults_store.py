@@ -7,14 +7,16 @@ a live key; an unknown or revoked key answers ``False``.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from trellis.auth import generate_api_key
-from trellis.stores.base.api_key import ApiKeyDefaults
+from trellis.stores.base.api_key import ApiKeyDefaults, read_stored_defaults
 from trellis.stores.sqlite.api_key import SQLiteApiKeyStore
 
 #: The table as every release before the defaults block created it.
@@ -152,7 +154,17 @@ def test_the_block_refuses_a_field_this_build_does_not_know() -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ['{"domain": "x", "agent_id": "a later field"}', "not json", '["a list"]'],
+    [
+        '{"domain": "x", "agent_id": "a later field"}',
+        "not json",
+        '["a list"]',
+        # Deep nesting (RecursionError from json.loads on the Postgres path).
+        "[" * 200_000,
+        # Parses, but the write path refuses it (a newline forges a line).
+        '{"domain": "a\\nb"}',
+        '{"domain": "   "}',
+    ],
+    ids=["later-field", "not-json", "list", "deep-nesting", "newline", "blank"],
 )
 def test_an_unreadable_block_reads_as_no_defaults_and_the_key_still_loads(
     tmp_path: Path, raw: str
@@ -172,11 +184,34 @@ def test_an_unreadable_block_reads_as_no_defaults_and_the_key_still_loads(
             conn.commit()
         finally:
             conn.close()
-        loaded = store.get(record.key_id)
+        with capture_logs() as logs:
+            loaded = store.get(record.key_id)
         assert loaded is not None
         assert loaded.secret_hash == record.secret_hash
         assert loaded.defaults is None
+        assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
+            "api_key_defaults_unreadable"
+        ]
         (listed,) = store.list()
         assert listed.defaults is None
     finally:
         store.close()
+
+
+def test_read_stored_defaults_wraps_a_decoder_failure_of_any_type() -> None:
+    """The shared loader every backend uses is wrapped whole, so an exception
+    outside ``ValueError`` cannot fail a key lookup. This is the Postgres
+    store's decode of a raw-string block: ``json.loads`` of a deep nesting
+    raises ``RecursionError``, which an ``except ValueError`` let through."""
+
+    def decode() -> ApiKeyDefaults:
+        return ApiKeyDefaults.model_validate(json.loads("[" * 200_000))
+
+    with capture_logs() as logs:
+        assert read_stored_defaults("k1", decode) is None
+    assert [e["event"] for e in logs] == ["api_key_defaults_unreadable"]
+
+
+def test_read_stored_defaults_keeps_a_value_the_write_path_accepts() -> None:
+    loaded = read_stored_defaults("k1", lambda: ApiKeyDefaults(domain="payments"))
+    assert loaded == ApiKeyDefaults(domain="payments")

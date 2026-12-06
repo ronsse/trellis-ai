@@ -124,3 +124,21 @@ class TestApplyKeyDefaultDomain:
         out = apply_key_default_domain(trace, _DEFAULTS)
         assert out.metadata[DOMAIN_SOURCE_KEY] == DOMAIN_SOURCE_API_KEY_DEFAULT
         assert out.metadata[DOMAIN_SOURCE_UNVERIFIED_KEY] == "declared"
+
+    def test_a_callers_own_unverified_keys_are_left_alone(self) -> None:
+        """Nothing the caller sent is overwritten: its ``domain_source`` goes to
+        the first free ``domain_source_unverified[_n]`` key."""
+        trace = _trace(
+            metadata={
+                DOMAIN_SOURCE_KEY: "declared",
+                DOMAIN_SOURCE_UNVERIFIED_KEY: "first",
+                f"{DOMAIN_SOURCE_UNVERIFIED_KEY}_2": "second",
+            }
+        )
+        out = apply_key_default_domain(trace, _DEFAULTS)
+        assert out.metadata == {
+            DOMAIN_SOURCE_KEY: DOMAIN_SOURCE_API_KEY_DEFAULT,
+            DOMAIN_SOURCE_UNVERIFIED_KEY: "first",
+            f"{DOMAIN_SOURCE_UNVERIFIED_KEY}_2": "second",
+            f"{DOMAIN_SOURCE_UNVERIFIED_KEY}_3": "declared",
+        }

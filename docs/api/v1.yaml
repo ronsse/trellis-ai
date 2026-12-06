@@ -368,7 +368,11 @@ components:
       description: 'Body for ``PUT /api/v1/api-keys/{key_id}/defaults``.
 
 
-        Replaces the whole block; ``null`` (or an empty body) removes it.'
+        Replaces the whole block; ``{"defaults": null}``, ``{"defaults":
+
+        {"domain": null}}`` or the empty object ``{}`` removes it. A request with
+
+        no body at all is 422.'
       properties:
         defaults:
           anyOf:
@@ -4333,7 +4337,12 @@ paths:
       - api-keys
   /api/v1/api-keys/{key_id}/defaults:
     put:
-      description: Replace a live key's defaults block; ``null`` or an empty body clears it.
+      description: 'Replace a live key''s defaults block.
+
+
+        ``{"defaults": null}``, ``{"defaults": {"domain": null}}`` or the empty
+
+        object ``{}`` clears it; a request with no body at all is 422.'
       operationId: set_api_key_defaults_api_v1_api_keys__key_id__defaults_put
       parameters:
       - in: path

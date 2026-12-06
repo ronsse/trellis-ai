@@ -186,13 +186,19 @@ carries the line; a declaration the client ignores is the case per-key defaults 
 **Taken 2026-12-06 (owner): a per-key default domain, write side only.** The `defaults`
 block of #1192 (parked draft), reduced to `domain`, moves the declaration onto the
 credential, so a scheduled agent cannot omit it. A trace written with the key over MCP
-(`save_experience`, `execute_mutation` `trace.ingest`) or `POST /traces` whose
+(`save_experience`, `execute_mutation` `trace.ingest`), `POST /traces` or a `trace.ingest`
+command in `POST /commands/batch` whose
 `context.domain` is empty gets the key's value and `metadata["domain_source"] =
 "api_key_default"`; a domain the caller sent wins. **Reads do not consume it**, because of
 D-5: fed into a pack, search or MCP context read, the default would narrow it through
 `_passes_domain_scope`, and the serving holdout runs until 2026-12-23. The rest of #1192
 (`agent_id`, `team`, `session_id_prefix`, rotate, `expires_at`, the MCP read tier) stays
-parked. The additive key-table column reaches a shared SQLite file at the next open after
+parked. **Serving:** no retrieval code changes. Setting a default on a key makes that
+key's later traces domain-tagged (the embedded trace document carries the domain, and
+precedent distillation keys on it), so reads scoped to a different domain stop returning
+them. With no default set, serving is unchanged. **Operator note:** do not set a default
+on a production key before the holdout readout (2026-12-23), for the same reason as D-5.
+The additive key-table column reaches a shared SQLite file at the next open after
 a pull, so that pull is a migration. **Shipped default:** keys carry no defaults until an
 operator sets one.
 **Reopen if** (in addition to the above): D-5 is resolved toward demote-not-drop, then

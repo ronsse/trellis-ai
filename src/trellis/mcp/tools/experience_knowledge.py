@@ -176,8 +176,8 @@ def save_experience(trace_json: str) -> str:
     # the trace set is kept.
     trace = apply_key_default_domain(trace, current_key_defaults())
     registry = _get_registry()
-    # Recording only: how the domain resolves lands in metadata, and
-    # ``context.domain`` is stored exactly as sent.
+    # Recording only: how the domain resolves lands in metadata, and the
+    # stamp leaves ``context.domain`` as it stands after the fill above.
     trace, domain_resolution = stamp_domain_resolution(registry, trace)
     executor = build_curate_executor(registry, clearance=current_clearance())
     # Read before the write: the handler answers a stored trace_id as a
