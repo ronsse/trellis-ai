@@ -11,12 +11,11 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from typer.testing import CliRunner
 
 import trellis.ops.domain_resolution as stamp_mod
 import trellis_api.app as app_module
@@ -32,6 +31,9 @@ from trellis.stores.registry import StoreRegistry
 from trellis_api.routes import ingest as ingest_routes
 from trellis_cli.main import app as cli_app
 from trellis_cli.stores import _reset_registry, get_trace_store
+
+if TYPE_CHECKING:
+    from tests.structlog_isolation import IsolatedCliRunner
 
 execute_mutation = unwrap_tool(_execute_mutation)
 save_experience = unwrap_tool(_save_experience)
@@ -193,7 +195,10 @@ class TestRest:
 
 class TestCli:
     def test_records_resolution_and_stores_domain_as_sent(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cli_runner: IsolatedCliRunner,
     ) -> None:
         data_dir = tmp_path / "cli-data"
         (data_dir / "stores").mkdir(parents=True)
@@ -203,7 +208,11 @@ class TestCli:
         try:
             path = tmp_path / "trace.json"
             path.write_text(json.dumps(_payload()))
-            result = CliRunner().invoke(
+            # ``cli_runner``, not a bare ``CliRunner``: the CLI configures
+            # structlog with ``cache_logger_on_first_use``, and a bare runner
+            # left that bind memoised on module-level proxies, blinding a
+            # later ``capture_logs`` (test_audit_emit_guard in suite order).
+            result = cli_runner.invoke(
                 cli_app, ["ingest", "trace", str(path), "--format", "json"]
             )
             assert result.exit_code == 0, result.stdout
