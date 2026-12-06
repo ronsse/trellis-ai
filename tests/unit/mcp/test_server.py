@@ -3589,11 +3589,19 @@ class TestServerInstructions:
         assert "helpful_item_ids" in text
         assert "unhelpful_item_ids" in text
 
-    def test_states_domain_is_safe_to_pass(self) -> None:
-        """A since-fixed hard-exclusion defect taught callers to avoid `domain=`."""
+    def test_states_what_domain_scoping_drops(self) -> None:
+        """`domain=` passes domain-less memories but drops other domains'.
+
+        The text once called it "safe to pass", which held only for memories
+        with no domain; a caller that passed it every time lost every other
+        project's items without being told.
+        """
         text = server_mod.mcp.instructions or ""
         assert "domain=" in text
         assert "default-pass" in text
+        assert "drops other domains'" in text
+        assert "omit it to search across projects" in text
+        assert "safe to pass" not in text
 
     def test_orders_retrieval_before_recording(self) -> None:
         """Retrieval is the starved half; it has to come first in the text too."""

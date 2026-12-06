@@ -107,7 +107,8 @@ def get_objective_context(
 
     Args:
         intent: The user's original business objective in their own words.
-        domain: Optional domain filter (e.g., "orders", "data-pipeline").
+        domain: Optional domain filter: the project or system the work
+            belongs to (a repository, service, dataset or product name).
         max_tokens: Token budget override. Pass ``0`` (default) to use the
             configured budget from ``retrieval.budgets`` in ``config.yaml``;
             pass a positive value to override.
@@ -188,7 +189,8 @@ def get_task_context(
         intent: Description of the specific task being performed.
         entity_ids: Entity IDs being touched (e.g., table URIs). They also
             seed the graph axis, so a precedent attached to one is reachable.
-        domain: Optional domain filter.
+        domain: Optional domain filter: the project or system the work
+            belongs to (a repository, service, dataset or product name).
         max_tokens: Token budget override. Pass ``0`` (default) to use the
             configured budget from ``retrieval.budgets`` in ``config.yaml``;
             pass a positive value to override.
@@ -278,7 +280,8 @@ def get_sectioned_context(
             - entity_ids (list[str]): Entity IDs to anchor retrieval.
             - max_tokens (int): Token budget for this section (default 2000).
             - max_items (int): Max items for this section (default 10).
-        domain: Optional domain filter applied across all sections.
+        domain: Optional domain filter applied across all sections: the
+            project or system the work belongs to.
         max_tokens: Total token budget override. Pass ``0`` (default) to use
             the configured budget from ``retrieval.budgets`` in
             ``config.yaml``; pass a positive value to override.

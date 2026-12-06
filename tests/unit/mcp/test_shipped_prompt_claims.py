@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 TOOLS = (
     "get_context",
     "record_feedback",
+    "propose_correction",
+    "find_entity",
     "save_experience",
     "save_knowledge",
     "search",
@@ -108,7 +110,7 @@ class TestEveryToolCallIsReal:
         assert _calls(text), "the scan found no call, so it proves nothing"
         assert unknown_keywords(text) == []
 
-    def test_the_scan_sees_the_system_prompts_five_tools(self):
+    def test_the_scan_sees_every_tool_the_system_prompt_calls(self):
         assert {tool for tool, _ in _calls(load_prompt("system"))} == set(TOOLS)
 
     @pytest.mark.parametrize(
