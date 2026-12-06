@@ -6459,6 +6459,85 @@ An empty denominator is `null`, never `0.0`. Each arm's summary also carries `ro
 
 **Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes, fallbacks, `accuracy_as_served` and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
 
+### `trellis-session-capture eval-pack-judge`
+
+A stage of the shared model-eval harness ([model-eval-stages.md](model-eval-stages.md)). An offline check of the shadow pack judge (`trellis analyze pack-judge`): for (intent, item text) pairs whose label a human wrote down, how often does each arm's run of production's judge answer `helpful`, `unhelpful` or `unsure` as expected, and how often does its reply fail the strict parser? No store is opened, no document is written, no event is emitted and nothing served changes.
+
+```bash
+trellis-session-capture eval-pack-judge \
+  --sample sample.jsonl \
+  --arms arms.yaml \
+  --output /scratch/pack-judge-eval-1 \
+  [--timeout 60] [--format json|text]
+```
+
+**Inputs.** Both are the operator's own files; none ships in the repo.
+
+- Sample JSONL, one row per judged item: `{"id": "p1", "intent": "...", "item_text": "...", "expected": "unhelpful", "sensitivity": "internal", "metadata": {}}`. `intent` is a pack's task intent, `item_text` the text of one item it served. `expected` is `helpful`, `unhelpful` or `unsure` in any case; `unparsed` and `unjudgeable` are not answers and are refused. `sensitivity` is the pair's one label: the intent names what the pack served, and production keeps a whole pack off a non-local route when any of its items is not permitted, so give the higher of the two. `metadata` is kept on the row and read by nothing. Unknown keys, an unknown label, a blank text, an empty file and a duplicate `id` exit `1` naming the line and field, never the row's text.
+- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices).
+
+**What an arm runs.** Production's one question, `_ask_judge` in `trellis.learning.pack_judge`, called as `judge_window` calls it (the intent and the item text), on a client the registry's own provider code builds for the arm (`build_llm_client` for the `pack_judge` consumer). The system prompt, the user template, the elision limits, the temperature, the answer cap and the strict parser (`parse_label`) are production's, imported unchanged. The client is wrapped to apply `--timeout` (`_ask_judge` sets none), time the call, record its usage and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint exits `1` naming the arm.
+
+**Egress.** As in `eval-reconcile`: a row reaches an arm only when `may_reach_route` admits its label on the arm's route, read through `EgressGate.for_route` for the `pack_judge` consumer, and **a row with no `sensitivity` is judged `restricted`**, so it reaches only a `local: true` arm. A withheld row is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored.
+
+**Outcomes.** `ok` (the reply parsed as one of the three answers, with `predicted` and `reported_model`), `failed` and `withheld`. A `failed` row carries `failure_kind`: `unparsed` (the parser refused the reply; counted in `parse_failures`), `timeout`, or `error` (the call raised; `error` names the class). Only `ok` rows are scored, as production keeps an unparsed row out of calibration.
+
+**Metrics**, per arm over its own scored rows, and again in `common` over the rows every arm scored (`common_rows` in the report). Compare arms on the common set.
+
+- `agreement`: the mean of per-row 0/1 with a seeded bootstrap 95% interval (`ci95`, `null` under two rows); `correct` and `rows` beside it.
+- `confusion`: `confusion[expected][predicted]`, the three answers each way.
+- `per_label`: `expected` and `predicted` counts, `precision` and `recall` per label. `unhelpful` recall is the share of human-unhelpful items the judge also called unhelpful.
+- `kappa`: production's `cohens_kappa` over the rows where both sides said `helpful` or `unhelpful` (`kappa_n`), or `null` with `kappa_unavailable` naming why.
+- Per arm only: `parse_failures`, and `agreement_as_served` over scored and unparsed rows, counting each unparsed reply as a miss.
+
+An empty denominator is `null`, never `0.0`. Each arm's summary also carries `rows_scored`, `failure_kinds`, `model`, `local` and the core summary (outcomes, token totals, `mean_latency_s`, `estimated_cost_usd` when both prices are set). The report carries `prompt_version` and `prompt_fingerprint` (production's `prompt_fingerprint()`), and its `sample` block counts rows, unlabelled rows and rows expecting each label.
+
+**Resume and refusals.** `calls.jsonl` has one row per arm and sample row, with the label. A rerun skips every pair already recorded, failures included. Resuming an arm whose `model`, `base_url`, `provider`, `local` or `reasoning_effort` changed exits `1`, as does a changed sample file (`sample_sha256`) or a changed judge prompt (`prompt_fingerprint`, `prompt_version`), each recorded on every row. The key's variable name, `concurrency` and the prices are not fingerprinted. Neither a load error nor a build error prints a value from the arm file, and a failed call prints and logs nothing from the row.
+
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the prompt identity, the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the prompt identity, the sample counts, the common-set count and, per arm, its outcomes, parse failures, `agreement_as_served` and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+
+### `trellis-session-capture eval-precedent`
+
+A stage of the shared model-eval harness ([model-eval-stages.md](model-eval-stages.md)). An offline check of local precedent distillation: for traces whose verdict a human wrote down, how often does each arm's run of production's distiller say correctly whether the run teaches a reusable lesson, in the right direction, and how often does it make the two costly mistakes? No store is opened, no record or document is written, no event is emitted and nothing served changes.
+
+```bash
+trellis-session-capture eval-precedent \
+  --sample sample.jsonl \
+  --arms arms.yaml \
+  --output /scratch/precedent-eval-1 \
+  [--timeout 60] [--format json|text]
+```
+
+**Which call, and why.** `distill_trace_local` (`trellis.learning.precedent_local`, the `precedent_distill` consumer behind `trellis worker distill-precedents-local`): the local-model tier of [adr-precedent-record.md](../design/adr-precedent-record.md), whose records feed the governed `precedent.candidate` operation. It reads one trace and answers lesson or no lesson, which fits one sample row per case. The other precedent model call, `PrecedentMiner._ask_llm` (`trellis worker mine-precedents`), reads up to 20 failure traces at once into loose legacy `Precedent` objects and is a manual-only job; it is not evaluated here. Neither call runs on a schedule today. The deterministic distiller makes no model call.
+
+**Inputs.** Both are the operator's own files; none ships in the repo.
+
+- Sample JSONL, one row per trace: `{"id": "p1", "trace": {...}, "expected": {"verdict": "lesson", "lessons": [{"kind": "avoid", "terms": ["lockfile"]}]}, "sensitivity": "internal", "metadata": {}}`. `trace` is a whole trace as `trellis ingest trace` takes it. `expected.verdict` is `lesson` or `no_lesson`. `expected.lessons` is optional and allowed only with `lesson`: each entry names a lesson's direction (`do` or `avoid`) and one or more words its text must carry. `sensitivity` is the trace's label. `metadata` is kept on the row and read by nothing. Unknown keys, an unknown verdict or kind, a bad trace and a duplicate `id` exit `1` naming the line and field, never the row's text.
+- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices).
+
+**What an arm runs.** Production's `distill_trace_local` on the row's trace, through a `LocalModelRunner` built for the `precedent_distill` consumer from the arm's own `llm:` block, with no document store and no event log, on a client the registry's own provider code builds for the arm. The prompt, the strict parser, the drop of a lesson that restates the intent, the drop of one that fails the record schema and the confidence cap (`0.5`) are production's, unchanged; the per-call `MEMORY_OP_JUDGED` event production emits is not. The client is wrapped to time the call against `--timeout`, record its usage and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint exits `1` naming the arm.
+
+**Timeout.** Production sets no timeout on this call: the worker waits as long as the model takes. The eval cuts each call at `--timeout` seconds (default `60`) and records it as `failed` (`timeout`), so raise `--timeout` for a slow local model rather than read its timeouts as model failures.
+
+**Egress.** As in `eval-extraction`: a row reaches an arm only when `may_reach_route` admits its label on the arm's route, read through `EgressGate.for_route` for the `precedent_distill` consumer, and **a row with no `sensitivity` is judged `restricted`**. Such a row is `outcome: withheld` (`egress_reason: label_above_route`). Production refuses any route not declared `local: true` for this consumer whatever the label, and its worker stops on that refusal (`EXIT_POLICY`). This stage does the same: **an arm without `local: true` is refused**, exit `1` naming the arm, before any row runs, since it would withhold every row and leave no row common to every arm. It compares local models only. Production's refusal is still caught per row as a second line (`withheld`, `route_not_local`).
+
+**Outcomes.** `ok` (the model replied in the documented shape; the row carries the model's `verdict`, `kept`, the number of records production kept, the kept `records` and the `skips` behind any dropped lesson), `failed`, `withheld` and `skipped`. `failed` has `failure_kind` `unparsed` (the strict parser refused the reply), `timeout` or `error` (the call raised; `error` names the class). `skipped` is a trace production would not send: the deterministic tier already covers it (`deterministic_covered`) or it says nothing beyond its intent (`no_content`); no call is made. Only `ok` rows are scored.
+
+**Metrics**, per arm over its own scored rows, and again in `common` over the rows every arm scored (`common_rows` in the report). Compare arms on the common set. A row reads `lesson` when production kept at least one record from the call, `no_lesson` otherwise.
+
+- `accuracy`: that verdict against `expected.verdict`, the mean of per-row 0/1 with a seeded bootstrap 95% interval (`ci95`, `null` under two rows).
+- `confusion`: `confusion[expected][predicted]`, 2x2.
+- `false_lesson` (recorded a lesson where none was expected: a noise candidate) and `missed_lesson` (recorded nothing where a lesson was expected), each with `count`, `rate` over scored rows and `false_positive_rate` over scored rows that did not expect that verdict.
+- `model_verdict_accuracy`: the model's own `lesson`/`no_lesson` reply, before production's drops.
+- `lessons`, over the rows that list expected lessons: a kept record matches an expected lesson when its kind is the lesson's and every term appears, case-folded, in its action, trigger or because text, one record to one lesson. The count is a maximum matching, so it does not depend on the order of the records or the lessons. `precision` is matched over kept records, `recall` matched over expected lessons. It checks subject and direction, not wording.
+- Per arm only: `accuracy_as_served`, over scored and failed rows, reading each failed row as `no_lesson`, since production records nothing for it.
+
+An empty denominator is `null`, never `0.0`. Each arm's summary also carries `rows_scored`, `failure_kinds`, `egress_reasons`, `skip_reasons`, `dropped` (lessons production dropped from scored rows, by reason), `model`, `local` and the core summary (outcomes, token totals, `mean_latency_s`, `estimated_cost_usd` when both prices are set). The report's `sample` block counts rows, unlabelled rows, rows expecting each verdict and rows listing lessons.
+
+**Resume and refusals.** `calls.jsonl` has one row per arm and sample row, with the kept records' text. A rerun skips every pair already recorded, failures included. Resuming an arm whose `model`, `base_url`, `provider`, `local` or `reasoning_effort` changed exits `1`, as does a changed sample file (every row records `sample_sha256`). The key's variable name, `concurrency` and the prices are not fingerprinted, and neither is the production prompt's text. Neither a load error nor a build error prints a value from the arm file, and a failed call prints and logs nothing from the row.
+
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes, failures, `accuracy_as_served` and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+
 ## API Authentication
 
 The REST API authenticates with scoped API keys (roadmap item E.5, issue #191).
