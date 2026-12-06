@@ -220,8 +220,10 @@ def save_experience(trace_json: str) -> str:
     run_trace_extraction(registry, trace, requested_by="mcp:save_experience")
 
     domain_note = describe_new_domain(domain_resolution)
-    domain_line = f"\n{domain_note}" if domain_note else ""
-    return f"Trace saved: {result.created_id}{repaired_note}{domain_line}"
+    # Same line, after `` | `` like ``repaired_note``: the reply stays one
+    # line whose first token after ``Trace saved:`` is the trace id.
+    domain_suffix = f" | {domain_note}" if domain_note else ""
+    return f"Trace saved: {result.created_id}{repaired_note}{domain_suffix}"
 
 
 # ---------------------------------------------------------------------------

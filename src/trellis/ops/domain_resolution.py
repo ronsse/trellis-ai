@@ -37,7 +37,11 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from trellis.classify.domain_resolution import DomainResolution, resolve_domain
+from trellis.classify.domain_resolution import (
+    DomainResolution,
+    normalise_domain,
+    resolve_domain,
+)
 
 if TYPE_CHECKING:
     from trellis.schemas.trace import Trace
@@ -80,9 +84,12 @@ def read_domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
         | set(registry.domain_keyword_map())
         | set(registry.operational.trace_store.count_by_domain())
     )
-    return DomainVocabulary(
-        aliases=dict(aliases), known=frozenset(known - set(aliases))
-    )
+    # A stored spelling of an alias key (``ledger`` for the key ``Ledger``)
+    # is the alias, not a destination; left in, its normalised match would
+    # shadow the alias.
+    alias_forms = {normalise_domain(str(key)) for key in aliases}
+    known = {name for name in known if normalise_domain(name) not in alias_forms}
+    return DomainVocabulary(aliases=dict(aliases), known=frozenset(known))
 
 
 def domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:

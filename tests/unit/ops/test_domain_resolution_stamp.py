@@ -63,6 +63,27 @@ class TestVocabulary:
         assert resolution is not None
         assert (resolution.how, resolution.resolved) == ("alias", "payments-service")
 
+    def test_a_stored_spelling_of_an_alias_key_does_not_shadow_it(
+        self, tmp_path: Path
+    ) -> None:
+        reg = StoreRegistry(
+            stores_dir=tmp_path / "alias-stores",
+            classify_config={"domain_aliases": {"Ledger": "ledger-ai"}},
+        )
+        try:
+            reg.operational.trace_store.append(_trace("ledger"))
+            assert "ledger" not in read_domain_vocabulary(reg).known
+            for sent in ("Ledger", "LEDGER", "ledger"):
+                _, resolution = stamp_domain_resolution(reg, _trace(sent))
+                assert resolution is not None
+                assert (resolution.how, resolution.resolved) == (
+                    "alias",
+                    "ledger-ai",
+                ), sent
+        finally:
+            reg.close()
+            clear_domain_vocabulary_cache()
+
     def test_cached_within_the_ttl(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:

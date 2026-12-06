@@ -43,6 +43,10 @@ MAX_SUGGESTIONS = 3
 #: Lowest :class:`difflib.SequenceMatcher` ratio that counts as close.
 SUGGESTION_CUTOFF = 0.75
 
+#: Shortest name a prefix/suffix relation may rest on. Below it the relation
+#: is noise (``ai`` against ``ledger-ai``), so only the ratio can qualify it.
+MIN_AFFIX_LENGTH = 3
+
 _SEPARATOR_RUN = re.compile(r"[\s_\-]+")
 
 
@@ -113,6 +117,8 @@ def _is_affix(a: str, b: str) -> bool:
     if a == b:
         return False
     short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    if len(short) < MIN_AFFIX_LENGTH:
+        return False
     return long_.startswith(f"{short}-") or long_.endswith(f"-{short}")
 
 
@@ -137,17 +143,20 @@ def resolve_domain(
 ) -> DomainResolution:
     """Resolve ``raw`` against ``known`` names and approved ``aliases``.
 
-    Order: empty, then ``raw`` exactly in ``known``, then its normalised form
-    matching a known name's normalised form, then that normalised form as an
-    approved alias, then ``new``. Suggestions are computed only on ``new``
+    Order: empty, then ``raw`` exactly in ``known``, then ``raw`` exactly an
+    approved alias key, then its normalised form matching a known name's
+    normalised form, then that normalised form as an approved alias, then
+    ``new``. An exact alias hit wins over a normalised match, so an alias an
+    operator approved is never shadowed by a stored spelling that differs
+    only in case or separators. Suggestions are computed only on ``new``
     and never change ``resolved``.
 
     Args:
         raw: The caller-supplied domain, as sent.
         aliases: Approved ``alias -> canonical`` map.
-        known: The deployment's existing domain names. Alias keys should not
-            be in it; a name that is itself an approved alias is not a
-            destination.
+        known: The deployment's existing domain names. Alias keys, and names
+            sharing an alias key's normalised form, should not be in it: a
+            name that is itself an approved alias is not a destination.
     """
     text = raw or ""
     form = normalise_domain(text)
@@ -157,6 +166,10 @@ def resolve_domain(
     known_names = [name for name in known if isinstance(name, str) and name]
     if text in known_names:
         return DomainResolution(raw=text, resolved=text, how="exact")
+
+    exact_alias = aliases.get(text)
+    if exact_alias:
+        return DomainResolution(raw=text, resolved=exact_alias, how="alias")
 
     by_form = _index_by_form(known_names)
     match = by_form.get(form)

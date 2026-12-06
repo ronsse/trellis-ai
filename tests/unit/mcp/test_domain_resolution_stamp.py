@@ -60,8 +60,7 @@ def _save(surface: str, payload: dict[str, Any]) -> tuple[str, str]:
     """Ingest through an MCP surface; return ``(trace_id, response text)``."""
     if surface == "save_experience":
         text = save_experience(json.dumps(payload))
-        first = text.splitlines()[0]
-        return first.split("Trace saved:")[1].strip(), text
+        return text.split("Trace saved: ", 1)[1].split(" ")[0], text
     text = execute_mutation(operation="trace.ingest", args={"trace": payload})
     data = json.loads(text)
     assert data["status"] == "success", data
@@ -135,16 +134,20 @@ class TestMcpSurfaces:
 
 
 class TestSaveExperienceEcho:
-    def test_new_domain_with_neighbours_gains_one_line(
+    def test_new_domain_with_neighbours_gains_one_note_on_the_same_line(
         self, temp_registry: StoreRegistry
     ) -> None:
         _seed(temp_registry, "ledger-ai")
         _seed(temp_registry, "ledger")
-        text = save_experience(json.dumps(_payload(domain="ledger-a")))
-        lines = text.splitlines()
-        assert len(lines) == 2
-        assert lines[0].startswith("Trace saved: ")
-        assert lines[1] == (
+        payload = _payload(domain="ledger-a")
+        payload["trace_id"] = "echo-trace-1"
+        text = save_experience(json.dumps(payload))
+        # One line, ``repaired_note`` style: the id stays the first token
+        # after ``Trace saved:``, so existing parsers still find it.
+        assert "\n" not in text
+        assert text.split("Trace saved: ", 1)[1].split(" ")[0] == "echo-trace-1"
+        assert text == (
+            "Trace saved: echo-trace-1 | "
             'domain "ledger-a" is new here; existing names close to it: '
             "ledger-ai, ledger. If one is the same project, use it next time."
         )
@@ -154,9 +157,10 @@ class TestSaveExperienceEcho:
         self, temp_registry: StoreRegistry, domain: str | None
     ) -> None:
         _seed(temp_registry, "ledger-ai")
-        text = save_experience(json.dumps(_payload(domain=domain)))
-        assert "\n" not in text
-        assert text.startswith("Trace saved: ")
+        payload = _payload(domain=domain)
+        payload["trace_id"] = "plain-trace-1"
+        text = save_experience(json.dumps(payload))
+        assert text == "Trace saved: plain-trace-1"
 
 
 class TestRest:

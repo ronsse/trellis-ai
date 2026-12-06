@@ -83,18 +83,28 @@ class TestHow:
         assert (resolution.how, resolution.resolved) == ("alias", "payments-service")
 
     def test_ambiguous_alias_forms_resolve_through_neither(self) -> None:
-        resolution = resolve_domain(
-            "pay-svc",
-            aliases={"pay-svc": "payments-service", "Pay_Svc": "payouts"},
-            known=[],
-        )
+        aliases = {"pay-svc": "payments-service", "Pay_Svc": "payouts"}
+        # A third spelling reaches the colliding form only by normalising.
+        resolution = resolve_domain("PAY SVC", aliases=aliases, known=[])
         assert resolution.how == "new"
+        # Each key, sent exactly, is an exact alias hit and resolves to its own
+        # target.
+        exact = resolve_domain("pay-svc", aliases=aliases, known=[])
+        assert (exact.how, exact.resolved) == ("alias", "payments-service")
 
     def test_known_name_wins_over_alias(self) -> None:
         resolution = resolve_domain(
             "ledger", aliases={"ledger": "ledger-ai"}, known=["ledger"]
         )
         assert resolution.how == "exact"
+
+    def test_exact_alias_key_wins_over_a_normalised_stored_spelling(self) -> None:
+        # The gate's repro: a stored ``ledger`` must not shadow the approved
+        # alias ``Ledger``, which the alias rewrite maps to ``ledger-ai``.
+        resolution = resolve_domain(
+            "Ledger", aliases={"Ledger": "ledger-ai"}, known=["ledger"]
+        )
+        assert (resolution.how, resolution.resolved) == ("alias", "ledger-ai")
 
     def test_new_resolves_to_the_normalised_spelling(self) -> None:
         resolution = _resolve("Fraud_Scoring")
@@ -132,6 +142,14 @@ class TestSuggestions:
 
     def test_unrelated_name_gets_no_suggestions(self) -> None:
         assert _resolve("weather-station").suggestions == ()
+
+    def test_a_short_affix_is_not_enough(self) -> None:
+        resolution = resolve_domain("ai", aliases={}, known=["ledger-ai"])
+        assert (resolution.how, resolution.suggestions) == ("new", ())
+
+    def test_a_three_letter_affix_is_suggested(self) -> None:
+        resolution = resolve_domain("api", aliases={}, known=["api-gateway"])
+        assert resolution.suggestions == ("api-gateway",)
 
     def test_capped(self) -> None:
         known = [f"ledger-{n}" for n in range(10)]
