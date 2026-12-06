@@ -29,6 +29,7 @@ from unittest.mock import MagicMock
 import pytest
 from structlog.testing import capture_logs
 
+from tests.structlog_isolation import reset_structlog_global_state
 from trellis.errors import (
     IdempotencyError,
     PolicyViolationError,
@@ -537,6 +538,10 @@ class TestTheHandlerGuardCatchesAnyException:
         def emit() -> None:
             raise exc_type(driver_text)
 
+        # An earlier test that ran a CLI command without isolation can leave a
+        # memoised bind on the executor's module-level logger proxy, and
+        # ``capture_logs`` cannot see through it. Start from a clean structlog.
+        reset_structlog_global_state()
         with capture_logs() as logs:
             guarded_audit_emit(command, EventType.API_KEY_MINTED, emit)
 
