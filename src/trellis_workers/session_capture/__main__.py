@@ -34,6 +34,9 @@ entities and edges; see :mod:`~trellis_workers.model_eval.extraction`.
 ADD/UPDATE/SUPERSEDE/NOOP verdicts; see :mod:`~trellis_workers.model_eval.reconcile`.
 ``eval-pack-judge`` scores production's shadow pack judge against expected
 helpful/unhelpful/unsure labels; see :mod:`~trellis_workers.model_eval.pack_judge`.
+``eval-precedent`` scores production's local precedent distiller against
+expected lesson/no_lesson verdicts and lessons; see
+:mod:`~trellis_workers.model_eval.precedent`.
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ from trellis.stores.settings_store import load_settings_values
 from trellis_workers.model_eval.embeddings import eval_embeddings_main
 from trellis_workers.model_eval.extraction import eval_extraction_main
 from trellis_workers.model_eval.pack_judge import eval_pack_judge_main
+from trellis_workers.model_eval.precedent import eval_precedent_main
 from trellis_workers.model_eval.reconcile import eval_reconcile_main
 from trellis_workers.model_eval.tags import eval_tags_main
 from trellis_workers.session_capture.judge_eval import eval_main
@@ -128,7 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     """Dispatch the ``eval-*`` stages, or run session capture.
 
     ``eval-judge``, ``eval-embeddings``, ``eval-tags``, ``eval-extraction``,
-    ``eval-reconcile`` and ``eval-pack-judge`` each run offline.
+    ``eval-reconcile``, ``eval-pack-judge`` and ``eval-precedent`` each run
+    offline.
 
     Anything else runs the sweep.
     """
@@ -142,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         "eval-extraction": eval_extraction_main,
         "eval-reconcile": eval_reconcile_main,
         "eval-pack-judge": eval_pack_judge_main,
+        "eval-precedent": eval_precedent_main,
     }
     stage = stages.get(argv[0]) if argv else None
     if stage is not None:
