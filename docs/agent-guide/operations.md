@@ -6421,6 +6421,44 @@ An empty denominator is `null`, never `0.0`. Each arm's summary also carries `pa
 
 **Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes and its own and common figures for both views. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
 
+### `trellis-session-capture eval-reconcile`
+
+The fifth stage of the shared model-eval harness ([model-eval-stages.md](model-eval-stages.md)). An offline check of the reconcile judge: for pairs of memories whose verdict a human wrote down, how often does each arm's run of production's judge give ADD, UPDATE, SUPERSEDE or NOOP as expected, and how often does it make the two costly mistakes? No store is opened, no document is written, no event is emitted and nothing served changes.
+
+```bash
+trellis-session-capture eval-reconcile \
+  --sample sample.jsonl \
+  --arms arms.yaml \
+  --output /scratch/reconcile-eval-1 \
+  [--timeout 60] [--format json|text]
+```
+
+**Inputs.** Both are the operator's own files; none ships in the repo.
+
+- Sample JSONL, one row per pair: `{"id": "r1", "new": "...", "candidate": "...", "expected": "SUPERSEDE", "similarity": 0.9, "sensitivity": "internal", "metadata": {}}`. `new` is the incoming memory's text, `candidate` the stored near-duplicate's. `expected` is `ADD`, `UPDATE`, `SUPERSEDE` or `NOOP` in any case. `similarity` (0 to 1, default `0.85`, the MinHash index's default threshold) is printed in the judge's prompt as production prints the candidate's score. `sensitivity` is the pair's one label: production asks the predicate of both texts, so give the higher of the two. `metadata` is kept on the row and read by nothing. Unknown keys, an unknown verdict, a blank text and a duplicate `id` exit `1` naming the line and field, never the row's text.
+- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices).
+
+**What an arm runs.** Production's reconcile judge, `judge_reconcile`, called as `save_memory` calls it: the new text, a `ReconcileCandidate` (the row's `candidate` text and `similarity`), `--timeout` and the arm's `model` as the model id, on a client the registry's own provider code builds for the arm (`build_llm_client` for the `reconcile` consumer). The prompt (`build_reconcile_messages`) and the parser (`parse_verdict`) are production's, unchanged. `judge_reconcile` reads no store and emits no event; the client is wrapped only to time the call, record its usage and replace a provider exception with one carrying its class name alone, since the judge logs what it catches. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint exits `1` naming the arm.
+
+**Egress.** As in `eval-extraction`: a row reaches an arm only when `may_reach_route` admits its label on the arm's route, read through `EgressGate.for_route` for the `reconcile` consumer, and **a row with no `sensitivity` is judged `restricted`**, so it reaches only a `local: true` arm. A withheld row is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored.
+
+**Outcomes.** `ok` (the judge returned the model's verdict, with `predicted` and `confidence`), `failed` and `withheld`. A judge fallback is `failed` with `fallback_reason` (and `failure_kind`) `timeout`, `model_error` (the call raised; `error` names the class) or `malformed_response` (the parser refused the reply, an unknown verdict included). Only `ok` rows are scored; a fallback is counted in `fallbacks` by reason, because production stores it as a plain ADD the model did not choose.
+
+**Metrics**, per arm over its own scored rows, and again in `common` over the rows every arm scored (`common_rows` in the report). Compare arms on the common set.
+
+- `accuracy`: the mean of per-row 0/1 with a seeded bootstrap 95% interval (`ci95`, `null` under two rows).
+- `confusion`: `confusion[expected][predicted]`, the four verdicts each way.
+- `per_verdict`: `expected` and `predicted` counts, `precision` and `recall` per verdict.
+- `wrong_supersede` (predicted SUPERSEDE, expected anything else: it would hide a current memory) and `wrong_noop` (predicted NOOP, expected anything else: it would drop a new one), each with `count`, `rate` over scored rows and `false_positive_rate` over scored rows that did not expect that verdict.
+- `confidence`: the mean model confidence of `correct` and of `incorrect` verdicts.
+- Per arm only: `accuracy_as_served`, over scored and fallback rows, reading each fallback as ADD, as production serves it.
+
+An empty denominator is `null`, never `0.0`. Each arm's summary also carries `rows_scored`, `fallbacks`, `failure_kinds`, `model`, `local` and the core summary (outcomes, token totals, `mean_latency_s`, `estimated_cost_usd` when both prices are set). The report's `sample` block counts rows, unlabelled rows and rows expecting each verdict.
+
+**Resume and refusals.** `calls.jsonl` has one row per arm and sample row, with the verdict. A rerun skips every pair already recorded, failures included. Resuming an arm whose `model`, `base_url`, `provider`, `local` or `reasoning_effort` changed exits `1`, as does a changed sample file (every row records `sample_sha256`). The key's variable name, `concurrency` and the prices are not fingerprinted, and neither is the production prompt's text. Neither a load error nor a build error prints a value from the arm file, and a failed call prints and logs nothing from the row.
+
+**Output**, in a directory refused (exit `1`) inside a git work tree, made `0700` with every file `0600`: `calls.jsonl` and `summary-<arm>.json`. `--format json` (the default) prints `{"status": "ok", ...}` with the `sample` block, `common_rows` and every arm's summary, or `{"status": "error", "error": ...}`; `--format text` prints the sample counts, the common-set count and, per arm, its outcomes, fallbacks, `accuracy_as_served` and its own and common figures. The exit code is the same in either format: `0` when the run finished, `1` on a configuration error, with the message on stderr.
+
 ## API Authentication
 
 The REST API authenticates with scoped API keys (roadmap item E.5, issue #191).
