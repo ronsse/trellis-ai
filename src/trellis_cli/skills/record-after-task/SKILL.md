@@ -42,7 +42,7 @@ save_experience(trace_json='{
     "summary": "<2-3 sentences: what changed and why it works>",
     "metrics": {"tests_passed": 12}
   },
-  "context": {"domain": "payments",
+  "context": {"domain": "acme/payments",
               "agent_id": "claude-code"},
   "metadata": {"repo": "acme/payments"}
 }')
