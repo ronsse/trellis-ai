@@ -1,0 +1,54 @@
+"""Fill a key's default domain into a trace that left ``context.domain`` empty.
+
+Write side only (decision-ledger D-6). A trace written over MCP
+(``save_experience``, ``execute_mutation`` ``trace.ingest``) or REST
+(``POST /traces``) with a key whose ``defaults.domain`` is set, and whose own
+``context.domain`` is missing or blank, is stored with the key's domain. A
+domain the caller sent always wins. No read surface calls this: a default fed
+into a pack would narrow it through the domain scope gate (D-5).
+
+The fill is recorded in the trace's free-form ``metadata`` as
+``domain_source: "api_key_default"``, so an analysis can tell a declared domain
+from a filled one. A trace the server does not fill is returned untouched,
+whatever its metadata says, so a CLI or auth-off write is byte-for-byte what it
+was; ``metadata`` is caller-writable, so ``domain_source`` is a record of the
+fill, not proof of one. When the server fills, a caller's own differing
+``domain_source`` is kept as ``domain_source_unverified`` (the
+``<field>_unverified`` idiom of :mod:`trellis.extract.evidence`).
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from trellis.schemas.trace import Trace
+    from trellis.stores.base.api_key import ApiKeyDefaults
+
+#: The trace metadata key recording where ``context.domain`` came from.
+DOMAIN_SOURCE_KEY = "domain_source"
+#: Where a caller's value of :data:`DOMAIN_SOURCE_KEY` goes when the server's
+#: own reading takes the key.
+DOMAIN_SOURCE_UNVERIFIED_KEY = "domain_source_unverified"
+#: :data:`DOMAIN_SOURCE_KEY`'s value on a trace the server filled.
+DOMAIN_SOURCE_API_KEY_DEFAULT = "api_key_default"
+
+
+def apply_key_default_domain(trace: Trace, defaults: ApiKeyDefaults | None) -> Trace:
+    """``trace`` with the key's default domain filled in, when it applies.
+
+    Returns ``trace`` itself (the same object) when it does not apply: no
+    default, or a ``context.domain`` the caller set. A blank
+    ``context.domain`` counts as omitted.
+    """
+    default = defaults.domain if defaults is not None else None
+    declared = trace.context.domain
+    if not default or (declared and declared.strip()):
+        return trace
+    metadata = dict(trace.metadata)
+    supplied = metadata.get(DOMAIN_SOURCE_KEY)
+    if supplied is not None and supplied != DOMAIN_SOURCE_API_KEY_DEFAULT:
+        metadata[DOMAIN_SOURCE_UNVERIFIED_KEY] = supplied
+    metadata[DOMAIN_SOURCE_KEY] = DOMAIN_SOURCE_API_KEY_DEFAULT
+    context = trace.context.model_copy(update={"domain": default})
+    return trace.model_copy(update={"context": context, "metadata": metadata})

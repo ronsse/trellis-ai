@@ -176,6 +176,7 @@ ROSTER: dict[str, str] = {
     "api_keys:list_api_keys": ADMIN,  # GET /api-keys
     "api_keys:mint_api_key": ADMIN,  # POST /api-keys
     "api_keys:revoke_api_key": ADMIN,  # DELETE /api-keys/{key_id}
+    "api_keys:set_api_key_defaults": ADMIN,  # PUT /api-keys/{key_id}/defaults
     "version:api_version": FREE,  # GET /api/version
 }
 
@@ -480,7 +481,7 @@ def test_every_rest_route_is_rostered_and_its_claim_holds() -> None:
     # handler functions (one handler carries two routes).
     assert_hand_read_floor(
         len(route_names(sources)),
-        79,
+        80,
         subject="REST route handlers",
         hint="a route module was skipped, or the decorator spelling changed",
     )

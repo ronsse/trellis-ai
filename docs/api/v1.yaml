@@ -315,6 +315,24 @@ components:
       - timeout_seconds
       title: AdminJobSummary
       type: object
+    ApiKeyDefaultsBody:
+      additionalProperties: false
+      description: 'A key''s defaults: filled into a write that omits the field.
+
+
+        One field, ``domain``: stored on a trace the key writes without a
+
+        ``context.domain`` (a value the trace sets wins). Write side only; no read
+
+        route uses it. Omitted or ``null``, the key sets no default.'
+      properties:
+        domain:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Domain
+      title: ApiKeyDefaultsBody
+      type: object
     ApiKeyMintRequest:
       additionalProperties: false
       description: 'Body for ``POST /api/v1/api-keys``.
@@ -326,6 +344,10 @@ components:
 
         only as ``read,external`` on both surfaces.'
       properties:
+        defaults:
+          anyOf:
+          - $ref: '#/components/schemas/ApiKeyDefaultsBody'
+          - type: 'null'
         name:
           title: Name
           type: string
@@ -340,6 +362,19 @@ components:
       - name
       - scopes
       title: ApiKeyMintRequest
+      type: object
+    ApiKeySetDefaultsRequest:
+      additionalProperties: false
+      description: 'Body for ``PUT /api/v1/api-keys/{key_id}/defaults``.
+
+
+        Replaces the whole block; ``null`` (or an empty body) removes it.'
+      properties:
+        defaults:
+          anyOf:
+          - $ref: '#/components/schemas/ApiKeyDefaultsBody'
+          - type: 'null'
+      title: ApiKeySetDefaultsRequest
       type: object
     AxisReportResponse:
       additionalProperties: false
@@ -4294,6 +4329,43 @@ paths:
       security:
       - APIKeyHeader: []
       summary: Revoke Api Key
+      tags:
+      - api-keys
+  /api/v1/api-keys/{key_id}/defaults:
+    put:
+      description: Replace a live key's defaults block; ``null`` or an empty body clears it.
+      operationId: set_api_key_defaults_api_v1_api_keys__key_id__defaults_put
+      parameters:
+      - in: path
+        name: key_id
+        required: true
+        schema:
+          title: Key Id
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiKeySetDefaultsRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                title: Response Set Api Key Defaults Api V1 Api Keys  Key Id  Defaults Put
+                type: object
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      security:
+      - APIKeyHeader: []
+      summary: Set Api Key Defaults
       tags:
       - api-keys
   /api/v1/classify/candidates:

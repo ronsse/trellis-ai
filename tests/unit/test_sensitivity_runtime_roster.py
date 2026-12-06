@@ -201,16 +201,17 @@ def real_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAP
 
 def test_every_route_the_app_serves_is_rostered(real_app: FastAPI) -> None:
     handlers, unexplained = served_handlers(real_app)
-    # Hand read: 79 rostered handler functions, one of which serves two routes.
+    # Hand read: 80 rostered handler functions, one of which serves two routes
+    # (79 before PUT /api-keys/{key_id}/defaults).
     assert_hand_read_floor(
         len(handlers),
-        79,
+        80,
         subject="handlers the running app serves",
         hint="a router was not walked, or the route object's shape changed",
     )
     assert_hand_read_floor(
         sum(len(paths) for paths in handlers.values()),
-        80,
+        81,
         subject="routes the running app serves through those handlers",
         hint="a router was not walked, or the route object's shape changed",
     )

@@ -10,7 +10,7 @@ import structlog
 
 from trellis.core.base import utc_now
 from trellis.errors import StoreError
-from trellis.stores.base.api_key import ApiKeyRecord, ApiKeyStore
+from trellis.stores.base.api_key import ApiKeyDefaults, ApiKeyRecord, ApiKeyStore
 from trellis.stores.sqlite.base import SQLiteStoreBase
 
 logger = structlog.get_logger(__name__)
@@ -23,8 +23,13 @@ CREATE TABLE IF NOT EXISTS trellis_api_keys (
     scopes TEXT NOT NULL DEFAULT '[]',
     secret_hash TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    defaults TEXT
 )"""
+
+#: Columns added after the first release. An existing table lacks them; they
+#: are NULL-default so every old row reads as "no defaults".
+_ADDED_COLUMNS = (("defaults", "TEXT"),)
 
 _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_api_keys_created ON trellis_api_keys(created_at)",
@@ -34,14 +39,31 @@ _CREATE_INDEXES = [
 class SQLiteApiKeyStore(SQLiteStoreBase, ApiKeyStore):
     """SQLite-backed :class:`ApiKeyRecord` store.
 
-    Rows are append-then-revoke; ``revoke`` is the only mutation after
-    ``create`` and it only ever moves ``revoked_at`` from NULL to a
-    timestamp.
+    Rows are append-then-revoke: ``revoke`` only ever moves ``revoked_at``
+    from NULL to a timestamp, and ``set_defaults`` rewrites only the
+    non-credential ``defaults`` column of a live key.
     """
 
     def _init_schema(self) -> None:
         cur = self._conn.cursor()
         cur.execute(_CREATE_TABLE)
+        for column, ddl in _ADDED_COLUMNS:
+            present = {
+                row[1] for row in cur.execute("PRAGMA table_info(trellis_api_keys)")
+            }
+            if column in present:
+                continue
+            try:
+                cur.execute(f"ALTER TABLE trellis_api_keys ADD COLUMN {column} {ddl}")
+            except sqlite3.OperationalError as exc:
+                # A concurrent opener (host CLI beside a container) added the
+                # column between the check and the ALTER. Anything else, or a
+                # column that is still absent, is a real failure.
+                recheck = {
+                    row[1] for row in cur.execute("PRAGMA table_info(trellis_api_keys)")
+                }
+                if "duplicate column name" not in str(exc) or column not in recheck:
+                    raise
         for idx_sql in _CREATE_INDEXES:
             cur.execute(idx_sql)
         self._conn.commit()
@@ -54,8 +76,9 @@ class SQLiteApiKeyStore(SQLiteStoreBase, ApiKeyStore):
             with conn:  # commits on success, rolls back on an exception
                 conn.execute(
                     "INSERT INTO trellis_api_keys ("
-                    "key_id, name, scopes, secret_hash, created_at, revoked_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    "key_id, name, scopes, secret_hash, created_at, revoked_at,"
+                    " defaults"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.key_id,
                         record.name,
@@ -63,6 +86,7 @@ class SQLiteApiKeyStore(SQLiteStoreBase, ApiKeyStore):
                         record.secret_hash,
                         record.created_at.isoformat(),
                         record.revoked_at.isoformat() if record.revoked_at else None,
+                        _dump_defaults(record.defaults),
                     ),
                 )
         except sqlite3.IntegrityError as exc:
@@ -97,6 +121,15 @@ class SQLiteApiKeyStore(SQLiteStoreBase, ApiKeyStore):
         logger.info("api_key.revoked", key_id=key_id)
         return True
 
+    def set_defaults(self, key_id: str, defaults: ApiKeyDefaults | None) -> bool:
+        with self._conn as conn:  # commits on success, rolls back on an exception
+            cur = conn.execute(
+                "UPDATE trellis_api_keys SET defaults = ?"
+                " WHERE key_id = ? AND revoked_at IS NULL",
+                (_dump_defaults(defaults), key_id),
+            )
+        return cur.rowcount > 0
+
     # -- queries -------------------------------------------------------------
 
     def get(self, key_id: str) -> ApiKeyRecord | None:
@@ -126,4 +159,16 @@ class SQLiteApiKeyStore(SQLiteStoreBase, ApiKeyStore):
             revoked_at=(
                 datetime.fromisoformat(row["revoked_at"]) if row["revoked_at"] else None
             ),
+            defaults=_load_defaults(row["defaults"]),
         )
+
+
+def _dump_defaults(defaults: ApiKeyDefaults | None) -> str | None:
+    """The stored form of a defaults block: ``None`` for no block at all."""
+    if defaults is None or defaults.is_empty():
+        return None
+    return defaults.model_dump_json(exclude_none=True)
+
+
+def _load_defaults(raw: str | None) -> ApiKeyDefaults | None:
+    return ApiKeyDefaults.model_validate_json(raw) if raw else None

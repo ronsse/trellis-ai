@@ -142,6 +142,39 @@ Context in which a trace was executed.
 }
 ```
 
+**A key's default domain.** A trace written over MCP (`save_experience`,
+`execute_mutation` `trace.ingest`) or `POST /traces` with an API key that carries a
+default domain, and whose own `domain` is missing or blank, is stored with the key's
+domain and with `metadata["domain_source"] = "api_key_default"`; a different
+`domain_source` the caller sent is kept as `metadata["domain_source_unverified"]`. A
+domain the trace set is stored as sent. See
+[operations.md → Per-key default domain](operations.md#per-key-default-domain).
+
+---
+
+## ApiKeyRecord
+
+One scoped API credential, as the key store holds it. Listings
+(`trellis admin api-keys list`, `GET /api-keys`) never show `secret_hash`.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `key_id` | `string` | **Yes** | -- | 12 hex characters, the public half of the token |
+| `name` | `string` | **Yes** | -- | 1 to 120 characters, no control character |
+| `scopes` | `list[string]` | **Yes** | -- | `read`, `ingest`, `mutate`, `admin`, `external` |
+| `secret_hash` | `string` | **Yes** | -- | SHA-256 of the secret half; never listed |
+| `created_at` | `datetime` | No | UTC now | Mint time |
+| `revoked_at` | `datetime` or `null` | No | `null` | `null` while the key is live |
+| `defaults` | `ApiKeyDefaults` or `null` | No | `null` | Values filled into a write that omitted them |
+
+### ApiKeyDefaults
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `domain` | `string` or `null` | No | `null` | Filled into a trace's empty `context.domain` (write side only; reads ignore it) |
+
+Extra fields are forbidden, as everywhere. `{}` and `null` both mean "no defaults".
+
 ---
 
 ## EvidenceRef

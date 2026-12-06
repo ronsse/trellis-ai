@@ -10,6 +10,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from trellis.auth import SCOPE_ADMIN, SCOPE_MUTATE, scopes_satisfy
+from trellis.auth.trace_defaults import apply_key_default_domain
 from trellis.core.error_sanitize import (
     describe_validation_error,
     sanitize_error_message,
@@ -108,6 +109,9 @@ def ingest_trace(
             status_code=422,
             detail=f"Invalid trace: {describe_validation_error(exc)}",
         ) from exc
+    # A key's default domain fills an omitted ``context.domain`` before ingest
+    # (a stored trace is immutable); a domain the body set is kept.
+    trace = apply_key_default_domain(trace, ctx.defaults)
 
     registry = get_registry()
     executor = build_curate_executor(registry, clearance=request_clearance(ctx))

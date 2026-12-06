@@ -183,11 +183,20 @@ repository's domain, in the follow-up PR that applies T-9's definition. No serve
 **Reopen if:** T-9's new-names rate does not fall for agents whose instruction file
 carries the line; a declaration the client ignores is the case per-key defaults exist for.
 
-**Pending:** the per-key `defaults` block of #1192 (parked draft) moves the declaration
-onto the credential, so a scheduled agent cannot omit it. **Recommendation:** unpark that
-part at the first multi-agent pilot. It carries an additive key-table migration, which
-reaches a shared SQLite file at the next open after a pull, so it needs the operator.
-**Shipped default:** none; #1192 stays a draft and keys carry no defaults.
+**Taken 2026-12-06 (owner): a per-key default domain, write side only.** The `defaults`
+block of #1192 (parked draft), reduced to `domain`, moves the declaration onto the
+credential, so a scheduled agent cannot omit it. A trace written with the key over MCP
+(`save_experience`, `execute_mutation` `trace.ingest`) or `POST /traces` whose
+`context.domain` is empty gets the key's value and `metadata["domain_source"] =
+"api_key_default"`; a domain the caller sent wins. **Reads do not consume it**, because of
+D-5: fed into a pack, search or MCP context read, the default would narrow it through
+`_passes_domain_scope`, and the serving holdout runs until 2026-12-23. The rest of #1192
+(`agent_id`, `team`, `session_id_prefix`, rotate, `expires_at`, the MCP read tier) stays
+parked. The additive key-table column reaches a shared SQLite file at the next open after
+a pull, so that pull is a migration. **Shipped default:** keys carry no defaults until an
+operator sets one.
+**Reopen if** (in addition to the above): D-5 is resolved toward demote-not-drop, then
+reconsider read-side use.
 **Rejected for now:** a new `project` or `role` field on `TraceContext`, a schema change
 on an immutable record when `domain`, `agent_id` and `workflow_id` already cover it once
 their meanings are fixed.
