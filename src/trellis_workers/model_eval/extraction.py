@@ -364,7 +364,12 @@ def _arm_registry(arm: LLMExtractionArm) -> StoreRegistry:
 
 
 def arm_route_is_local(arm: LLMExtractionArm) -> bool:
-    """Whether the arm's route is declared local, read as production reads it.
+    """Whether the arm's extraction route is declared local, as production reads it."""
+    return route_is_local(arm, LLMConsumer.MEMORY_EXTRACTION)
+
+
+def route_is_local(arm: LLMExtractionArm, consumer: LLMConsumer) -> bool:
+    """Whether the arm's route for *consumer* is declared local, as production reads it.
 
     A malformed declaration (``local: true`` on a hosted default endpoint) is
     refused here, where production's client build would refuse it, naming the
@@ -372,27 +377,30 @@ def arm_route_is_local(arm: LLMExtractionArm) -> bool:
     """
     registry = _arm_registry(arm)
     try:
-        registry.llm_route(LLMConsumer.MEMORY_EXTRACTION)
+        registry.llm_route(consumer)
     except LLMRoutingError as exc:
         msg = (
             f"arm {arm.name!r}: its llm route is not usable "
             f"({type(exc).__name__}); check local, provider and base_url"
         )
         raise EvalConfigError(msg) from None
-    return EgressGate.for_route(registry, LLMConsumer.MEMORY_EXTRACTION, None).local
+    return EgressGate.for_route(registry, consumer, None).local
 
 
 def build_arm_client(arm: LLMExtractionArm) -> LLMClient:
-    """The arm's ``LLMClient``, built by the registry's own provider code.
+    """The arm's ``LLMClient`` for memory extraction, built by the registry."""
+    return build_client_for(arm, LLMConsumer.MEMORY_EXTRACTION)
+
+
+def build_client_for(arm: LLMExtractionArm, consumer: LLMConsumer) -> LLMClient:
+    """The arm's ``LLMClient`` for *consumer*, built by the registry's provider code.
 
     An unset ``api_key_env`` variable is refused before the registry runs,
     because the registry's debug event names the variable.
     """
     refuse_unset_api_key_env(arm.name, arm.api_key_env)
     try:
-        client = _arm_registry(arm).build_llm_client(
-            consumer=LLMConsumer.MEMORY_EXTRACTION
-        )
+        client = _arm_registry(arm).build_llm_client(consumer=consumer)
     except (BackendNotInstalledError, LLMRoutingError) as exc:
         msg = f"arm {arm.name!r}: no LLM client could be built ({type(exc).__name__})"
         raise EvalConfigError(msg) from None
@@ -419,9 +427,14 @@ class GuardedClient:
     typed. It keeps the reply's text and usage, which the extractor drops:
     the eval re-derives the parser's salvage verdict and the token split
     from them.
+
+    ``timeout=None`` sets no timeout of its own, for a caller that already
+    applies one and must see its own ``TimeoutError`` (the reconcile eval,
+    whose :func:`~trellis.mcp.reconcile.judge_reconcile` tells a timeout from
+    a model error); the outer cancellation passes through unscrubbed.
     """
 
-    def __init__(self, inner: LLMClient, *, timeout: float) -> None:
+    def __init__(self, inner: LLMClient, *, timeout: float | None) -> None:
         self._inner = inner
         self._timeout = timeout
         #: Read by :class:`~trellis.extract.llm.LLMExtractor` for the model's
