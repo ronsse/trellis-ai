@@ -493,6 +493,8 @@ def run_capture(
             session_records = [
                 SyncRecord(
                     doc_id=candidate.doc_id,
+                    # Stored as ``metadata.source_path``, but a logical label,
+                    # not a path: the transcript is found by ``session_id``.
                     source_key=f"session/{candidate.session_id}#{i}",
                     content=candidate.content,
                     handler_metadata=_candidate_metadata(candidate),

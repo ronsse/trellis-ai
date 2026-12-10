@@ -426,7 +426,7 @@ The validated core of a stored document's metadata dict. Documents are stored wi
 |-------|------|----------|---------|-------------|
 | `title` | `string` or `null` | No | `null` | Human-readable title (frontmatter `title`, conversation name) |
 | `source_system` | `string` or `null` | No | `null` | Corpus namespace the document was ingested under |
-| `source_path` | `string` or `null` | No | `null` | Human-readable source locator (relpath, conversation title) |
+| `source_path` | `string` or `null` | No | `null` | Human-readable source locator (relpath, conversation title). Not always a path: a session-capture memory's is the label `session/<session_id>#<n>` (see `session-auto-capture.md`) |
 | `document_form` | `string` or `null` | No | `null` | Provenance / format — `conversation`, `entity_summary`, … Open vocabulary. **Not** the `ContentTags.content_type` facet |
 | `content_type` | `string` or `null` | No | `null` | **Deprecated** flat mirror of `ContentTags.content_type`; only in-vocabulary values are accepted |
 | `content_tags` | `dict` or `null` | No | `null` | JSON dump of `ContentTags` |

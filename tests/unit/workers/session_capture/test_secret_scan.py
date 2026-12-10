@@ -202,8 +202,9 @@ def test_stated_limits_of_the_exemption() -> None:
     ],
 )
 def test_credential_named_assignment_is_never_exempt(line: str) -> None:
-    # ``key_value_secret`` does not match a prefixed name, so the entropy
-    # heuristic is the only check these lines get.
+    # Every value here is built of words, so ``key_value_secret`` exempts the
+    # prefixed names (#1329) and the entropy heuristic is the only check these
+    # lines get.
     assert secret_scan.scan(line) == [secret_scan.HIGH_ENTROPY_CLASS], line
 
 
@@ -253,3 +254,98 @@ def test_short_groups_and_plus_joined_groups_stay_blocked() -> None:
     assert secret_scan.scan("qzxvb+nmkwr+tpghj+ldfsc+yeiua") == [
         secret_scan.HIGH_ENTROPY_CLASS
     ]
+
+
+# -- key_value_secret: the prefixed and quoted shapes (#1329) ---------------
+#
+# The value is assembled from parts and reads as fake: mixed case and digits,
+# so it is not built of words, and short enough that the entropy heuristic
+# never sees it after a ``:``.
+
+_FAKE_VALUE = "FAKE" + "x9Qz" + "7Lw2"
+_KV = "key_value_secret"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"MY_SERVICE_API_KEY={_FAKE_VALUE}",
+        f"MY_SERVICE_API_KEY: {_FAKE_VALUE}",
+        f"export MY_SERVICE_API_KEY='{_FAKE_VALUE}'",
+        f"GITHUB_TOKEN: {_FAKE_VALUE}",
+        f"db_password: {_FAKE_VALUE}.",
+        f"STRIPE_CLIENT_SECRET = {_FAKE_VALUE}",
+        f'"api_key": "{_FAKE_VALUE}"',
+        f"{{'MY_SERVICE_API_KEY': '{_FAKE_VALUE}'}}",
+        f'password: "{_FAKE_VALUE}"',
+    ],
+)
+def test_key_value_matches_prefixed_and_quoted_names(line: str) -> None:
+    assert _KV in secret_scan.scan(f"the config held {line} at the time")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f"api_key: {_FAKE_VALUE}", f"api_key:{_FAKE_VALUE}", f"api_key = {_FAKE_VALUE}"],
+)
+def test_key_value_colon_form_was_already_matched(line: str) -> None:
+    # The original pattern took ``[:=]``; pinned, since #1329 listed it as missed.
+    assert secret_scan._PATTERNS[_KV].search(line)
+    assert _KV in secret_scan.scan(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "MY_SERVICE_API_KEY: required.",
+        '"password": "placeholder"',
+        "GITHUB_TOKEN: provided by the workflow",
+        "the DB_PASSWORD: rotated weekly by the operator",
+        "MY_SERVICE_API_KEY=${MY_SERVICE_API_KEY}",
+        "MY_SERVICE_API_KEY: $MY_SERVICE_API_KEY",
+        "set SIGNING_TOKEN=%SIGNING_TOKEN% in the shell",
+        "api_key: the key you were given",
+    ],
+)
+def test_word_built_values_are_exempt_in_the_added_shapes(line: str) -> None:
+    assert secret_scan.scan(line) == [], line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"api_keys: {_FAKE_VALUE}",
+        f"api_key_id: {_FAKE_VALUE}",
+        f"TOKEN_TYPE: {_FAKE_VALUE}",
+        f"max_tokens: {_FAKE_VALUE}",
+        f"turnkey: {_FAKE_VALUE}",
+        f"mytoken: {_FAKE_VALUE}",
+        f"passwords: {_FAKE_VALUE}",
+        f"MY_SERVICE_API_KEY {_FAKE_VALUE}",
+    ],
+)
+def test_widened_key_value_does_not_over_match(line: str) -> None:
+    # The keyword must end the name, after ``_`` or ``-`` or nothing, and an
+    # assignment must follow.
+    assert _KV not in secret_scan.scan(line), line
+
+
+def test_monkey_is_not_a_key_name() -> None:
+    # ``key`` inside another word is not a credential name; the long token
+    # still reaches the entropy heuristic as before.
+    line = "monkey=" + "kJ8xQ2vB9nM4wZ7pR1sT6yU3"
+    assert secret_scan.scan(line) == [secret_scan.HIGH_ENTROPY_CLASS]
+
+
+def test_original_shapes_keep_no_exemption() -> None:
+    # The exemption narrows only what #1329 added: a bare keyword assigned a
+    # word-built value is still a hit, as it was before.
+    assert _KV in secret_scan.scan("password: placeholder")
+    assert _KV in secret_scan.scan("api_key=Winter2024")
+
+
+def test_widening_leaves_the_entropy_class_alone() -> None:
+    # A prefixed line the entropy class blocked before is still blocked by it,
+    # and one it let through is still let through by it.
+    assert secret_scan._has_high_entropy_token("DB_PASSWORD=Winter2024")
+    assert not secret_scan._has_high_entropy_token(f"GITHUB_TOKEN: {_FAKE_VALUE}")

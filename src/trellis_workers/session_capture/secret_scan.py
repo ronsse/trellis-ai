@@ -12,7 +12,10 @@ a memory doc would be served back to every future session.
 
 The regex classes are the ones named in the #255 implementation guide:
 
-* ``key_value_secret`` — ``api_key=...`` / ``password: ...`` style pairs.
+* ``key_value_secret`` — ``api_key=...`` / ``password: ...`` style pairs,
+  and (#1329) a prefixed name (``MY_SERVICE_API_KEY=...``) or a quoted one
+  (``"api_key": "..."``). The two added shapes exempt a value built of words
+  (see :func:`_has_widened_key_value`); the original shapes exempt nothing.
 * ``bearer_token`` — ``Authorization: Bearer <token>`` headers.
 * ``op_ref`` — secrets-manager URI references (the ``op`` URI scheme).
 * ``pem_private_key`` — ``-----BEGIN ... PRIVATE KEY-----`` blocks.
@@ -42,10 +45,12 @@ number, or a ULID, and at least one part holds a real word. One part that
 mixes case and digits the way random text does keeps the whole token in
 scope. A ``NAME=value`` token is never exempt when the text before its last
 ``=`` contains ``pass``, ``pwd``, ``secret``, ``token``, ``key``, ``cred``,
-``salt`` or ``signing``, because the ``key_value_secret`` pattern does not
-match a prefixed name such as ``DB_PASSWORD`` and this heuristic is the only
-check such a line gets. The match is a substring, so an ordinary setting
-whose name contains one of those words stays blocked when it is long enough.
+``salt`` or ``signing``, because this heuristic is the only check a line such
+as ``PGPASSWORD=...``, ``JWT_SIGNING=...`` or a word-built
+``DB_PASSWORD=Winter2024`` gets: ``key_value_secret`` matches a prefixed name
+only when the keyword ends it and the value is not built of words. The match
+is a substring, so an ordinary setting whose name contains one of those words
+stays blocked when it is long enough.
 
 Limits, stated rather than fixed. A hex string never reaches 4.0 bits/char,
 so a bare hex key passes, as it did before. Letters of one case shape in
@@ -73,12 +78,22 @@ _ENTROPY_MIN_LEN = 20
 #: ~3.0-4.0 over its alphabet; random base64/hex tokens exceed ~4.0.
 _ENTROPY_THRESHOLD = 4.0
 
+#: The credential names ``key_value_secret`` looks for.
+_KEY_VALUE_KEYWORDS = (
+    r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|"
+    r"auth[_-]?token|token|password|passwd|pwd|client[_-]?secret"
+)
+
+#: The class name of the ``name = value`` pattern, kept as a constant because
+#: :func:`scan` also reports it for the widened shapes below.
+KEY_VALUE_CLASS = "key_value_secret"
+
 #: Named, ordered regex classes. The values are compiled once at import.
 _PATTERNS: dict[str, re.Pattern[str]] = {
-    "key_value_secret": re.compile(
-        r"(?i)\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|"
-        r"auth[_-]?token|token|password|passwd|pwd|client[_-]?secret)\b"
-        r"\s*[:=]\s*['\"]?[^\s'\"]{6,}"
+    # The original shape: the keyword as a whole name, then ``:`` or ``=``.
+    # A match is a hit whatever the value is.
+    KEY_VALUE_CLASS: re.compile(
+        rf"(?i)\b(?:{_KEY_VALUE_KEYWORDS})\b\s*[:=]\s*['\"]?[^\s'\"]{{6,}}"
     ),
     "bearer_token": re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{10,}=*"),
     "op_ref": re.compile(re.escape(_OP_SCHEME) + r"[^\s'\"]+"),
@@ -92,6 +107,30 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     # low-entropy by construction, so the entropy heuristic never sees them.
     "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
 }
+
+#: The shapes ``key_value_secret`` gained in #1329: a name that ends in the
+#: keyword after a ``_`` prefix (``MY_SERVICE_API_KEY=``, ``db_password:``;
+#: a ``-`` prefix such as ``db-password`` already matched the original
+#: pattern, since ``-`` ends a word) and a quoted name (``"api_key": "..."``,
+#: the JSON and dict form). A plain ``api_key: value`` already matched. The
+#: keyword must end the name, and the prefix must end at ``_`` or ``-``, so
+#: ``api_keys``, ``api_key_id`` and ``monkey`` do not match. This pattern also
+#: matches every original shape; :func:`scan` only consults it when the
+#: original pattern did not match, so those keep their unexempted verdict.
+_KEY_VALUE_WIDENED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*"
+    rf"(?:{_KEY_VALUE_KEYWORDS})\b['\"]?\s*[:=]\s*['\"]?"
+    r"(?P<value>[^\s'\"]{6,})"
+)
+
+#: Punctuation a value picks up from the sentence or structure around it.
+_VALUE_TRIM = ".,;:)]}>"
+
+#: A reference to a value held elsewhere, not the value itself:
+#: ``$NAME``, ``${NAME}``, ``%NAME%``.
+_VALUE_REFERENCE_RE = re.compile(
+    r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%"
+)
 
 #: Token shape fed to the entropy heuristic (base64 / hex / url-safe).
 _TOKEN_RE = re.compile(rf"[A-Za-z0-9+/=_\-]{{{_ENTROPY_MIN_LEN},}}")
@@ -140,6 +179,25 @@ def _is_built_of_words(token: str) -> bool:
     return any(_ULID_RE.fullmatch(part) or _REAL_WORD_RE.search(part) for part in parts)
 
 
+def _has_widened_key_value(text: str) -> bool:
+    """``True`` iff a #1329 shape assigns a value that is not built of words.
+
+    The exemption is the one the entropy class has (:func:`_is_built_of_words`),
+    applied to the value alone, so ``MY_SERVICE_API_KEY: required`` or
+    ``"password": "placeholder"`` in prose is not a hit. It only narrows what
+    these shapes add: before #1329 such a line reached the entropy heuristic
+    alone, and that heuristic still sees it and still refuses its exemption to
+    a credential-named ``NAME=value`` token.
+    """
+    for match in _KEY_VALUE_WIDENED_RE.finditer(text):
+        value = match.group("value").rstrip(_VALUE_TRIM)
+        if _VALUE_REFERENCE_RE.fullmatch(value):
+            continue
+        if not _is_built_of_words(value):
+            return True
+    return False
+
+
 #: The high-entropy class name, kept as a constant so callers can special-case.
 HIGH_ENTROPY_CLASS = "high_entropy_string"
 
@@ -183,6 +241,8 @@ def scan(text: str) -> list[str]:
     for name, pattern in _PATTERNS.items():
         if pattern.search(text):
             hits.add(name)
+    if KEY_VALUE_CLASS not in hits and _has_widened_key_value(text):
+        hits.add(KEY_VALUE_CLASS)
     if _has_high_entropy_token(text):
         hits.add(HIGH_ENTROPY_CLASS)
     return sorted(hits)
