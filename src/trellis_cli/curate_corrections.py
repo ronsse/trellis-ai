@@ -15,16 +15,23 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   never decides it. A document already holding the corrected text is reused
   only when it is the own successor; any other is a refusal naming it. An
   ``apply`` that stamped the target but did not record the verdict is resumed
-  by re-running it, unless that successor was archived since. The target is
-  then withheld only by the pairwise supersession rule: while its successor is
-  a candidate in the same pack. One ``apply`` of a proposal runs at a time: it
-  holds an exclusive lock file under the stores directory for its whole run,
-  and a second process that cannot take it is refused (``apply_in_progress``)
-  before reading anything. The lock decides only who may run now, never which
-  document is the successor. The successor carries the target's ``title``,
-  ``uri``, ``domain`` and ``content_tags`` (less its ``signal_quality``
-  verdict on the old text) beside its label.
-* ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else.
+  by re-running it, after the same checks a first apply runs (less the
+  superseded stamp it left), unless that successor was archived since. The
+  target is then withheld only by the pairwise supersession rule: while its
+  successor is a candidate in the same pack. One ``apply`` of a proposal runs
+  at a time: it holds an exclusive lock file under the stores directory for
+  its whole run, and a second process that cannot take it is refused
+  (``apply_in_progress``) before reading anything. The lock decides only who
+  may run now, never which document is the successor. The successor carries
+  the target's ``title``, ``uri``, ``domain`` and ``content_tags`` (less its
+  ``signal_quality`` and ``importance_scored_at``, which judged the old text)
+  beside its label.
+  An apply that a re-run check refuses after an earlier, interrupted apply
+  (a resume, or one whose successor was never stamped or lost its stamp)
+  names that successor and the target, since the earlier run's writes stay.
+* ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
+  earlier ``apply`` left a successor that is not archived, it names it in a
+  warning (``live_successor_ids``): rejecting does not withdraw it.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 ``--format``.
@@ -47,7 +54,9 @@ from trellis.core.ids import generate_ulid
 from trellis.feedback.corrections import (
     CORRECTION_STATUSES,
     CORRECTIONS_CLI_SURFACE,
+    NOTHING_WRITTEN_SUFFIX,
     CorrectionProposal,
+    CorrectionRefusal,
     CorrectionStatus,
     apply_started_successor_ids,
     correction_refusal,
@@ -267,6 +276,10 @@ _UNCARRIED_TAG_FIELDS = ("signal_quality", "importance_scored_at")
 #: Directory under the stores directory holding ``apply`` lock files.
 _LOCK_DIRNAME = "locks"
 
+#: No governed command archives one document by id: ``curate prune`` archives
+#: by criteria and ``curate restore`` only un-archives.
+NO_SINGLE_ARCHIVE_COMMAND = "no governed command archives a single document today"
+
 
 def _carried_metadata(target_metadata: dict[str, Any]) -> dict[str, Any]:
     """The target's title, uri, domain and content tags, for its successor."""
@@ -324,6 +337,129 @@ def _apply_lock(registry: StoreRegistry, proposal_id: str) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _check(
+    registry: StoreRegistry,
+    proposal: CorrectionProposal,
+    *,
+    resuming_successor: str | None = None,
+) -> tuple[CorrectionRefusal | None, dict[str, Any] | None]:
+    """Every check ``propose_correction`` ran, against the stores as they are."""
+    return correction_refusal(
+        registry,
+        item_id=proposal.target_id,
+        corrected_content=proposal.corrected_content,
+        reason=proposal.reason,
+        clearance=_CLI_CLEARANCE,
+        pack_id=proposal.pack_id,
+        evidence_uri=proposal.evidence_uri,
+        resuming_successor=resuming_successor,
+    )
+
+
+def _require_applicable(
+    registry: StoreRegistry, proposal: CorrectionProposal, started_ids: list[str]
+) -> dict[str, Any]:
+    """Re-run every check on an apply not resuming a stamp; return the target.
+
+    An earlier apply of this proposal may have written a successor without
+    stamping the target, or the target may have lost that stamp since (an
+    archive replaces it). Then the refusal cannot say nothing was written: it
+    names the newest such successor, live before archived, and says what is
+    served.
+    """
+    refusal, target = _check(registry, proposal)
+    if refusal is None and target is not None:
+        return target
+    reason = refusal.reason if refusal is not None else "target_missing"
+    check = refusal.message if refusal is not None else "target missing"
+    earlier = _started_successors(registry, started_ids)
+    if not earlier:
+        msg = f"cannot apply {proposal.proposal_id}: {check}"
+        raise _RefusedError(msg, EXIT_VALIDATION, refusal=reason)
+    live = [sid for sid, archived in earlier if not archived]
+    successor_id = live[-1] if live else earlier[-1][0]
+    check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
+    if live:
+        state = (
+            f"An earlier apply wrote {successor_id}, and "
+            f"{_served_state(registry, proposal, [successor_id])}. The proposal "
+            "stays pending: remove the cause and re-run apply to finish the "
+            f"correction, or reject the proposal and archive {successor_id} "
+            "directly in the document store to withdraw it "
+            f"({NO_SINGLE_ARCHIVE_COMMAND})"
+        )
+    else:
+        state = (
+            f"An earlier apply wrote {successor_id}, archived since, so it is not "
+            "served. The proposal stays pending: reject it to withdraw the "
+            f"correction, or remove the cause, restore {successor_id} and re-run "
+            "apply to finish it"
+        )
+    msg = f"cannot apply {proposal.proposal_id}: {check}. {state}"
+    raise _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal=reason,
+        target_id=proposal.target_id,
+        successor_id=successor_id,
+        successor_archived=not live,
+    )
+
+
+def _require_resumable(
+    registry: StoreRegistry,
+    proposal: CorrectionProposal,
+    successor_id: str,
+    successor: dict[str, Any],
+) -> None:
+    """Re-run the first apply's checks before finishing an earlier apply.
+
+    The same checks refuse a resume as a first apply, less the superseded
+    stamp this proposal's own earlier run left. Unlike a first apply's
+    refusal, this one cannot say nothing was written: the earlier run wrote
+    ``successor_id`` and stamped the target, so the refusal names both and
+    says what is served now. A failed check is reported before an archived
+    successor, so the advice is never to restore a successor the next apply
+    would refuse.
+    """
+    refusal, target = _check(registry, proposal, resuming_successor=successor_id)
+    if refusal is None and target is not None:
+        return
+    check = (
+        refusal.message.removesuffix(NOTHING_WRITTEN_SUFFIX)
+        if refusal is not None
+        else "target missing"
+    )
+    target_id = proposal.target_id
+    archived = is_archived(successor.get("metadata"))
+    if archived:
+        state = (
+            f"Its successor {successor_id}, written by an earlier apply, has been "
+            f"archived since, so {target_id} is served again while its superseded "
+            f"stamp still names {successor_id}. The proposal stays pending: reject "
+            f"it to withdraw the correction, or remove the cause, restore "
+            f"{successor_id} and re-run apply to finish it"
+        )
+    else:
+        state = (
+            f"Its successor {successor_id}, written by an earlier apply, currently "
+            f"supersedes {target_id} and is served in its place. The proposal "
+            "stays pending: remove the cause and re-run apply to finish the "
+            f"correction, or reject the proposal and archive {successor_id} "
+            "directly in the document store to withdraw it "
+            f"({NO_SINGLE_ARCHIVE_COMMAND})"
+        )
+    msg = f"cannot finish {proposal.proposal_id}: {check}. {state}"
+    raise _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal=refusal.reason if refusal is not None else "target_missing",
+        target_id=target_id,
+        successor_id=successor_id,
+        successor_archived=archived,
+    )
 
 
 def _record_apply_started(
@@ -415,27 +551,15 @@ def _apply_locked(
             else None
         )
         if resumed is not None:
+            # The same checks a first apply runs, less the superseded stamp
+            # this proposal's own earlier run left; a failed check before an
+            # archived successor.
+            _require_resumable(registry, proposal, *resumed)
             _refuse_archived(proposal, *resumed)
             return _record_applied(
                 registry, proposal, reason=reason, successor_id=resumed[0]
             )
-    refusal, target = correction_refusal(
-        registry,
-        item_id=proposal.target_id,
-        corrected_content=proposal.corrected_content,
-        reason=proposal.reason,
-        clearance=_CLI_CLEARANCE,
-        pack_id=proposal.pack_id,
-        evidence_uri=proposal.evidence_uri,
-    )
-    if refusal is not None or target is None:
-        message = refusal.message if refusal is not None else "target missing"
-        msg = f"cannot apply {proposal_id}: {message}"
-        raise _RefusedError(
-            msg,
-            EXIT_VALIDATION,
-            refusal=refusal.reason if refusal is not None else "target_missing",
-        )
+    target = _require_applicable(registry, proposal, started_ids)
 
     own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
     if own is not None:
@@ -532,15 +656,97 @@ def _reject_locked(
     if not reason.strip():
         msg = "--reason must not be blank"
         raise _RefusedError(msg, EXIT_VALIDATION)
+    # Read before the verdict is written, so a store error here leaves the
+    # proposal pending rather than rejected with no report.
+    live = [
+        sid
+        for sid, archived in _started_successors(
+            registry,
+            apply_started_successor_ids(
+                registry.operational.event_log, proposal.proposal_id
+            ),
+        )
+        if not archived
+    ]
+    warning = _live_successor_warning(registry, proposal, live) if live else None
     _require_success(
         _resolve(registry, proposal, decision="rejected", reason=reason),
         "the rejected verdict",
     )
-    return {
+    written: dict[str, Any] = {
         "proposal_id": proposal_id,
         "target_id": proposal.target_id,
         "proposal_status": "rejected",
+        "live_successor_ids": live,
     }
+    if warning is not None:
+        written["warning"] = warning
+    return written
+
+
+def _started_successors(
+    registry: StoreRegistry, started_ids: list[str]
+) -> list[tuple[str, bool]]:
+    """``(id, archived)`` for each of ``started_ids`` holding a visible document.
+
+    ``started_ids`` are the ids the proposal's apply-started events declared,
+    oldest first, and the result keeps that order.
+
+    A reject writes nothing but its verdict and a refused apply nothing at all,
+    so such a document stays as it is after either; both name it rather than
+    report that nothing was written.
+    """
+    document_store = registry.knowledge.document_store
+    found: list[tuple[str, bool]] = []
+    for successor_id in started_ids:
+        doc = visible_document(document_store, successor_id, clearance=_CLI_CLEARANCE)
+        if doc is not None:
+            found.append((successor_id, is_archived(doc.get("metadata"))))
+    return found
+
+
+def _served_state(
+    registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
+) -> str:
+    """What is served now, given the live successors ``live`` and the target."""
+    target_id = proposal.target_id
+    stored_target = visible_document(
+        registry.knowledge.document_store, target_id, clearance=_CLI_CLEARANCE
+    )
+    names = ", ".join(live)
+    verb = "is" if len(live) == 1 else "are"
+    if stored_target is None:
+        return f"{target_id} is not stored, and {names} {verb} served"
+    target_metadata = stored_target.get("metadata") or {}
+    if is_archived(target_metadata):
+        return (
+            f"{target_id} is archived, so {names} {verb} served with nothing "
+            "superseded by it"
+        )
+    stamped_by = declared_successor(target_metadata)
+    if stamped_by in live:
+        state = (
+            f"{target_id} is stamped superseded by {stamped_by}, which is served "
+            "in its place"
+        )
+        others = [sid for sid in live if sid != stamped_by]
+        if others:
+            other_verb = "is" if len(others) == 1 else "are"
+            state += f", and {', '.join(others)} {other_verb} served beside it"
+        return state
+    return f"{names} {verb} served beside {target_id}"
+
+
+def _live_successor_warning(
+    registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
+) -> str:
+    pronoun = "it" if len(live) == 1 else "them"
+    return (
+        f"an earlier apply of {proposal.proposal_id} wrote {', '.join(live)}, and "
+        f"{_served_state(registry, proposal, live)}. The reject does not withdraw "
+        f"that: archive {pronoun} directly in the document store "
+        f"({NO_SINGLE_ARCHIVE_COMMAND})"
+    )
 
 
 @corrections_app.command("list")
@@ -648,12 +854,16 @@ def reject_command(
     except _RefusedError as exc:
         _refused_output(output_format, exc)
         return
-    _finish(
-        output_format,
-        code=EXIT_OK,
-        payload=written,
-        text=[f"Rejected {escape(proposal_id)}; nothing served changed."],
+    warning = written.get("warning")
+    text = (
+        [
+            f"Rejected {escape(proposal_id)}.",
+            f"[yellow]Warning: {escape(warning)}.[/yellow]",
+        ]
+        if warning
+        else [f"Rejected {escape(proposal_id)}; nothing served changed."]
     )
+    _finish(output_format, code=EXIT_OK, payload=written, text=text)
 
 
 def register(curate_app: typer.Typer) -> None:

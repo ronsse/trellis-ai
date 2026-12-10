@@ -387,6 +387,34 @@ class TestIdempotency:
         assert _pid(first) != _pid(second)
         assert len(_proposals(temp_registry)) == 2
 
+    def test_a_rejected_proposal_says_why_it_cannot_be_refiled(
+        self, temp_registry: StoreRegistry
+    ) -> None:
+        """The id is (target, text): a new reason names the rejected proposal.
+
+        Not a silent no-op and not an error: the reply names the rejected
+        proposal, says nothing was written and why, and says to change the
+        text. Changed text is a new proposal.
+        """
+        from trellis_cli.curate_corrections import reject_correction
+
+        _seed(temp_registry)
+        with as_stdio():
+            pid = _pid(propose_correction(TARGET, X_TEXT, REASON))
+        reject_correction(temp_registry, pid, reason="wrong")
+        with as_stdio():
+            again = propose_correction(TARGET, X_TEXT, "a better reason this time")
+        assert _pid(again) == pid
+        assert "has been rejected; nothing was written" in again
+        assert "whatever the reason" in again
+        assert "change corrected_content" in again
+        assert len(_proposals(temp_registry)) == 1
+        with as_stdio():
+            fresh = propose_correction(TARGET, X_TEXT + " per the new sheet", REASON)
+        assert _pid(fresh) != pid
+        assert "Proposed correction" in fresh
+        assert len(_proposals(temp_registry)) == 2
+
 
 class TestScope:
     def test_the_tool_needs_the_ingest_scope(self) -> None:

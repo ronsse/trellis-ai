@@ -2994,6 +2994,107 @@ each as it was before the restore (a dry run lists the same shape). This command
 has no `warnings` array, unlike the rest of this section, because it submits no
 `Command`.
 
+### `trellis curate corrections`
+
+Review the corrections agents filed with MCP `propose_correction`. A proposal is
+a `CORRECTION_PROPOSED` event and nothing else; only these commands decide it.
+They read at `restricted` clearance, and each exit code is the same with or
+without `--format json`.
+
+```bash
+trellis curate corrections list [--status pending|applied|rejected] [--limit N] --format json
+trellis curate corrections show PROPOSAL_ID --format json
+trellis curate corrections apply PROPOSAL_ID [--reason TEXT] --format json
+trellis curate corrections reject PROPOSAL_ID --reason TEXT --format json
+```
+
+- `apply` re-runs every check `propose_correction` ran, stores the corrected
+  text as a new memory (`evidence.ingest`) carrying the target's label,
+  `title`, `uri`, `domain` and `content_tags` (less `signal_quality` and
+  `importance_scored_at`), stamps the target superseded by it, then records
+  `CORRECTION_APPLIED`. It prints
+  `{"status": "ok", "proposal_id", "target_id", "successor_id", "proposal_status": "applied"}`.
+- An `apply` that wrote and stamped but did not record its verdict is finished
+  by running `apply` again. That re-run applies the same checks as a first
+  apply, less the superseded stamp the earlier run left, so a target that has
+  since been archived, chunked or changed, or text the secret scan now matches,
+  is refused as on a first apply and the proposal stays pending. The earlier
+  run's writes stay in place, so that refusal also carries `target_id`,
+  `successor_id` and `successor_archived`; see [Recovering a refused
+  resume](#recovering-a-refused-resume).
+- `reject` records `CORRECTION_REJECTED` and writes nothing else. It always
+  prints `live_successor_ids`: the documents an earlier `apply` of the proposal
+  wrote that exist and are not archived. When that list is not empty it adds a
+  `warning` naming them and saying what is served (also printed in text
+  output): rejecting does not withdraw a successor, which stays served until it
+  is archived. No governed command archives a single document today
+  (`curate prune` archives by criteria, `curate restore` only un-archives), so
+  that archive is a direct edit of the document store. `reject` reads the
+  successors before it writes its verdict, so a failed read leaves the
+  proposal pending.
+
+A refusal prints `{"status": "error", "message": ..., "refusal": ..., ...}`; the
+`refusal` key is present wherever a code names the cause. A refusal from a check
+or the lock (every exit-2 row, and `apply_in_progress`) writes nothing in that
+run, but one that follows an earlier, interrupted apply of the same proposal
+still leaves what that run wrote. A refusal
+from a governed write (the exit-3 and exit-5 rows, and a duplicate at exit 4)
+can come after this run's own writes. Wherever a successor already exists,
+`successor_id` names it:
+
+| Exit | `refusal` | Meaning |
+|------|-----------|---------|
+| 2 | absent | No such proposal, a blank `--reason` on `reject`, or `list --status` with a value other than `pending`, `applied` or `rejected`. |
+| 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, and no earlier apply of it left a document; nothing was written. |
+| 2 | a `propose_correction` reason, plus `target_id`, `successor_id` and `successor_archived` | A check now fails and an earlier, interrupted apply left `successor_id`: either a resume (it wrote and stamped the target) or an apply after one that wrote but did not stamp, or whose stamp an archive of the target replaced. The successor stays; see [Recovering a refused resume](#recovering-a-refused-resume). |
+| 2 | `content_exists` | Another document already holds the corrected text; `existing_id` names it. |
+| 2 | `successor_archived` | This proposal's own earlier successor was archived and every re-run check passes; `successor_id` names it. |
+| 3 | absent | A policy rejected the apply intent, the corrected memory or the verdict. A rejected verdict carries `successor_id`: the successor was written and the target stamped. |
+| 4 | absent | The proposal is already applied or rejected; `proposal_status` says which. |
+| 4 | absent | The executor answered a write as a duplicate. There is no `proposal_status`; a duplicate verdict carries `successor_id`. |
+| 4 | `apply_in_progress` | Another `apply` or `reject` of the same proposal holds its lock. Re-run after it finishes. |
+| 5 | `lock_unavailable` | The lock file under `<stores dir>/locks/` could not be opened. |
+| 5 | absent | A write failed partway, or stamping the target superseded failed for any reason, a policy rejection included; `successor_id` names anything already written, and re-running `apply` finishes it. |
+
+The `apply_in_progress` refusal comes before anything is read:
+
+```json
+{"status": "error", "message": "another apply or reject of corr-... is running; nothing was written. Re-run after it finishes", "refusal": "apply_in_progress"}
+```
+
+#### Recovering a refused resume
+
+An apply refused by a re-run check after an earlier, interrupted apply of the
+same proposal names the check in `refusal`, and `successor_id` names the
+document the earlier run wrote (the newest one not archived, if any). While that
+successor is not archived (`successor_archived: false`) it is served, although
+the proposal reads pending, and the message says how: in the target's place if
+the target is stamped superseded by it, beside the target if the earlier run
+never stamped it, or alone if the target has been archived since. Either finish
+the correction or withdraw it:
+
+- To finish it, remove the cause the message names and run `apply` again.
+- To withdraw it, run `reject`, then archive `successor_id` directly in the
+  document store: no governed command archives a single document today, and
+  `reject` names the successor in its `warning`. Once the successor is archived
+  the target is served again, but a superseded stamp that still names the
+  successor makes a new correction of the target refused as
+  `target_superseded` until that stamp is cleared.
+
+With `successor_archived: true` the successor is not served: the target is
+served again, unless the refusal is `target_archived`, when neither is. Reject the
+proposal to withdraw the correction, or remove the cause, restore the successor
+and run `apply` again to finish it. A failing check is reported before an
+archived successor, so `successor_archived` as the `refusal` means every check
+passed.
+
+One `apply` or `reject` of a proposal runs at a time: each holds an exclusive,
+non-blocking `flock` on a per-proposal file under `<stores dir>/locks/` for its
+whole run and releases it when it returns, whether it applied, refused or
+raised; the kernel releases it if the process dies. It serialises processes
+that share a stores directory, not hosts that share only a remote operational
+database.
+
 ---
 
 ## Settings Store
@@ -7736,7 +7837,7 @@ Start with `trellis-mcp`. The server is a package: `mcp/server.py` is the entry 
 | `find_entity` | `query`, `node_type?`, `limit?` (1-100, default 10), `max_tokens?` (default 1500) | Markdown list, one line per entity: id in backticks, type, name and a short `description`/`summary`, then a hint that `get_graph(entity_id)` walks from an id. A case-insensitive substring of the name, id or type, matched and withheld as `GET /graph/search` does (the shared code is `trellis.retrieve.node_search`): a withheld entity is neither listed nor counted. No match is a stated answer; a blank query is an invalid-params error. Refused to an external key, as `get_graph` is. Lines that do not fit `max_tokens` are dropped whole and counted. |
 | `get_items` | `item_ids`, `pack_id?`, `max_tokens?` | Markdown bodies for known ids (max 50), resolved against the document store, the graph, then the trace store. Items over budget are omitted whole with their ids listed for a follow-up call — never truncated; unknown ids are listed as not found. Emits `PACK_ITEMS_FETCHED` with the served ids; pass the `pack_id` that surfaced them to keep the fetch attributable. |
 | `record_feedback` | `trace_id?`, `pack_id?`, `success?`, `rating?`, `notes?`, `helpful_item_ids?`, `unhelpful_item_ids?`, `followed_advisory_ids?` | Confirmation |
-| `propose_correction` | `item_id`, `corrected_content`, `reason`, `pack_id?`, `evidence_uri?` | Confirmation with the proposal id. Records a proposal only: the item stays served unchanged and the corrected text is never served (it lives only in the `CORRECTION_PROPOSED` event, Operational Plane) until a reviewer runs `trellis curate corrections apply`. Needs the `ingest` scope, so an `external` key is refused. Refused with a named `reason` and nothing written for a blank field, a NUL byte or lone surrogate in any field, a `reason` over 2000 characters, a `pack_id` or `evidence_uri` over 2048, a target that is missing or above the caller's clearance (answered alike), a chunked document, an archived or superseded target, identical or near-identical text, or a secret-scan match in `corrected_content`, `reason` or `evidence_uri`. The proposal carries the target's sensitivity label. The same text for the same item returns the same id. |
+| `propose_correction` | `item_id`, `corrected_content`, `reason`, `pack_id?`, `evidence_uri?` | Confirmation with the proposal id. Records a proposal only: the item stays served unchanged and the corrected text is never served (it lives only in the `CORRECTION_PROPOSED` event, Operational Plane) until a reviewer runs `trellis curate corrections apply`. Needs the `ingest` scope, so an `external` key is refused. Refused with a named `reason` and nothing written for a blank field, a NUL byte or lone surrogate in any field, a `reason` over 2000 characters, a `pack_id` or `evidence_uri` over 2048, a target that is missing or above the caller's clearance (answered alike), a chunked document, an archived or superseded target, identical or near-identical text, or a secret-scan match in `corrected_content`, `reason` or `evidence_uri`. The proposal carries the target's sensitivity label. The proposal id is derived from the item and the corrected text only, so the same text for the same item returns the same id and writes nothing, whatever the `reason`. Once that proposal is rejected (or applied), proposing the same text again is answered as already proposed and resolved, with nothing written; change `corrected_content` to file a new proposal. Reviewers decide with [`trellis curate corrections`](#trellis-curate-corrections). |
 | `search` | `query`, `limit?`, `max_tokens?`, `index?`, `retrieval_phase?` | Markdown search results |
 | `get_file_context` | `paths`, `include_unconfirmed?`, `max_tokens?` | Markdown context per file path (#307): documents that name the path — as their own `metadata.source_path` (exact, or a `/`-boundary suffix match so absolute paths find stored relpaths) **or** as a member of `metadata.files_touched`, the repo paths a trace's tool calls demonstrably modified (#549) — plus graph entities doc-linked to them. Each document reports `matched_via`, and a `files_touched` hit renders annotated: a record of *changing* the file is a different claim from the file's own documentation. Every item carries store timestamps and each path a `Newest memory` line so a client can staleness-gate against the file's mtime. Unconfirmed extraction mints are excluded unless `include_unconfirmed=true` (#301). |
 

@@ -153,8 +153,13 @@ def proposal_id_for(target_id: str, digest: str) -> str:
     return PROPOSAL_ID_PREFIX + hashlib.sha256(raw).hexdigest()[:26]
 
 
+#: The suffix every refusal message ends with. A caller for whom it is untrue,
+#: such as a resumed apply whose earlier run already wrote, strips it.
+NOTHING_WRITTEN_SUFFIX = "; nothing was written"
+
+
 def _refused(reason: str, field: str, message: str) -> CorrectionRefusal:
-    return CorrectionRefusal(reason, field, f"{message}; nothing was written")
+    return CorrectionRefusal(reason, field, f"{message}{NOTHING_WRITTEN_SUFFIX}")
 
 
 def correction_refusal(
@@ -166,12 +171,18 @@ def correction_refusal(
     clearance: Sensitivity,
     pack_id: str | None = None,
     evidence_uri: str | None = None,
+    resuming_successor: str | None = None,
 ) -> tuple[CorrectionRefusal | None, dict[str, Any] | None]:
     """Run every deterministic check; return the first refusal, else the target.
 
     A target above ``clearance`` is answered exactly as a missing one. A
     trace-summary id is answered the same way too, before any lookup, so the
     answer does not depend on whether such a row exists.
+
+    ``resuming_successor`` is for ``trellis curate corrections apply``
+    finishing an earlier apply of this proposal: a target superseded by
+    exactly that id is the stamp the earlier run left, so it is not refused as
+    superseded. Every other check runs as on a first apply.
     """
     refusal = _field_refusal(
         item_id, corrected_content, reason, pack_id=pack_id, evidence_uri=evidence_uri
@@ -193,7 +204,9 @@ def correction_refusal(
             None,
         )
     refusal = (
-        _lifecycle_refusal(item_id, doc.get("metadata") or {})
+        _lifecycle_refusal(
+            item_id, doc.get("metadata") or {}, resuming_successor=resuming_successor
+        )
         or _content_refusal(str(doc.get("content") or ""), corrected_content)
         or _secret_refusal(corrected_content, reason, evidence_uri)
     )
@@ -245,7 +258,10 @@ def _field_refusal(
 
 
 def _lifecycle_refusal(
-    item_id: str, metadata: Mapping[str, Any]
+    item_id: str,
+    metadata: Mapping[str, Any],
+    *,
+    resuming_successor: str | None = None,
 ) -> CorrectionRefusal | None:
     """Refuse a target the supersede path could not stamp (``_ineligibility``)."""
     chunk_count = metadata.get("chunk_count")
@@ -259,7 +275,7 @@ def _lifecycle_refusal(
     if is_archived(dict(metadata)):
         return _refused("target_archived", "item_id", f"{item_id} is archived")
     successor = declared_successor(dict(metadata))
-    if successor is not None:
+    if successor is not None and successor != resuming_successor:
         return _refused(
             "target_superseded",
             "item_id",

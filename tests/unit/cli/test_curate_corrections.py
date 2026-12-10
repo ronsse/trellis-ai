@@ -140,7 +140,10 @@ class TestVerdicts:
             "reject", pid, "--reason", "vendor sheet is wrong", "--format", "json"
         )
         assert result.exit_code == EXIT_OK
-        assert json.loads(result.output)["proposal_status"] == "rejected"
+        body = json.loads(result.output)
+        assert body["proposal_status"] == "rejected"
+        assert body["live_successor_ids"] == []
+        assert "warning" not in body
         assert (docs.count(), docs.get(TARGET)) == before
         again = _both("reject", pid, "--reason", "twice")
         assert again[0].exit_code == again[1].exit_code == EXIT_IDEMPOTENCY
@@ -355,6 +358,10 @@ class TestTheGateRunsAtTheCliClearance:
         assert set(seen) == {"restricted"}
 
 
+#: The plain statement every withdraw advice carries (nit: no governed command).
+NO_SINGLE_ARCHIVE_COMMAND = "no governed command archives a single document today"
+
+
 def _apply_started_events(reg: StoreRegistry) -> list[Any]:
     return reg.operational.event_log.get_events(
         event_type=EventType.CORRECTION_APPLY_STARTED, limit=10
@@ -516,6 +523,127 @@ class TestOwnershipComesFromTheEventLog:
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
 
+    def test_a_target_archived_since_refuses_resume(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            TARGET, T_TEXT, {**docs.get(TARGET)["metadata"], LIFECYCLE_KEY: archived}
+        )
+        assert declared_successor(docs.get(TARGET)["metadata"]) is None
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_archived"
+        # Archiving replaced the stamp, so this is not a resume, but the
+        # earlier run's successor is live and served with the target archived.
+        assert body["successor_id"] == successor
+        assert body["target_id"] == TARGET
+        assert body["successor_archived"] is False
+        for message in (body["message"], plain(text.output)):
+            assert "nothing was written" not in message
+            assert f"An earlier apply wrote {successor}" in message
+            assert f"{TARGET} is archived" in message
+            assert NO_SINGLE_ARCHIVE_COMMAND in message
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
+    @pytest.mark.parametrize(
+        ("change", "refusal"),
+        [
+            ("chunked", "target_chunk"),
+            ("secret_scan", "secret_detected"),
+            ("target_text", "content_identical"),
+        ],
+    )
+    def test_resume_reruns_the_first_applys_checks(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        change: str,
+        refusal: str,
+    ) -> None:
+        """A check that would refuse a first apply refuses a resumed one alike.
+
+        Each change keeps the target stamped superseded by this proposal's own
+        successor, so only the re-run checks can refuse it.
+        """
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        target = docs.get(TARGET)
+        successor = declared_successor(target["metadata"])
+        assert successor is not None
+        if change == "chunked":
+            docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        elif change == "target_text":
+            docs.put(TARGET, X_TEXT, target["metadata"])
+        else:
+            import trellis_workers.session_capture.secret_scan as scan_mod
+
+            monkeypatch.setattr(
+                scan_mod,
+                "scan",
+                lambda text: ["invented_rule"] if text == X_TEXT else [],
+            )
+        assert declared_successor(docs.get(TARGET)["metadata"]) == successor
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["refusal"] == refusal
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+        # The earlier run's writes are live, and the refusal says so.
+        assert docs.get(successor)["content"] == X_TEXT
+        assert declared_successor(docs.get(TARGET)["metadata"]) == successor
+        assert body["successor_id"] == successor
+        assert body["target_id"] == TARGET
+        assert body["successor_archived"] is False
+        for message in (body["message"], plain(text.output)):
+            assert "nothing was written" not in message
+            assert f"{successor}, written by an earlier apply" in message
+            assert f"currently supersedes {TARGET}" in message
+            assert "reject" in message
+
+    def test_a_failing_check_is_named_before_an_archived_successor(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both hold: the re-run check wins, so restoring is not the advice.
+
+        Restoring the successor and re-running would only meet the check, with
+        the successor served again meanwhile.
+        """
+        import trellis_workers.session_capture.secret_scan as scan_mod
+
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            successor,
+            X_TEXT,
+            {**docs.get(successor)["metadata"], LIFECYCLE_KEY: archived},
+        )
+        monkeypatch.setattr(
+            scan_mod, "scan", lambda text: ["invented_rule"] if text == X_TEXT else []
+        )
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "secret_detected"
+        assert body["successor_id"] == successor
+        assert body["successor_archived"] is True
+        assert "has been archived since" in body["message"]
+        assert "currently supersedes" not in body["message"]
+        assert "nothing was written" not in body["message"]
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
     def test_an_intent_with_no_document_starts_afresh(
         self, registry: StoreRegistry
     ) -> None:
@@ -540,6 +668,224 @@ class TestOwnershipComesFromTheEventLog:
         )
         assert body["proposal"]["status"] == "pending"
         assert body["proposal"]["apply_started_successor_ids"] == [successor]
+
+
+class TestARejectAfterAStartedApply:
+    """A reject writes only its verdict, and names a successor left live."""
+
+    @pytest.mark.parametrize("output_format", ["text", "json"])
+    def test_names_the_live_successor(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        output_format: str,
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        before = (docs.count(), docs.get(TARGET), docs.get(successor))
+        result = _run("reject", pid, "--reason", "wrong", "--format", output_format)
+        assert result.exit_code == EXIT_OK, result.output
+        if output_format == "json":
+            body = json.loads(result.output)
+            assert body["status"] == "ok"
+            assert body["proposal_status"] == "rejected"
+            assert body["live_successor_ids"] == [successor]
+            message = body["warning"]
+        else:
+            message = plain(result.output)
+            assert f"Rejected {pid}" in message
+        assert successor in message
+        assert (
+            f"{TARGET} is stamped superseded by {successor}, which is served in "
+            "its place"
+        ) in message
+        assert "archive it directly in the document store" in message
+        assert NO_SINGLE_ARCHIVE_COMMAND in message
+        assert "nothing served changed" not in message
+        # Option (a): reject still writes nothing but its verdict.
+        assert (docs.count(), docs.get(TARGET), docs.get(successor)) == before
+        assert _status(pid) == "rejected"
+
+    def test_an_archived_successor_is_not_named_live(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            successor,
+            X_TEXT,
+            {**docs.get(successor)["metadata"], LIFECYCLE_KEY: archived},
+        )
+        result = _run("reject", pid, "--reason", "wrong", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        body = json.loads(result.output)
+        assert body["live_successor_ids"] == []
+        assert "warning" not in body
+
+    def test_an_intent_that_wrote_nothing_is_not_named(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-never-written")
+        result = _run("reject", pid, "--reason", "wrong", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        assert json.loads(result.output)["live_successor_ids"] == []
+
+    def test_names_every_live_successor_of_two_earlier_applies(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        for successor in ("doc-first", "doc-second"):
+            corrections_mod._record_apply_started(registry, proposal, successor)
+            docs.put(successor, X_TEXT, {})
+        result = _run("reject", pid, "--reason", "wrong", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        body = json.loads(result.output)
+        assert body["live_successor_ids"] == ["doc-first", "doc-second"]
+        assert "doc-first, doc-second are served beside" in body["warning"]
+        assert "archive them directly in the document store" in body["warning"]
+
+    def test_an_archived_target_is_not_called_servable_beside(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            TARGET, T_TEXT, {**docs.get(TARGET)["metadata"], LIFECYCLE_KEY: archived}
+        )
+        result = _run("reject", pid, "--reason", "wrong", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        warning = json.loads(result.output)["warning"]
+        assert f"{TARGET} is archived, so {successor} is served" in warning
+        assert "beside" not in warning
+
+    def test_a_failed_successor_read_leaves_the_proposal_pending(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The read comes before the verdict, so it cannot strand a rejection."""
+        pid = _propose(registry)
+
+        def boom(*args: Any, **kwargs: Any) -> Any:
+            msg = "document store down"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(corrections_mod, "_started_successors", boom)
+        with pytest.raises(RuntimeError):
+            corrections_mod.reject_correction(registry, pid, reason="wrong")
+        assert _status(pid) == "pending"
+
+
+def _write_without_stamping(
+    monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry
+) -> tuple[str, str]:
+    """Run an ``apply`` that writes its successor but never stamps the target."""
+    import trellis.mcp.supersession as supersession_mod
+
+    pid = _propose(reg)
+    real = supersession_mod.supersede_document
+    monkeypatch.setattr(
+        supersession_mod, "supersede_document", lambda *a, **k: "store down"
+    )
+    result = _run("apply", pid, "--format", "json")
+    assert result.exit_code == EXIT_STORE
+    monkeypatch.setattr(supersession_mod, "supersede_document", real)
+    successor = json.loads(result.output)["successor_id"]
+    assert (
+        declared_successor(reg.knowledge.document_store.get(TARGET)["metadata"]) is None
+    )
+    return pid, successor
+
+
+class TestAnApplyAfterAnInterruptedOne:
+    """A first-apply refusal names a successor an earlier apply left behind."""
+
+    def test_an_unstamped_successor_is_named_and_served_beside(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid, successor = _write_without_stamping(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_chunk"
+        assert body["successor_id"] == successor
+        assert body["target_id"] == TARGET
+        assert body["successor_archived"] is False
+        for message in (body["message"], plain(text.output)):
+            assert "nothing was written" not in message
+            assert f"An earlier apply wrote {successor}" in message
+            assert f"{successor} is served beside {TARGET}" in message
+            assert NO_SINGLE_ARCHIVE_COMMAND in message
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
+    def test_an_archived_earlier_successor_is_named_archived(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid, successor = _write_without_stamping(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            successor,
+            X_TEXT,
+            {**docs.get(successor)["metadata"], LIFECYCLE_KEY: archived},
+        )
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        body = json.loads(_run("apply", pid, "--format", "json").output)
+        assert body["refusal"] == "target_chunk"
+        assert body["successor_id"] == successor
+        assert body["successor_archived"] is True
+        assert "archived since, so it is not served" in body["message"]
+        assert "nothing was written" not in body["message"]
+
+    def test_names_the_newest_live_successor_over_an_archived_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        for successor, metadata in (
+            ("doc-old-live", {}),
+            ("doc-newer-live", {}),
+            ("doc-newest-archived", {LIFECYCLE_KEY: archived}),
+        ):
+            corrections_mod._record_apply_started(registry, proposal, successor)
+            docs.put(successor, X_TEXT, metadata)
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        body = json.loads(_run("apply", pid, "--format", "json").output)
+        assert body["refusal"] == "target_chunk"
+        assert body["successor_id"] == "doc-newer-live"
+        assert body["successor_archived"] is False
+
+    def test_with_no_earlier_document_nothing_was_written(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-never-written")
+        docs = registry.knowledge.document_store
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        body = json.loads(_run("apply", pid, "--format", "json").output)
+        assert body["refusal"] == "target_chunk"
+        assert "nothing was written" in body["message"]
+        assert "successor_id" not in body
 
 
 _HOLDER = """
@@ -652,6 +998,78 @@ class TestOneApplyAtATime:
         assert result.exit_code == EXIT_OK, result.output
 
 
+def _lock_is_free(path: Path) -> bool:
+    """Whether a fresh open file description can take ``path``'s lock now.
+
+    ``flock`` locks belong to an open file description, so this conflicts with
+    a lock still held anywhere, this process included.
+    """
+    import fcntl
+
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return True
+
+
+class TestTheLockIsHeldOnlyForTheRun:
+    """The lock is released when ``apply`` returns, whether it applied or not."""
+
+    def test_released_after_a_successful_apply(self, registry: StoreRegistry) -> None:
+        pid = _propose(registry)
+        lock = corrections_mod._lock_path(registry, pid)
+        assert _run("apply", pid).exit_code == EXIT_OK
+        assert lock.exists()
+        assert _lock_is_free(lock)
+        # Another process can take it too, and a repeat apply is answered on
+        # the proposal's state, not refused as in progress.
+        with _held_by_another_process(lock):
+            pass
+        again = _run("apply", pid, "--format", "json")
+        assert again.exit_code == EXIT_IDEMPOTENCY
+        assert json.loads(again.output).get("refusal") != "apply_in_progress"
+
+    def test_released_after_a_failed_apply(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import trellis.mcp.supersession as supersession_mod
+
+        pid = _propose(registry)
+        lock = corrections_mod._lock_path(registry, pid)
+        real = supersession_mod.supersede_document
+        monkeypatch.setattr(
+            supersession_mod, "supersede_document", lambda *a, **k: "store down"
+        )
+        assert _run("apply", pid).exit_code == EXIT_STORE
+        assert _lock_is_free(lock)
+        monkeypatch.setattr(supersession_mod, "supersede_document", real)
+        assert _run("apply", pid).exit_code == EXIT_OK
+        assert _lock_is_free(lock)
+
+    def test_released_after_an_exception(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _propose(registry)
+        lock = corrections_mod._lock_path(registry, pid)
+
+        def boom(*args: Any, **kwargs: Any) -> Any:
+            msg = "event log down"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(corrections_mod, "_resolve", boom)
+        with pytest.raises(RuntimeError):
+            corrections_mod.apply_correction(registry, pid, reason="ok")
+        assert _lock_is_free(lock)
+
+    def test_released_after_a_reject(self, registry: StoreRegistry) -> None:
+        pid = _propose(registry)
+        assert _run("reject", pid, "--reason", "no").exit_code == EXIT_OK
+        assert _lock_is_free(corrections_mod._lock_path(registry, pid))
+
+
 class TestTheSuccessorKeepsTheTargetsShape:
     """Title, uri, domain and content tags carry over; the label rule is unchanged."""
 
@@ -716,3 +1134,33 @@ class TestTheSuccessorKeepsTheTargetsShape:
         assert "title" not in meta
         assert "uri" not in meta
         assert "domain" not in meta
+
+    def test_importance_scored_at_is_left_off_while_the_rest_carries(
+        self, registry: StoreRegistry
+    ) -> None:
+        registry.knowledge.document_store.put(
+            TARGET,
+            T_TEXT,
+            {
+                "title": "Calibration",
+                "uri": "https://example.invalid/rig/calibration",
+                "domain": "lab",
+                "content_tags": {
+                    "domain": ["lab"],
+                    "content_type": "procedure",
+                    "importance": 0.9,
+                    "importance_scored_at": "2026-01-02T03:04:05+00:00",
+                },
+            },
+        )
+        meta = self._apply(registry)
+        assert meta["title"] == "Calibration"
+        assert meta["uri"] == "https://example.invalid/rig/calibration"
+        assert meta["domain"] == "lab"
+        tags = meta["content_tags"]
+        assert tags["domain"] == ["lab"]
+        assert tags["content_type"] == "procedure"
+        # The stamp dates a score of the old text; the successor's own
+        # scoring sets it, never the target's.
+        assert "importance_scored_at" not in tags
+        assert "importance_scored_at" not in meta
