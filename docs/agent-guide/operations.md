@@ -3025,13 +3025,19 @@ trellis curate corrections reject PROPOSAL_ID --reason TEXT --format json
 - `reject` records `CORRECTION_REJECTED` and writes nothing else. It always
   prints `live_successor_ids`: the documents an earlier `apply` of the proposal
   wrote that exist and are not archived. When that list is not empty it adds a
-  `warning` naming them (also printed in text output): rejecting does not
-  withdraw a successor, which stays served until it is archived by hand.
+  `warning` naming them and saying what is served (also printed in text
+  output): rejecting does not withdraw a successor, which stays served until it
+  is archived. No governed command archives a single document today
+  (`curate prune` archives by criteria, `curate restore` only un-archives), so
+  that archive is a direct edit of the document store. `reject` reads the
+  successors before it writes its verdict, so a failed read leaves the
+  proposal pending.
 
 A refusal prints `{"status": "error", "message": ..., "refusal": ..., ...}`; the
 `refusal` key is present wherever a code names the cause. A refusal from a check
 or the lock (every exit-2 row, and `apply_in_progress`) writes nothing in that
-run, but a refused resume still leaves what the earlier run wrote. A refusal
+run, but one that follows an earlier, interrupted apply of the same proposal
+still leaves what that run wrote. A refusal
 from a governed write (the exit-3 and exit-5 rows, and a duplicate at exit 4)
 can come after this run's own writes. Wherever a successor already exists,
 `successor_id` names it:
@@ -3039,8 +3045,8 @@ can come after this run's own writes. Wherever a successor already exists,
 | Exit | `refusal` | Meaning |
 |------|-----------|---------|
 | 2 | absent | No such proposal, a blank `--reason` on `reject`, or `list --status` with a value other than `pending`, `applied` or `rejected`. |
-| 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, on a first apply. |
-| 2 | a `propose_correction` reason, plus `target_id`, `successor_id` and `successor_archived` | A resume: an earlier apply wrote `successor_id` and stamped the target, and a re-run check now fails. The successor and the stamp stay; see [Recovering a refused resume](#recovering-a-refused-resume). |
+| 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, and no earlier apply of it left a document; nothing was written. |
+| 2 | a `propose_correction` reason, plus `target_id`, `successor_id` and `successor_archived` | A check now fails and an earlier, interrupted apply left `successor_id`: either a resume (it wrote and stamped the target) or an apply after one that wrote but did not stamp, or whose stamp an archive of the target replaced. The successor stays; see [Recovering a refused resume](#recovering-a-refused-resume). |
 | 2 | `content_exists` | Another document already holds the corrected text; `existing_id` names it. |
 | 2 | `successor_archived` | This proposal's own earlier successor was archived and every re-run check passes; `successor_id` names it. |
 | 3 | absent | A policy rejected the apply intent, the corrected memory or the verdict. A rejected verdict carries `successor_id`: the successor was written and the target stamped. |
@@ -3058,18 +3064,22 @@ The `apply_in_progress` refusal comes before anything is read:
 
 #### Recovering a refused resume
 
-A resume refused by a re-run check names the check in `refusal`, and
-`successor_id` names the document the earlier run wrote. While that successor is
-not archived (`successor_archived: false`) it supersedes the target and is
-served in its place, although the proposal reads pending. Either finish the
-correction or withdraw it:
+An apply refused by a re-run check after an earlier, interrupted apply of the
+same proposal names the check in `refusal`, and `successor_id` names the
+document the earlier run wrote (the newest one not archived, if any). While that
+successor is not archived (`successor_archived: false`) it is served, although
+the proposal reads pending, and the message says how: in the target's place if
+the target is stamped superseded by it, beside the target if the earlier run
+never stamped it, or alone if the target has been archived since. Either finish
+the correction or withdraw it:
 
 - To finish it, remove the cause the message names and run `apply` again.
-- To withdraw it, run `reject`, then archive `successor_id` by hand; no
-  `trellis curate corrections` command archives it, and `reject` names it in
-  its `warning`. Once the successor is archived the target is served again,
-  but its superseded stamp still names the successor, so a new correction of
-  the target is refused as `target_superseded` until that stamp is cleared.
+- To withdraw it, run `reject`, then archive `successor_id` directly in the
+  document store: no governed command archives a single document today, and
+  `reject` names the successor in its `warning`. Once the successor is archived
+  the target is served again, but a superseded stamp that still names the
+  successor makes a new correction of the target refused as
+  `target_superseded` until that stamp is cleared.
 
 With `successor_archived: true` the target is already served again. Reject the
 proposal to withdraw the correction, or remove the cause, restore the successor

@@ -26,8 +26,9 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   the target's ``title``, ``uri``, ``domain`` and ``content_tags`` (less its
   ``signal_quality`` and ``importance_scored_at``, which judged the old text)
   beside its label.
-  A resume that a re-run check refuses names that successor and the target,
-  since the earlier run's writes stay in place.
+  An apply that a re-run check refuses after an earlier, interrupted apply
+  (a resume, or one whose successor was never stamped or lost its stamp)
+  names that successor and the target, since the earlier run's writes stay.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it.
@@ -275,6 +276,10 @@ _UNCARRIED_TAG_FIELDS = ("signal_quality", "importance_scored_at")
 #: Directory under the stores directory holding ``apply`` lock files.
 _LOCK_DIRNAME = "locks"
 
+#: No governed command archives one document by id: ``curate prune`` archives
+#: by criteria and ``curate restore`` only un-archives.
+NO_SINGLE_ARCHIVE_COMMAND = "no governed command archives a single document today"
+
 
 def _carried_metadata(target_metadata: dict[str, Any]) -> dict[str, Any]:
     """The target's title, uri, domain and content tags, for its successor."""
@@ -354,19 +359,53 @@ def _check(
 
 
 def _require_applicable(
-    registry: StoreRegistry, proposal: CorrectionProposal
+    registry: StoreRegistry, proposal: CorrectionProposal, started_ids: list[str]
 ) -> dict[str, Any]:
-    """Re-run every check on a first apply; return the target or refuse."""
+    """Re-run every check on an apply not resuming a stamp; return the target.
+
+    An earlier apply of this proposal may have written a successor without
+    stamping the target, or the target may have lost that stamp since (an
+    archive replaces it). Then the refusal cannot say nothing was written: it
+    names the newest such successor, live before archived, and says what is
+    served.
+    """
     refusal, target = _check(registry, proposal)
-    if refusal is not None or target is None:
-        message = refusal.message if refusal is not None else "target missing"
-        msg = f"cannot apply {proposal.proposal_id}: {message}"
-        raise _RefusedError(
-            msg,
-            EXIT_VALIDATION,
-            refusal=refusal.reason if refusal is not None else "target_missing",
+    if refusal is None and target is not None:
+        return target
+    reason = refusal.reason if refusal is not None else "target_missing"
+    check = refusal.message if refusal is not None else "target missing"
+    earlier = _started_successors(registry, started_ids)
+    if not earlier:
+        msg = f"cannot apply {proposal.proposal_id}: {check}"
+        raise _RefusedError(msg, EXIT_VALIDATION, refusal=reason)
+    live = [sid for sid, archived in earlier if not archived]
+    successor_id = live[-1] if live else earlier[-1][0]
+    check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
+    if live:
+        state = (
+            f"An earlier apply wrote {successor_id}, and "
+            f"{_served_state(registry, proposal, [successor_id])}. The proposal "
+            "stays pending: remove the cause and re-run apply to finish the "
+            f"correction, or reject the proposal and archive {successor_id} "
+            "directly in the document store to withdraw it "
+            f"({NO_SINGLE_ARCHIVE_COMMAND})"
         )
-    return target
+    else:
+        state = (
+            f"An earlier apply wrote {successor_id}, archived since, so it is not "
+            "served. The proposal stays pending: reject it to withdraw the "
+            f"correction, or remove the cause, restore {successor_id} and re-run "
+            "apply to finish it"
+        )
+    msg = f"cannot apply {proposal.proposal_id}: {check}. {state}"
+    raise _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal=reason,
+        target_id=proposal.target_id,
+        successor_id=successor_id,
+        successor_archived=not live,
+    )
 
 
 def _require_resumable(
@@ -408,8 +447,9 @@ def _require_resumable(
             f"Its successor {successor_id}, written by an earlier apply, currently "
             f"supersedes {target_id} and is served in its place. The proposal "
             "stays pending: remove the cause and re-run apply to finish the "
-            f"correction, or reject the proposal and archive {successor_id} by "
-            "hand to withdraw it"
+            f"correction, or reject the proposal and archive {successor_id} "
+            "directly in the document store to withdraw it "
+            f"({NO_SINGLE_ARCHIVE_COMMAND})"
         )
     msg = f"cannot finish {proposal.proposal_id}: {check}. {state}"
     raise _RefusedError(
@@ -519,7 +559,7 @@ def _apply_locked(
             return _record_applied(
                 registry, proposal, reason=reason, successor_id=resumed[0]
             )
-    target = _require_applicable(registry, proposal)
+    target = _require_applicable(registry, proposal, started_ids)
 
     own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
     if own is not None:
@@ -616,66 +656,96 @@ def _reject_locked(
     if not reason.strip():
         msg = "--reason must not be blank"
         raise _RefusedError(msg, EXIT_VALIDATION)
+    # Read before the verdict is written, so a store error here leaves the
+    # proposal pending rather than rejected with no report.
+    live = [
+        sid
+        for sid, archived in _started_successors(
+            registry,
+            apply_started_successor_ids(
+                registry.operational.event_log, proposal.proposal_id
+            ),
+        )
+        if not archived
+    ]
+    warning = _live_successor_warning(registry, proposal, live) if live else None
     _require_success(
         _resolve(registry, proposal, decision="rejected", reason=reason),
         "the rejected verdict",
     )
-    live = _live_successor_ids(registry, proposal)
     written: dict[str, Any] = {
         "proposal_id": proposal_id,
         "target_id": proposal.target_id,
         "proposal_status": "rejected",
         "live_successor_ids": live,
     }
-    if live:
-        written["warning"] = _live_successor_warning(registry, proposal, live)
+    if warning is not None:
+        written["warning"] = warning
     return written
 
 
-def _live_successor_ids(
-    registry: StoreRegistry, proposal: CorrectionProposal
-) -> list[str]:
-    """Ids an apply of ``proposal`` declared that hold a document not archived.
+def _started_successors(
+    registry: StoreRegistry, started_ids: list[str]
+) -> list[tuple[str, bool]]:
+    """``(id, archived)`` for each of ``started_ids`` holding a visible document.
 
-    A reject writes nothing but its verdict, so such a document stays
-    servable after it; the reject names it rather than report a clean
-    rejection.
+    ``started_ids`` are the ids the proposal's apply-started events declared,
+    oldest first, and the result keeps that order.
+
+    A reject writes nothing but its verdict and a refused apply nothing at all,
+    so such a document stays as it is after either; both name it rather than
+    report that nothing was written.
     """
     document_store = registry.knowledge.document_store
-    live: list[str] = []
-    for successor_id in apply_started_successor_ids(
-        registry.operational.event_log, proposal.proposal_id
-    ):
+    found: list[tuple[str, bool]] = []
+    for successor_id in started_ids:
         doc = visible_document(document_store, successor_id, clearance=_CLI_CLEARANCE)
-        if doc is not None and not is_archived(doc.get("metadata")):
-            live.append(successor_id)
-    return live
+        if doc is not None:
+            found.append((successor_id, is_archived(doc.get("metadata"))))
+    return found
+
+
+def _served_state(
+    registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
+) -> str:
+    """What is served now, given the live successors ``live`` and the target."""
+    target_id = proposal.target_id
+    stored_target = visible_document(
+        registry.knowledge.document_store, target_id, clearance=_CLI_CLEARANCE
+    )
+    names = ", ".join(live)
+    verb = "is" if len(live) == 1 else "are"
+    if stored_target is None:
+        return f"{target_id} is not stored, and {names} {verb} served"
+    target_metadata = stored_target.get("metadata") or {}
+    if is_archived(target_metadata):
+        return (
+            f"{target_id} is archived, so {names} {verb} served with nothing "
+            "superseded by it"
+        )
+    stamped_by = declared_successor(target_metadata)
+    if stamped_by in live:
+        state = (
+            f"{target_id} is stamped superseded by {stamped_by}, which is served "
+            "in its place"
+        )
+        others = [sid for sid in live if sid != stamped_by]
+        if others:
+            other_verb = "is" if len(others) == 1 else "are"
+            state += f", and {', '.join(others)} {other_verb} served beside it"
+        return state
+    return f"{names} {verb} served beside {target_id}"
 
 
 def _live_successor_warning(
     registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
 ) -> str:
-    target_id = proposal.target_id
-    stored_target = visible_document(
-        registry.knowledge.document_store, target_id, clearance=_CLI_CLEARANCE
-    )
-    stamped_by = (
-        declared_successor(stored_target.get("metadata") or {})
-        if stored_target is not None
-        else None
-    )
-    names = ", ".join(live)
-    if stamped_by in live:
-        served = (
-            f"{target_id} is stamped superseded by {stamped_by}, which is served "
-            "in its place"
-        )
-    else:
-        served = f"it is servable beside {target_id}"
     pronoun = "it" if len(live) == 1 else "them"
     return (
-        f"an earlier apply of {proposal.proposal_id} wrote {names}, and {served}. "
-        f"The reject does not withdraw that: archive {pronoun} by hand"
+        f"an earlier apply of {proposal.proposal_id} wrote {', '.join(live)}, and "
+        f"{_served_state(registry, proposal, live)}. The reject does not withdraw "
+        f"that: archive {pronoun} directly in the document store "
+        f"({NO_SINGLE_ARCHIVE_COMMAND})"
     )
 
 
