@@ -158,7 +158,7 @@ OUTCOME_SKIPPED_TOO_FEW_TURNS = "skipped_too_few_turns"
 #: ``unavailable_reason`` of a call whose prompt does not fit the arm's
 #: declared ``context_tokens`` (the production pre-flight; nothing is sent).
 #: The summary counts these as ``skipped_exceeds_context``.
-UNAVAILABLE_PROMPT_TOO_LARGE = "prompt_too_large"
+UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE
 
 #: Case kinds. A ``full`` case is the whole transcript, judged as a session
 #: never judged before. An ``incremental`` case splits the transcript at a turn
@@ -482,6 +482,11 @@ def repeat_check(
     measured. A judge that paraphrases a prior fact in words of its own
     lowers the share, so the lexical rule under-counts repeats rather than
     over-counting them.
+
+    *prior* is the block as the judge was shown it (the sweep's tail of the
+    prior part, marker dropped), not the whole prior part that gold
+    placement reads (:func:`incremental_gold`): a judge can only restate
+    what it was shown.
     """
     in_new = evidence_check(evidence, new)
     if in_new == EVIDENCE_GROUNDED:
@@ -696,7 +701,7 @@ def judge_transcript(
         call["empty_content"] = result.content_empty
         if result.content_empty and result.outcome is distill.DistillOutcome.MALFORMED:
             call["parse_error"] = PARSE_ERROR_EMPTY_CONTENT
-    if result.unavailable_reason != "prompt_too_large":
+    if result.unavailable_reason != UNAVAILABLE_PROMPT_TOO_LARGE:
         call["latency_s"] = round(elapsed, 4)
     if result.usage is not None:
         call["prompt_tokens"] = result.usage.prompt_tokens
@@ -1359,25 +1364,35 @@ class _GoldPlacement:
     """What deriving an incremental case kind's gold did."""
 
     prior_only_excluded: int = 0
+    unlocated_excluded: int = 0
     unplaceable_kept: int = 0
     transcripts_unavailable: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "rule": (
-                "a gold row whose evidence is found in the prior part and not "
-                "in the new part is the prior part's and is left out; a row "
-                f"with no evidence or evidence under {MIN_EVIDENCE_CHARS} chars "
-                "cannot be placed and is kept"
+                "evidence is compared as the gold matcher compares it "
+                "(case-folded, punctuation dropped); a row whose evidence is "
+                "found in the whole prior part and not in the new part is the "
+                "prior part's and is left out; a row whose evidence is found in "
+                "neither part cannot be located and is left out; a row with no "
+                f"evidence or evidence under {MIN_EVIDENCE_CHARS} chars cannot "
+                "be placed and is kept"
             ),
             "gold_rows_prior_only_excluded": self.prior_only_excluded,
+            "gold_rows_unlocated_excluded": self.unlocated_excluded,
             "gold_rows_unplaceable_kept": self.unplaceable_kept,
             "transcripts_placement_unavailable": self.transcripts_unavailable,
         }
 
 
 def _parts_at(path: Path, split: int, turns_total: int) -> tuple[str, str] | None:
-    """The salient text before and from turn *split*; ``None`` if it changed."""
+    """The salient text before and from turn *split*; ``None`` if it changed.
+
+    The prior part here is every turn before the split, not the tail the
+    judge was shown (:func:`repeat_check` reads that): placement asks whose
+    gold row it is, and the whole prior part was judged before.
+    """
     try:
         digest = parse_session(path)
     except Exception:
@@ -1399,8 +1414,11 @@ def incremental_gold(
 ) -> tuple[dict[str, list[GoldMemory]], _GoldPlacement]:
     """Gold for incremental cases, keyed by incremental case id.
 
-    A gold row belongs to the new part unless its evidence is found in the
-    prior part and not in the new part. Rows that cannot be placed (no or
+    Evidence is compared after :func:`normalise_text`, as :func:`_match_score`
+    compares it. A row is the new part's when its evidence is found there;
+    it is left out when found only in the prior part (the prior part's), and
+    left out when found in neither (it cannot be located, so it is counted
+    rather than scored either way). Rows that cannot be placed (no or
     too-short evidence) are kept, so a repeat that matches one by wording
     still counts as a hit: give gold rows evidence. The split is read from a
     recorded call row; without *transcripts_dir*, or when the transcript no
@@ -1429,16 +1447,18 @@ def incremental_gold(
             if parts is None:
                 placement.transcripts_unavailable += 1
             else:
-                prior, new = parts
+                prior, new = (normalise_text(part) for part in parts)
                 kept = []
                 for row in rows:
-                    in_prior = evidence_check(row.evidence, prior)
-                    in_new = evidence_check(row.evidence, new)
-                    if in_prior == EVIDENCE_GROUNDED and in_new != EVIDENCE_GROUNDED:
-                        placement.prior_only_excluded += 1
-                        continue
-                    if in_new in (EVIDENCE_NONE, EVIDENCE_TOO_SHORT):
+                    needle = normalise_text(row.evidence)
+                    if len(needle) < MIN_EVIDENCE_CHARS:
                         placement.unplaceable_kept += 1
+                    elif needle not in new:
+                        if needle in prior:
+                            placement.prior_only_excluded += 1
+                        else:
+                            placement.unlocated_excluded += 1
+                        continue
                     kept.append(row)
         derived[incremental_case_id(transcript_id)] = kept
     return derived, placement

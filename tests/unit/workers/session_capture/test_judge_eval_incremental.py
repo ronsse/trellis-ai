@@ -563,22 +563,278 @@ def test_a_prompt_over_the_arms_window_is_skipped_counted_and_excluded(
 
 
 def test_the_skip_guard_catches_a_skip_kept_in_the_denominator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A defective scorer that treats an unavailable call as answered, so the
+    # skipped transcript's gold row stays in the recall denominator, as if
+    # the judge had read it and missed.
+    monkeypatch.setattr(
+        judge_eval,
+        "_COMPLETED_OUTCOMES",
+        judge_eval._COMPLETED_OUTCOMES | {distill.DistillOutcome.UNAVAILABLE.value},
+    )
+    summary, _ = _skip_run(tmp_path)
+    assert summary["gold"]["gold_rows"] == 2
+    with pytest.raises(AssertionError):
+        assert_skip_is_counted_and_excluded(summary)
+
+
+def test_the_skip_guard_catches_a_summary_that_never_names_the_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A defective summary that counts a reason the pre-flight never writes.
+    monkeypatch.setattr(judge_eval, "UNAVAILABLE_PROMPT_TOO_LARGE", "never_written")
+    summary, _ = _skip_run(tmp_path)
+    assert summary["skipped_exceeds_context"] == 0
+    with pytest.raises(AssertionError):
+        assert_skip_is_counted_and_excluded(summary)
+
+
+def test_skipped_exceeds_context_does_not_count_a_timeout(tmp_path: Path) -> None:
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "big.jsonl", _long("sess-big-t"))
+    write_transcript(transcripts / "small.jsonl", _two_part("sess-small-t"))
+    slow = UsageClient([candidates_json(_NEW_CANDIDATE)], delay=1.0)
+    report = run_eval(
+        transcripts,
+        [_arm("tight", context_tokens=4096, salient_chars=200_000)],
+        out,
+        timeout=0.05,
+        client_factory=_factory(slow),
+        local_of=_remote,
+    )
+    summary = report["arms"]["tight"]
+    assert summary["timeouts"] == 1
+    assert summary["skipped_exceeds_context"] == 1
+
+
+def test_the_too_large_reason_is_productions_own() -> None:
+    assert judge_eval.UNAVAILABLE_PROMPT_TOO_LARGE is (
+        distill.UNAVAILABLE_PROMPT_TOO_LARGE
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gold placement for incremental cases
+# ---------------------------------------------------------------------------
+
+_INC_ID = "s1.jsonl" + judge_eval.INCREMENTAL_CASE_SUFFIX
+
+
+def _placed(
+    tmp_path: Path,
+    records: list[dict[str, Any]],
+    *rows: tuple[str, str],
+    split: int = 2,
+) -> tuple[list[GoldMemory], Any]:
+    """Place gold *rows* (text, evidence) on ``s1.jsonl`` split at *split*."""
+    transcripts = tmp_path / "placed"
+    write_transcript(transcripts / "s1.jsonl", records)
+    gold = {
+        "s1.jsonl": [
+            GoldMemory(transcript_id="s1.jsonl", text=text, evidence=evidence)
+            for text, evidence in rows
+        ]
+    }
+    calls = [
+        {
+            "case_kind": CASE_KIND_INCREMENTAL,
+            "source_transcript_id": "s1.jsonl",
+            "split_turn": split,
+            "turns_total": len(records),
+        }
+    ]
+    derived, placement = judge_eval.incremental_gold(gold, calls, transcripts)
+    return derived[_INC_ID], placement
+
+
+def test_placement_folds_case_as_the_gold_matcher_does(tmp_path: Path) -> None:
+    # The gold matcher folds case, so a row whose evidence differs from the
+    # transcript only in case still matches a candidate quoting the prior
+    # part. Placement must fold it too, or that row stays as new-part gold
+    # and a repeat scores as a hit.
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "s1.jsonl", _two_part("sess-case"))
+    gold = {
+        "s1.jsonl": [
+            GoldMemory(
+                transcript_id="s1.jsonl",
+                text=_PRIOR_CANDIDATE["memory"],
+                evidence=_PRIOR_QUOTE.upper(),
+            )
+        ]
+    }
+    report = run_eval(
+        transcripts,
+        [_arm("a")],
+        out,
+        client_factory=_factory(UsageClient([candidates_json(_PRIOR_CANDIDATE)])),
+        local_of=_remote,
+        gold=gold,
+        case_kinds=(CASE_KIND_INCREMENTAL,),
+    )
+    block = report["arms"]["a"][CASE_KIND_INCREMENTAL]["gold"]
+    assert block["placement"]["gold_rows_prior_only_excluded"] == 1
+    assert block["gold_rows"] == 0
+    assert block["matched"] == 0
+    assert block["precision"] == 0.0
+
+
+def test_a_gold_row_found_in_neither_part_is_excluded_and_counted(
     tmp_path: Path,
 ) -> None:
-    summary, _ = _skip_run(tmp_path)
-    # A defective scorer that keeps the skipped transcript's gold row in the
-    # recall denominator, as if the judge had read it and missed.
-    defective = json.loads(json.dumps(summary))
-    defective["gold"]["gold_rows"] = 2
-    defective["gold"]["gold_rows_excluded_not_judged"] = 0
-    defective["gold"]["recall"] = 0.5
-    with pytest.raises(AssertionError):
-        assert_skip_is_counted_and_excluded(defective)
-    # And one that never names the skip.
-    unnamed = json.loads(json.dumps(summary))
-    unnamed["skipped_exceeds_context"] = 0
-    with pytest.raises(AssertionError):
-        assert_skip_is_counted_and_excluded(unnamed)
+    kept, placement = _placed(
+        tmp_path,
+        _two_part("sess-nowhere"),
+        ("t", "a quote that this transcript never contains anywhere"),
+        ("u", _NEW_QUOTE),
+    )
+    assert [row.evidence for row in kept] == [_NEW_QUOTE]
+    assert placement.unlocated_excluded == 1
+    assert placement.prior_only_excluded == 0
+    assert placement.unplaceable_kept == 0
+    assert placement.as_dict()["gold_rows_unlocated_excluded"] == 1
+
+
+def test_a_gold_row_found_in_both_parts_is_kept(tmp_path: Path) -> None:
+    records = _two_part("sess-both")
+    records[3] = assistant_turn(
+        f"policy says: {_NEW_QUOTE}; and again {_PRIOR_QUOTE}",
+        session_id="sess-both",
+    )
+    kept, placement = _placed(tmp_path, records, ("t", _PRIOR_QUOTE))
+    assert len(kept) == 1
+    assert placement.prior_only_excluded == 0
+    assert placement.unlocated_excluded == 0
+
+
+def test_rows_with_no_or_short_evidence_are_kept_and_counted(tmp_path: Path) -> None:
+    kept, placement = _placed(
+        tmp_path, _two_part("sess-short"), ("t", ""), ("u", "migration")
+    )
+    assert len(kept) == 2
+    assert placement.unplaceable_kept == 2
+    assert placement.as_dict()["gold_rows_unplaceable_kept"] == 2
+
+
+def _long_prior(session_id: str) -> list[dict[str, Any]]:
+    """The prior part opens with the quote, then enough filler that the
+    sweep's 1,500-character tail of it no longer shows the quote."""
+    records = _two_part(session_id)
+    records[0] = user_turn(f"{_PRIOR_QUOTE}. " + "background " * 300, session_id)
+    records[1] = assistant_turn("noted, carrying on", session_id=session_id)
+    return records
+
+
+def test_placement_reads_the_whole_prior_part_the_repeat_check_only_its_tail(
+    tmp_path: Path,
+) -> None:
+    # Placement asks whose gold row it is: the whole prior part was judged
+    # before, so a row quoting it anywhere is the prior part's.
+    kept, placement = _placed(
+        tmp_path / "gold", _long_prior("sess-tail-g"), ("t", _PRIOR_QUOTE)
+    )
+    assert kept == []
+    assert placement.prior_only_excluded == 1
+    # The repeat check asks what the judge was shown as already captured:
+    # only the tail, so a quote cut from the head is not a shown repeat.
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "s1.jsonl", _long_prior("sess-tail-r"))
+    client = UsageClient([candidates_json(_PRIOR_CANDIDATE)])
+    run_eval(
+        transcripts,
+        [_arm("a")],
+        out,
+        client_factory=_factory(client),
+        local_of=_remote,
+        case_kinds=(CASE_KIND_INCREMENTAL,),
+    )
+    shown = client.calls[0][-1].content
+    assert "<elided " in shown
+    assert _PRIOR_QUOTE not in shown
+    (row,) = _rows(out / judge_eval.CANDIDATES_FILE)
+    assert row["repeat_basis"] == judge_eval.REPEAT_BASIS_LEXICAL
+
+
+def test_the_elision_marker_does_not_count_as_prior_wording(tmp_path: Path) -> None:
+    # A candidate worded only in the marker's own words: read as prior text,
+    # every token would be prior-only and it would be a repeat.
+    marker_words = good_candidate(
+        title="Elided chars reason",
+        memory="the original_size_chars and prior_context fields",
+        evidence="",
+    )
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "s1.jsonl", _long_prior("sess-marker"))
+    run_eval(
+        transcripts,
+        [_arm("a")],
+        out,
+        client_factory=_factory(UsageClient([candidates_json(marker_words)])),
+        local_of=_remote,
+        case_kinds=(CASE_KIND_INCREMENTAL,),
+    )
+    (row,) = _rows(out / judge_eval.CANDIDATES_FILE)
+    assert row["repeat_basis"] == judge_eval.REPEAT_BASIS_LEXICAL
+    assert row["repeat"] is False
+    assert row["prior_only_share"] == 0.0
+
+
+def test_the_runner_splits_at_the_requested_fraction(tmp_path: Path) -> None:
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "s1.jsonl", _two_part("sess-frac"))
+    run_eval(
+        transcripts,
+        [_arm("a")],
+        out,
+        client_factory=_factory(UsageClient([candidates_json(_NEW_CANDIDATE)])),
+        local_of=_remote,
+        case_kinds=(CASE_KIND_INCREMENTAL,),
+        split_fraction=0.75,
+    )
+    (call,) = _rows(out / judge_eval.CALLS_FILE)
+    assert (call["split_turn"], call["turns_total"]) == (3, 4)
+
+
+# ---------------------------------------------------------------------------
+# Repeat-check edges
+# ---------------------------------------------------------------------------
+
+
+def test_a_quote_in_both_parts_is_grounded_in_the_new_part() -> None:
+    check = repeat_check(
+        title="t",
+        memory="m",
+        evidence=_NEW_QUOTE,
+        prior=f"{_PRIOR_TEXT}\nassistant: earlier, {_NEW_QUOTE}",
+        new=_NEW_TEXT,
+    )
+    assert (check.repeat, check.basis) == (False, judge_eval.REPEAT_BASIS_EVIDENCE_NEW)
+
+
+def test_a_share_exactly_at_the_threshold_is_a_repeat() -> None:
+    # Four tokens, two of them prior-only: share 0.5 exactly.
+    check = repeat_check(
+        title="frobnicator schema",
+        memory="quuxbar certificate",
+        evidence="",
+        prior=_PRIOR_TEXT,
+        new=_NEW_TEXT,
+    )
+    assert check.prior_only_share == judge_eval.REPEAT_PRIOR_ONLY_SHARE == 0.5
+    assert check.repeat is True
+
+
+@pytest.mark.parametrize(
+    ("title", "memory"), [("frobnicator", "schema"), ("frobnicator", "")]
+)
+def test_fewer_than_three_tokens_is_not_measured(title: str, memory: str) -> None:
+    # Every token is prior-only, so a lower floor would call it a repeat.
+    check = repeat_check(
+        title=title, memory=memory, evidence="", prior=_PRIOR_TEXT, new=_NEW_TEXT
+    )
+    assert check.repeat is None
+    assert check.basis == judge_eval.REPEAT_BASIS_TOO_FEW_TOKENS
 
 
 def test_the_skip_guard_catches_a_judge_that_sends_it_anyway(
