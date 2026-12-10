@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -64,6 +65,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -98,7 +100,7 @@ from trellis_workers.model_eval.summary import (
     rate,
     usage_totals,
 )
-from trellis_workers.session_capture import distill
+from trellis_workers.session_capture import distill, incremental
 from trellis_workers.session_capture.capture import (
     GATE_SECRET_SCAN,
     _session_egress_verdict,
@@ -110,6 +112,7 @@ from trellis_workers.session_capture.transcripts import (
     is_ephemeral_project,
     parse_session,
 )
+from trellis_workers.session_capture.watermark import JudgeProgress
 
 if TYPE_CHECKING:
     from trellis.llm import LLMClient
@@ -148,6 +151,46 @@ EVIDENCE_NONE = "no_evidence"
 OUTCOME_SKIPPED_EMPTY = "skipped_empty"
 OUTCOME_SKIPPED_EPHEMERAL = "skipped_ephemeral"
 OUTCOME_EGRESS_WITHHELD = "egress_withheld"
+#: An incremental case of a transcript with fewer than two turns: there is no
+#: turn boundary to split at.
+OUTCOME_SKIPPED_TOO_FEW_TURNS = "skipped_too_few_turns"
+
+#: ``unavailable_reason`` of a call whose prompt does not fit the arm's
+#: declared ``context_tokens`` (the production pre-flight; nothing is sent).
+#: The summary counts these as ``skipped_exceeds_context``.
+UNAVAILABLE_PROMPT_TOO_LARGE = "prompt_too_large"
+
+#: Case kinds. A ``full`` case is the whole transcript, judged as a session
+#: never judged before. An ``incremental`` case splits the transcript at a turn
+#: boundary (:func:`split_turn`) and judges the second part with the first as
+#: the sweep's read-only ``<already_captured>`` block, built by the sweep's own
+#: :func:`~trellis_workers.session_capture.incremental.plan_judge`.
+CASE_KIND_FULL = "full"
+CASE_KIND_INCREMENTAL = "incremental"
+CASE_KINDS: tuple[str, ...] = (CASE_KIND_FULL, CASE_KIND_INCREMENTAL)
+
+#: Appended to a transcript id to make its incremental case id (the resume
+#: key); the transcript id itself stays the gold key.
+INCREMENTAL_CASE_SUFFIX = "::incremental"
+
+#: Default share of a transcript's turns that goes into the prior part.
+DEFAULT_SPLIT_FRACTION = 0.5
+
+#: Repeat measure (incremental cases): a word token counts only at this many
+#: characters or more, a crude stopword cut ("the", "and", "was" never count).
+REPEAT_MIN_TOKEN_CHARS = 4
+#: A candidate with fewer such distinct tokens in its title and memory is not
+#: measured (``repeat_basis: too_few_tokens``, ``repeat: null``).
+REPEAT_MIN_TOKENS = 3
+#: A candidate is a repeat when at least this share of its distinct tokens
+#: appear in the prior-context block and nowhere in the new part.
+REPEAT_PRIOR_ONLY_SHARE = 0.5
+
+#: ``repeat_basis`` values on a candidate row of an incremental case.
+REPEAT_BASIS_EVIDENCE_NEW = "evidence_in_new"
+REPEAT_BASIS_EVIDENCE_PRIOR_ONLY = "evidence_in_prior_only"
+REPEAT_BASIS_LEXICAL = "lexical"
+REPEAT_BASIS_TOO_FEW_TOKENS = "too_few_tokens"
 
 #: The outcomes that mean the judge replied. Every other call (withheld,
 #: skipped, timed out, failed, too large) judged nothing, so a gold row of its
@@ -379,6 +422,84 @@ def quote_in(quote: str, text: str) -> bool | None:
     return None
 
 
+#: A split leaves at least one turn on each side.
+_MIN_SPLIT_TURNS = 2
+
+
+def split_turn(turns_total: int, fraction: float) -> int | None:
+    """The turn an incremental case's new part starts at, or ``None``.
+
+    ``floor(turns_total * fraction)``, clamped so both parts keep at least one
+    turn. ``None`` when the transcript has fewer than two turns. A split is
+    always on a turn boundary because it counts turns, never characters.
+    """
+    if turns_total < _MIN_SPLIT_TURNS:
+        return None
+    return min(turns_total - 1, max(1, math.floor(turns_total * fraction)))
+
+
+def _strip_elision_marker(prior_context: str) -> str:
+    """*prior_context* without the marker :func:`incremental._tail` opens it with."""
+    if prior_context.startswith("<elided ") and "\n" in prior_context:
+        first, rest = prior_context.split("\n", 1)
+        if first.endswith("/>"):
+            return rest
+    return prior_context
+
+
+def _repeat_tokens(text: str) -> set[str]:
+    return {
+        token
+        for token in normalise_text(text).split()
+        if len(token) >= REPEAT_MIN_TOKEN_CHARS
+    }
+
+
+@dataclass(frozen=True)
+class RepeatCheck:
+    """Whether a candidate restates what only the prior-context block holds."""
+
+    #: ``None`` when it could not be measured (:data:`REPEAT_MIN_TOKENS`).
+    repeat: bool | None
+    basis: str
+    #: Share of the candidate's distinct tokens in the prior block and not in
+    #: the new part; ``None`` when the evidence quote decided.
+    prior_only_share: float | None = None
+
+
+def repeat_check(
+    *, title: str, memory: str, evidence: str, prior: str, new: str
+) -> RepeatCheck:
+    """Measure, without a model, whether a candidate repeats the prior block.
+
+    The evidence quote decides first, when it is long enough to say anything
+    (:func:`evidence_check`): found in the new part, not a repeat; found in
+    the prior block and not in the new part, a repeat. Otherwise the title
+    and memory are compared lexically: of their distinct word tokens of at
+    least :data:`REPEAT_MIN_TOKEN_CHARS` characters, the share that appears in
+    *prior* and not in *new*. At or above :data:`REPEAT_PRIOR_ONLY_SHARE` it
+    is a repeat. Fewer than :data:`REPEAT_MIN_TOKENS` such tokens is not
+    measured. A judge that paraphrases a prior fact in words of its own
+    lowers the share, so the lexical rule under-counts repeats rather than
+    over-counting them.
+    """
+    in_new = evidence_check(evidence, new)
+    if in_new == EVIDENCE_GROUNDED:
+        return RepeatCheck(repeat=False, basis=REPEAT_BASIS_EVIDENCE_NEW)
+    if evidence_check(evidence, prior) == EVIDENCE_GROUNDED:
+        return RepeatCheck(repeat=True, basis=REPEAT_BASIS_EVIDENCE_PRIOR_ONLY)
+    tokens = _repeat_tokens(f"{title} {memory}")
+    if len(tokens) < REPEAT_MIN_TOKENS:
+        return RepeatCheck(repeat=None, basis=REPEAT_BASIS_TOO_FEW_TOKENS)
+    prior_only = _repeat_tokens(prior) - _repeat_tokens(new)
+    share = len(tokens & prior_only) / len(tokens)
+    return RepeatCheck(
+        repeat=share >= REPEAT_PRIOR_ONLY_SHARE,
+        basis=REPEAT_BASIS_LEXICAL,
+        prior_only_share=round(share, 4),
+    )
+
+
 def arm_fingerprint(arm: JudgeArm) -> str:
     """A digest of the arm fields a call depends on, never its key's variable."""
     return arm.fingerprint()
@@ -527,6 +648,7 @@ def judge_transcript(
     stores: StoreRegistry | None = None,
     attempt_id: str | None = None,
     store_lock: AbstractContextManager[Any] | None = None,
+    prior_context: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run one arm's judge and the production gates on one transcript.
 
@@ -536,6 +658,11 @@ def judge_transcript(
     is the shared loop's; a fresh one is drawn when it is not given.
     *store_lock*, when given, is held while *stores* are read, so arms run
     on several threads read them one at a time.
+
+    *prior_context* makes it an incremental judgement, as the sweep makes
+    one: *digest* then holds only the new turns, the prompt carries the
+    block read-only ahead of them, and each candidate row gets a
+    :func:`repeat_check` against that block.
     """
     call = _call_row(transcript_id, arm, attempt_id)
     call["egress_rule"] = EGRESS_RULE_STRICT if stores is None else EGRESS_RULE_LABELS
@@ -559,6 +686,7 @@ def judge_transcript(
         context_tokens=arm.context_tokens,
         system_prompt=system_prompt,
         max_tokens=arm.max_tokens,
+        prior_context=prior_context,
     )
     elapsed = time.perf_counter() - started
     call["outcome"] = result.outcome.value
@@ -577,9 +705,13 @@ def judge_transcript(
 
     # The window the judge was shown: the user message of the same prompt.
     shown = distill.build_distill_messages(
-        digest, salient_chars=arm.salient_chars, system_prompt=system_prompt
+        digest,
+        salient_chars=arm.salient_chars,
+        system_prompt=system_prompt,
+        prior_context=prior_context,
     )[-1].content
     conversation = digest.salient_text
+    prior_text = None if prior_context is None else _strip_elision_marker(prior_context)
     seen: set[str] = set()
     rows: list[dict[str, Any]] = []
     for index, candidate in enumerate(result.candidates):
@@ -592,6 +724,17 @@ def judge_transcript(
         field_classes = _eval_field_scan(candidate)
         redacted = decision.gate == GATE_SECRET_SCAN or bool(field_classes)
         check = evidence_check(candidate.evidence, conversation)
+        repeat = (
+            None
+            if prior_text is None
+            else repeat_check(
+                title=candidate.title,
+                memory=candidate.memory,
+                evidence=candidate.evidence,
+                prior=prior_text,
+                new=conversation,
+            )
+        )
         rows.append(
             {
                 "transcript_id": transcript_id,
@@ -623,6 +766,12 @@ def judge_transcript(
                 "evidence_grounded": quote_in(candidate.evidence, conversation),
                 "evidence_in_window": quote_in(candidate.evidence, shown),
                 "within_arm_duplicate": duplicate,
+                # Incremental cases only; booleans and a ratio, never text.
+                "repeat": None if repeat is None else repeat.repeat,
+                "repeat_basis": None if repeat is None else repeat.basis,
+                "prior_only_share": (
+                    None if repeat is None else repeat.prior_only_share
+                ),
             }
         )
     call["candidates"] = len(rows)
@@ -651,6 +800,13 @@ def _call_row(
         "completion_tokens": None,
         "reasoning_tokens": None,
         "candidates": 0,
+        "case_kind": CASE_KIND_FULL,
+        # Incremental cases only: the gold key, where the split fell, and how
+        # much of the prior part the read-only block carried.
+        "source_transcript_id": None,
+        "split_turn": None,
+        "turns_total": None,
+        "prior_context_chars": None,
     }
 
 
@@ -693,7 +849,13 @@ _FINGERPRINT_HINT = (
 #: Call-row keys the shared loop writes itself: the core columns, the case key
 #: and the two run settings.
 _LOOP_COLUMNS = frozenset(
-    {*CORE_CALL_COLUMNS, "transcript_id", "egress_rule", "include_ephemeral"}
+    {
+        *CORE_CALL_COLUMNS,
+        "transcript_id",
+        "egress_rule",
+        "include_ephemeral",
+        "split_fraction",
+    }
 )
 
 #: What :meth:`CaptureJudgeRunner.prepare` returns for a transcript from a
@@ -701,21 +863,103 @@ _LOOP_COLUMNS = frozenset(
 _EPHEMERAL = object()
 
 
-class TranscriptSamples:
-    """Sample builder: every session under a directory, ids relative to it."""
+@dataclass(frozen=True)
+class TranscriptSource:
+    """What a case reads: a transcript, as which case kind."""
 
-    def __init__(self, transcripts_dir: Path, max_transcripts: int | None) -> None:
+    path: Path
+    transcript_id: str
+    kind: str = CASE_KIND_FULL
+
+
+def incremental_case_id(transcript_id: str) -> str:
+    """The resume key of *transcript_id*'s incremental case."""
+    return transcript_id + INCREMENTAL_CASE_SUFFIX
+
+
+class TranscriptSamples:
+    """Sample builder: every session under a directory, ids relative to it.
+
+    One case per transcript and case kind; a full case's id is the
+    transcript's relative path, an incremental case's adds
+    :data:`INCREMENTAL_CASE_SUFFIX`.
+    """
+
+    def __init__(
+        self,
+        transcripts_dir: Path,
+        max_transcripts: int | None,
+        case_kinds: Sequence[str] = (CASE_KIND_FULL,),
+    ) -> None:
         self.transcripts_dir = transcripts_dir
         self._max = max_transcripts
+        self._kinds = [kind for kind in CASE_KINDS if kind in case_kinds]
 
     def cases(self) -> list[EvalCase]:
         paths = discover_sessions(self.transcripts_dir)
         if self._max is not None:
             paths = paths[: self._max]
-        return [
-            EvalCase(path.relative_to(self.transcripts_dir).as_posix(), path)
-            for path in paths
-        ]
+        cases: list[EvalCase] = []
+        for path in paths:
+            transcript_id = path.relative_to(self.transcripts_dir).as_posix()
+            for kind in self._kinds:
+                case_id = (
+                    transcript_id
+                    if kind == CASE_KIND_FULL
+                    else incremental_case_id(transcript_id)
+                )
+                cases.append(
+                    EvalCase(case_id, TranscriptSource(path, transcript_id, kind))
+                )
+        return cases
+
+
+@dataclass(frozen=True)
+class IncrementalSplit:
+    """An incremental case, prepared: the new turns and the read-only block."""
+
+    #: The transcript's digest from :attr:`split_turn` on, as the sweep
+    #: slices it (:func:`~.incremental.slice_digest`).
+    digest: SessionDigest
+    #: The block the sweep's planner builds from the turns before the split.
+    prior_context: str
+    split_turn: int
+    turns_total: int
+
+
+@dataclass(frozen=True)
+class _TooFewTurns:
+    turns_total: int
+
+
+def plan_incremental_split(
+    digest: SessionDigest, fraction: float
+) -> IncrementalSplit | None:
+    """Split *digest* at :func:`split_turn` and plan it as the sweep would.
+
+    The prior block comes from production's
+    :func:`~trellis_workers.session_capture.incremental.plan_judge`, handed a
+    progress record that says the first part was judged, with the
+    ``min_new_chars`` floor off and the session idle so a short new part is
+    still judged: the eval decides the split, the planner builds the prompt
+    input. ``None`` when the transcript has fewer than two turns.
+    """
+    start = split_turn(len(digest.turns), fraction)
+    if start is None:
+        return None
+    progress = JudgeProgress(
+        turns=start, fingerprint=incremental.turns_fingerprint(digest.turns[:start])
+    )
+    plan = incremental.plan_judge(digest, progress, min_new_chars=0, idle=True)
+    if plan.mode is not incremental.JudgeMode.INCREMENTAL or plan.prior_context is None:
+        msg = f"the sweep's planner did not plan an incremental judge: {plan.mode}"
+        raise RuntimeError(msg)
+    return IncrementalSplit(
+        digest=incremental.slice_digest(digest, plan.start),
+        prior_context=plan.prior_context,
+        split_turn=plan.start,
+        turns_total=len(digest.turns),
+    )
 
 
 class CaptureJudgeRunner:
@@ -730,6 +974,7 @@ class CaptureJudgeRunner:
         timeout: float,
         include_ephemeral: bool,
         stores: StoreRegistry | None,
+        split_fraction: float = DEFAULT_SPLIT_FRACTION,
     ) -> None:
         self._dir = transcripts_dir
         self._build = build
@@ -737,19 +982,36 @@ class CaptureJudgeRunner:
         self._timeout = timeout
         self._include_ephemeral = include_ephemeral
         self._stores = stores
+        self._split_fraction = split_fraction
         # Arms above concurrency 1 run on worker threads; the label stores
         # are read under this lock, one egress check at a time.
         self._store_lock = threading.Lock()
 
+    @staticmethod
+    def _source(case: EvalCase) -> TranscriptSource:
+        source = case.source
+        if isinstance(source, TranscriptSource):
+            return source
+        path = Path(source)
+        return TranscriptSource(path, case.case_id)
+
     def prepare(self, case: EvalCase) -> Any:
-        path = Path(case.source)
-        if not self._include_ephemeral and is_ephemeral_project(path, self._dir):
+        source = self._source(case)
+        if not self._include_ephemeral and is_ephemeral_project(source.path, self._dir):
             # The sweep skips these unread; so does the eval, on the record.
             return _EPHEMERAL
-        return parse_session(path)
+        digest = parse_session(source.path)
+        if source.kind != CASE_KIND_INCREMENTAL or digest.is_empty:
+            return digest
+        split = plan_incremental_split(digest, self._split_fraction)
+        return _TooFewTurns(len(digest.turns)) if split is None else split
 
     def needs_client(self, prepared: Any) -> bool:
-        return prepared is not _EPHEMERAL and not prepared.is_empty
+        if prepared is _EPHEMERAL or isinstance(prepared, _TooFewTurns):
+            return False
+        if isinstance(prepared, IncrementalSplit):
+            return not prepared.digest.is_empty
+        return not prepared.is_empty
 
     def build_client(self, arm: JudgeArm) -> LLMClient:
         return _build_client(self._build, arm)
@@ -763,21 +1025,38 @@ class CaptureJudgeRunner:
         *,
         attempt_id: str,
     ) -> CallResult:
+        source = self._source(case)
+        rows: list[dict[str, Any]] | None
         if prepared is _EPHEMERAL:
             call = _call_row(case.case_id, arm, attempt_id)
             call["outcome"] = OUTCOME_SKIPPED_EPHEMERAL
-            return _as_result(call, None)
-        call, rows = judge_transcript(
-            prepared,
-            case.case_id,
-            arm,
-            client,
-            local=self._locality[arm.name],
-            timeout=self._timeout,
-            stores=self._stores,
-            attempt_id=attempt_id,
-            store_lock=self._store_lock,
-        )
+            rows = None
+        elif isinstance(prepared, _TooFewTurns):
+            call = _call_row(case.case_id, arm, attempt_id)
+            call["outcome"] = OUTCOME_SKIPPED_TOO_FEW_TURNS
+            call["turns_total"] = prepared.turns_total
+            rows = None
+        else:
+            split = prepared if isinstance(prepared, IncrementalSplit) else None
+            call, rows = judge_transcript(
+                prepared if split is None else split.digest,
+                case.case_id,
+                arm,
+                client,
+                local=self._locality[arm.name],
+                timeout=self._timeout,
+                stores=self._stores,
+                attempt_id=attempt_id,
+                store_lock=self._store_lock,
+                prior_context=None if split is None else split.prior_context,
+            )
+            if split is not None:
+                call["split_turn"] = split.split_turn
+                call["turns_total"] = split.turns_total
+                call["prior_context_chars"] = len(split.prior_context)
+        if source.kind == CASE_KIND_INCREMENTAL:
+            call["case_kind"] = CASE_KIND_INCREMENTAL
+            call["source_transcript_id"] = source.transcript_id
         return _as_result(call, rows)
 
 
@@ -801,13 +1080,18 @@ def _as_result(
 class CaptureJudgeScorer:
     """Scorer: :func:`write_summaries`, with the gold file as labels."""
 
+    def __init__(self, transcripts_dir: Path | None = None) -> None:
+        self._dir = transcripts_dir
+
     def score(
         self,
         out_dir: Path,
         arms: Sequence[JudgeArm],
         labels: Mapping[str, list[GoldMemory]] | None = None,
     ) -> dict[str, Any]:
-        return write_summaries(out_dir, list(arms), gold=labels)
+        return write_summaries(
+            out_dir, list(arms), gold=labels, transcripts_dir=self._dir
+        )
 
 
 def run_eval(
@@ -822,8 +1106,15 @@ def run_eval(
     local_of: Callable[[JudgeArm], bool] | None = None,
     include_ephemeral: bool = False,
     stores: StoreRegistry | None = None,
+    case_kinds: Sequence[str] = (CASE_KIND_FULL,),
+    split_fraction: float = DEFAULT_SPLIT_FRACTION,
 ) -> dict[str, Any]:
     """Judge every transcript with every arm and write rows and summaries.
+
+    *case_kinds* picks the case kinds (:data:`CASE_KINDS`); with
+    ``incremental`` among them each transcript also yields an incremental
+    case split at *split_fraction* of its turns (:func:`split_turn`), which
+    is then a run setting a resume is refused on.
 
     Resumable: a ``(transcript, arm)`` pair that already has a row in
     ``calls.jsonl`` is skipped, failures included (delete the row to retry
@@ -851,13 +1142,22 @@ def run_eval(
     if not transcripts_dir.is_dir():
         msg = f"transcript directory {transcripts_dir} does not exist"
         raise EvalConfigError(msg)
+    unknown = sorted(set(case_kinds) - set(CASE_KINDS))
+    if unknown or not case_kinds:
+        msg = f"case kinds must be among {', '.join(CASE_KINDS)}; got {unknown}"
+        raise EvalConfigError(msg)
+    if not 0.0 < split_fraction < 1.0:
+        msg = f"split fraction must be between 0 and 1, got {split_fraction}"
+        raise EvalConfigError(msg)
     settings: dict[str, Any] = {
         "egress_rule": EGRESS_RULE_STRICT if stores is None else EGRESS_RULE_LABELS,
         "include_ephemeral": include_ephemeral,
     }
+    if CASE_KIND_INCREMENTAL in case_kinds:
+        settings["split_fraction"] = split_fraction
     stage = EvalStage(
         name="judge_eval",
-        builder=TranscriptSamples(transcripts_dir, max_transcripts),
+        builder=TranscriptSamples(transcripts_dir, max_transcripts, case_kinds),
         runner=CaptureJudgeRunner(
             transcripts_dir,
             build=build,
@@ -865,8 +1165,9 @@ def run_eval(
             timeout=timeout,
             include_ephemeral=include_ephemeral,
             stores=stores,
+            split_fraction=split_fraction,
         ),
-        scorer=CaptureJudgeScorer(),
+        scorer=CaptureJudgeScorer(transcripts_dir),
         case_key="transcript_id",
         calls_file=CALLS_FILE,
         rows_file=CANDIDATES_FILE,
@@ -972,6 +1273,15 @@ def _summarise_arm(
         "local": arm.local,
         "transcripts": len(calls),
         "outcomes": outcomes,
+        # Prompts over the arm's declared context_tokens: never sent, and
+        # (like every call the judge did not answer) outside both gold
+        # denominators. Counted apart so a small-window arm's low figures
+        # are not read as poor judgement.
+        "skipped_exceeds_context": sum(
+            1
+            for c in calls
+            if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE
+        ),
         "judge_calls": len(asked),
         "failures": sum(
             1 for c in calls if c.get("unavailable_reason") == "model_error"
@@ -1013,6 +1323,127 @@ def _summarise_arm(
 _estimated_cost = estimated_cost_usd
 
 
+def _repeat_metrics(candidates: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Repeat rate over an incremental case kind's candidates (:func:`repeat_check`)."""
+    measured = [c for c in candidates if c.get("repeat") is not None]
+    accepted = [c for c in measured if c.get("accepted")]
+    basis: dict[str, int] = {}
+    for row in candidates:
+        label = str(row.get("repeat_basis"))
+        basis[label] = basis.get(label, 0) + 1
+    return {
+        "repeat_measure": (
+            "evidence quote found in the new part (not a repeat) or only in the "
+            "prior-context block (a repeat); else the share of the title and "
+            f"memory's distinct tokens of >= {REPEAT_MIN_TOKEN_CHARS} chars found "
+            f"in the block and not in the new part, a repeat at >= "
+            f"{REPEAT_PRIOR_ONLY_SHARE}; fewer than {REPEAT_MIN_TOKENS} tokens is "
+            "not measured"
+        ),
+        "repeat_measured": len(measured),
+        "repeat_by_basis": dict(sorted(basis.items())),
+        "repeat_rate": _rate(sum(1 for c in measured if c["repeat"]), len(measured)),
+        "accepted_repeat_rate": _rate(
+            sum(1 for c in accepted if c["repeat"]), len(accepted)
+        ),
+    }
+
+
+def _case_kind(call: Mapping[str, Any]) -> str:
+    """A call row's case kind; rows written before kinds existed are full."""
+    return str(call.get("case_kind") or CASE_KIND_FULL)
+
+
+@dataclass
+class _GoldPlacement:
+    """What deriving an incremental case kind's gold did."""
+
+    prior_only_excluded: int = 0
+    unplaceable_kept: int = 0
+    transcripts_unavailable: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "rule": (
+                "a gold row whose evidence is found in the prior part and not "
+                "in the new part is the prior part's and is left out; a row "
+                f"with no evidence or evidence under {MIN_EVIDENCE_CHARS} chars "
+                "cannot be placed and is kept"
+            ),
+            "gold_rows_prior_only_excluded": self.prior_only_excluded,
+            "gold_rows_unplaceable_kept": self.unplaceable_kept,
+            "transcripts_placement_unavailable": self.transcripts_unavailable,
+        }
+
+
+def _parts_at(path: Path, split: int, turns_total: int) -> tuple[str, str] | None:
+    """The salient text before and from turn *split*; ``None`` if it changed."""
+    try:
+        digest = parse_session(path)
+    except Exception:
+        # GRACEFUL-DEGRADATION: an unreadable transcript only costs the
+        # placement; its gold rows are kept and the transcript is counted.
+        return None
+    if len(digest.turns) != turns_total:
+        return None
+    return (
+        incremental._salient_before(digest, split),
+        incremental.slice_digest(digest, split).salient_text,
+    )
+
+
+def incremental_gold(
+    gold: Mapping[str, list[GoldMemory]],
+    calls: Iterable[Mapping[str, Any]],
+    transcripts_dir: Path | None,
+) -> tuple[dict[str, list[GoldMemory]], _GoldPlacement]:
+    """Gold for incremental cases, keyed by incremental case id.
+
+    A gold row belongs to the new part unless its evidence is found in the
+    prior part and not in the new part. Rows that cannot be placed (no or
+    too-short evidence) are kept, so a repeat that matches one by wording
+    still counts as a hit: give gold rows evidence. The split is read from a
+    recorded call row; without *transcripts_dir*, or when the transcript no
+    longer parses to the recorded turn count, every row is kept and the
+    transcript counted.
+    """
+    splits: dict[str, tuple[int, int]] = {}
+    for call in calls:
+        if _case_kind(call) != CASE_KIND_INCREMENTAL or call.get("split_turn") is None:
+            continue
+        splits[str(call.get("source_transcript_id"))] = (
+            int(call["split_turn"]),
+            int(call["turns_total"]),
+        )
+    placement = _GoldPlacement()
+    derived: dict[str, list[GoldMemory]] = {}
+    for transcript_id, rows in gold.items():
+        kept = list(rows)
+        recorded = splits.get(transcript_id)
+        if recorded is not None:
+            parts = (
+                None
+                if transcripts_dir is None
+                else _parts_at(transcripts_dir / transcript_id, *recorded)
+            )
+            if parts is None:
+                placement.transcripts_unavailable += 1
+            else:
+                prior, new = parts
+                kept = []
+                for row in rows:
+                    in_prior = evidence_check(row.evidence, prior)
+                    in_new = evidence_check(row.evidence, new)
+                    if in_prior == EVIDENCE_GROUNDED and in_new != EVIDENCE_GROUNDED:
+                        placement.prior_only_excluded += 1
+                        continue
+                    if in_new in (EVIDENCE_NONE, EVIDENCE_TOO_SHORT):
+                        placement.unplaceable_kept += 1
+                    kept.append(row)
+        derived[incremental_case_id(transcript_id)] = kept
+    return derived, placement
+
+
 def _gold_match(
     candidates: Sequence[Mapping[str, Any]],
     gold: Mapping[str, list[GoldMemory]],
@@ -1048,6 +1479,8 @@ def _gold_block(
     candidates: list[dict[str, Any]],
     gold: Mapping[str, list[GoldMemory]],
     out_dir: Path,
+    *,
+    file_suffix: str = "",
 ) -> dict[str, Any]:
     recorded = {str(c["transcript_id"]) for c in calls}
     completed = {str(c["transcript_id"]) for c in calls if _completed(c)}
@@ -1065,8 +1498,8 @@ def _gold_block(
         candidates, gold, completed
     )
     for name, payload in (
-        (f"unmatched-candidates-{arm.name}.jsonl", lone_candidates),
-        (f"unmatched-gold-{arm.name}.jsonl", lone_gold),
+        (f"unmatched-candidates-{arm.name}{file_suffix}.jsonl", lone_candidates),
+        (f"unmatched-gold-{arm.name}{file_suffix}.jsonl", lone_gold),
     ):
         write_private(
             out_dir / name,
@@ -1131,8 +1564,17 @@ def write_summaries(
     arms: list[JudgeArm],
     *,
     gold: Mapping[str, list[GoldMemory]] | None = None,
+    transcripts_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Summarise every row on disk, per arm, and write ``summary-<arm>.json``."""
+    """Summarise every row on disk, per arm, and write ``summary-<arm>.json``.
+
+    Full and incremental cases are never blended: the top level of each
+    arm's summary (and ``intersection``) covers full cases only, as it did
+    before case kinds existed, and incremental cases get their own
+    ``incremental`` block (and ``incremental_intersection``), with the repeat
+    rate and gold placed by :func:`incremental_gold` (which re-reads the
+    transcripts under *transcripts_dir*).
+    """
     calls_by_key = {_key(row): row for row in read_jsonl(out_dir / CALLS_FILE)}
     # A candidate row counts only if its attempt_id is the one on its pair's
     # call row. Anything else is residue of an interrupted attempt (rows
@@ -1142,17 +1584,69 @@ def write_summaries(
         call = calls_by_key.get(_key(row))
         if call is not None and row.get("attempt_id") == call.get("attempt_id"):
             latest[(*_key(row), int(row.get("candidate_index", 0)))] = row
+    kind_of = {key: _case_kind(row) for key, row in calls_by_key.items()}
     summaries: dict[str, Any] = {}
-    calls_by_arm: dict[str, list[dict[str, Any]]] = {}
-    candidates_by_arm: dict[str, list[dict[str, Any]]] = {}
+    by_kind: dict[str, tuple[dict[str, list[Any]], dict[str, list[Any]]]] = {
+        kind: ({}, {}) for kind in CASE_KINDS
+    }
+    # Placement depends only on the transcript and its recorded split, which
+    # every arm shares, so it is derived once over all arms' rows.
+    derived: dict[str, list[GoldMemory]] = {}
+    placement = _GoldPlacement()
+    if gold is not None:
+        derived, placement = incremental_gold(
+            gold,
+            (c for k, c in calls_by_key.items() if kind_of[k] == CASE_KIND_INCREMENTAL),
+            transcripts_dir,
+        )
+    any_incremental = False
     for arm in arms:
-        calls = [row for key, row in calls_by_key.items() if key[1] == arm.name]
-        candidates = [row for key, row in sorted(latest.items()) if key[1] == arm.name]
-        calls_by_arm[arm.name] = calls
-        candidates_by_arm[arm.name] = candidates
-        summary = _summarise_arm(arm, calls, candidates)
+        arm_calls = [row for key, row in calls_by_key.items() if key[1] == arm.name]
+        arm_candidates = [
+            row for key, row in sorted(latest.items()) if key[1] == arm.name
+        ]
+        for kind, (calls_of, candidates_of) in by_kind.items():
+            calls_of[arm.name] = [c for c in arm_calls if _case_kind(c) == kind]
+            candidates_of[arm.name] = [
+                c
+                for c in arm_candidates
+                if kind_of.get(_key(c), CASE_KIND_FULL) == kind
+            ]
+        full_calls, full_candidates = (
+            by_kind[CASE_KIND_FULL][0][arm.name],
+            by_kind[CASE_KIND_FULL][1][arm.name],
+        )
+        summary = _summarise_arm(arm, full_calls, full_candidates)
+        summary["case_kind"] = CASE_KIND_FULL
         if gold is not None:
-            summary["gold"] = _gold_block(arm, calls, candidates, gold, out_dir)
+            summary["gold"] = _gold_block(
+                arm, full_calls, full_candidates, gold, out_dir
+            )
+        inc_calls, inc_candidates = (
+            by_kind[CASE_KIND_INCREMENTAL][0][arm.name],
+            by_kind[CASE_KIND_INCREMENTAL][1][arm.name],
+        )
+        if inc_calls:
+            any_incremental = True
+            block = _summarise_arm(arm, inc_calls, inc_candidates)
+            block["case_kind"] = CASE_KIND_INCREMENTAL
+            block["skipped_too_few_turns"] = sum(
+                1
+                for c in inc_calls
+                if c.get("outcome") == OUTCOME_SKIPPED_TOO_FEW_TURNS
+            )
+            block.update(_repeat_metrics(inc_candidates))
+            if gold is not None:
+                block["gold"] = _gold_block(
+                    arm,
+                    inc_calls,
+                    inc_candidates,
+                    derived,
+                    out_dir,
+                    file_suffix="-" + CASE_KIND_INCREMENTAL,
+                )
+                block["gold"]["placement"] = placement.as_dict()
+            summary[CASE_KIND_INCREMENTAL] = block
         write_private(
             out_dir / f"summary-{arm.name}.json",
             json.dumps(summary, indent=2, sort_keys=True) + "\n",
@@ -1161,8 +1655,12 @@ def write_summaries(
     report: dict[str, Any] = {"output_dir": str(out_dir), "arms": summaries}
     if gold is not None:
         report["intersection"] = _intersection_block(
-            arms, calls_by_arm, candidates_by_arm, gold
+            arms, *by_kind[CASE_KIND_FULL], gold
         )
+        if any_incremental:
+            report["incremental_intersection"] = _intersection_block(
+                arms, *by_kind[CASE_KIND_INCREMENTAL], derived
+            )
     return report
 
 
@@ -1191,6 +1689,23 @@ def _positive_float(value: str) -> float:
     number = float(value)
     if number <= 0:
         msg = f"must be a positive number, got {value!r}"
+        raise argparse.ArgumentTypeError(msg)
+    return number
+
+
+def _case_kinds(value: str) -> tuple[str, ...]:
+    kinds = tuple(part.strip() for part in value.split(",") if part.strip())
+    unknown = sorted(set(kinds) - set(CASE_KINDS))
+    if unknown or not kinds:
+        msg = f"case kinds must be among {', '.join(CASE_KINDS)}, got {value!r}"
+        raise argparse.ArgumentTypeError(msg)
+    return kinds
+
+
+def _fraction(value: str) -> float:
+    number = float(value)
+    if not 0.0 < number < 1.0:
+        msg = f"must be between 0 and 1 exclusive, got {value!r}"
         raise argparse.ArgumentTypeError(msg)
     return number
 
@@ -1262,6 +1777,25 @@ def eval_main(argv: list[str]) -> int:
             "served), reading the configured stores; default is the strict rule"
         ),
     )
+    parser.add_argument(
+        "--case-kinds",
+        type=_case_kinds,
+        default=(CASE_KIND_FULL,),
+        help=(
+            "comma-separated case kinds: full (the whole session) and/or "
+            "incremental (the later turns, the earlier ones as prior context); "
+            "default full"
+        ),
+    )
+    parser.add_argument(
+        "--split-fraction",
+        type=_fraction,
+        default=DEFAULT_SPLIT_FRACTION,
+        help=(
+            "incremental cases: the prior part is the first "
+            "floor(turns * fraction) turns, clamped to leave one on each side"
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         arms = load_arms(args.arms)
@@ -1277,6 +1811,8 @@ def eval_main(argv: list[str]) -> int:
                 gold=gold,
                 include_ephemeral=args.include_ephemeral,
                 stores=stores,
+                case_kinds=args.case_kinds,
+                split_fraction=args.split_fraction,
             )
         finally:
             if stores is not None:

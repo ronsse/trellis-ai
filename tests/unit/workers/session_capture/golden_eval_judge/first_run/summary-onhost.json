@@ -5,6 +5,7 @@
   "calls_reporting_usage": 3,
   "candidates_accepted": 0,
   "candidates_proposed": 0,
+  "case_kind": "full",
   "completion_tokens": 60,
   "context_tokens": 4096,
   "duplicate_rate": null,
@@ -45,6 +46,7 @@
   "reasoning_tokens": null,
   "rejected_by_gate": {},
   "salient_chars": 8000,
+  "skipped_exceeds_context": 0,
   "timeouts": 0,
   "transcripts": 5
 }
