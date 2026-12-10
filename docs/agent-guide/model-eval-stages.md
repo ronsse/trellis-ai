@@ -65,11 +65,21 @@ The runner never writes to a store and never opens one it does not need.
 - **Concurrency:** with every arm at 1 the loop runs serially in case order.
   Otherwise each arm gets a thread pool of its own limit, calls are handed
   over without waiting, so a full arm never holds up another, and rows land
-  in completion order. Only the calling thread writes rows. Each arm's first
-  client is built on the calling thread (a missing key fails the run before
-  any call); later per-call clients are built on the arm's worker thread.
-  Anything a runner shares across arms, such as an open store, must be safe
-  across threads or held under a lock.
+  in completion order, written between submissions as calls complete (a slow
+  `prepare` delays those writes; nothing finished is lost on a crash). Only
+  the calling thread writes rows. Each arm's first client is
+  built on the calling thread, so a missing key fails the run before any of
+  that arm's calls; another arm's calls may already have been made, and their
+  rows are kept, so a re-run resumes after them. Later per-call clients are
+  built on the arm's worker thread. Anything a runner shares across arms,
+  such as an open store, must be safe across threads or held under a lock.
+- **Crash durability (concurrent runs):** when a call raises or the run is
+  interrupted (Ctrl-C included), queued calls are cancelled, calls in flight
+  are let finish, and every call that completed is written before the error
+  re-raises: those calls were paid for. A call whose runner raised writes
+  no row, so a re-run retries it. A serial run writes each row as its call
+  returns, so it has nothing finished left to write; Ctrl-C there stops the
+  call in progress, which writes no row and is re-run.
 - **Client scope:** `per_call` (the default) builds a client for every call.
   Keep it when each call runs its own `asyncio.run`: a pooled connection kept
   from the previous call is bound to a closed event loop. `per_arm` reuses

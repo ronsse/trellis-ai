@@ -30,6 +30,8 @@ from trellis_workers.model_eval import (
     EvalStage,
     run_stage,
 )
+from trellis_workers.model_eval import runner as runner_module
+from trellis_workers.model_eval.files import append_jsonl
 from trellis_workers.model_eval.summary import core_summary
 from trellis_workers.session_capture.judge_eval import JudgeArm
 
@@ -365,3 +367,292 @@ def test_core_summary_latency_counts_completed_outcomes_only() -> None:
     assert summary["mean_latency_s"] == 1.0
     assert summary["outcomes"] == {"failed": 1, "ok": 1}
     assert summary["calls_reporting_usage"] == 1
+
+
+class ScriptedRunner(EmbedRunner):
+    """Runs a per-case script: ``boom`` raises, ``wait`` holds until ``boom`` has.
+
+    ``ran`` records every call that started; ``returned`` every call that
+    returned a result.
+    """
+
+    def __init__(self, script: dict[str, str]) -> None:
+        super().__init__()
+        self.script = script
+        self.boomed = threading.Event()
+        self.returned: list[tuple[str, str]] = []
+
+    def run(
+        self,
+        arm: EmbedArm,
+        case: EvalCase,
+        prepared: Any,
+        client: Any,
+        *,
+        attempt_id: str,
+    ) -> CallResult:
+        step = self.script.get(case.case_id)
+        if step == "boom":
+            with self._lock:
+                self.ran.append((case.case_id, arm.name))
+            self.boomed.set()
+            msg = "provider went away"
+            raise RuntimeError(msg)
+        if step == "wait":
+            assert self.boomed.wait(timeout=10)
+            time.sleep(0.05)  # let the failure reach the calling thread first
+        result = super().run(arm, case, prepared, client, attempt_id=attempt_id)
+        with self._lock:
+            self.returned.append((case.case_id, arm.name))
+        return result
+
+
+def _with_texts(ids: Sequence[str]) -> Any:
+    TEXTS.update(dict.fromkeys(ids, "word"))
+    return ids
+
+
+def _drop_texts(ids: Sequence[str]) -> None:
+    for case_id in ids:
+        TEXTS.pop(case_id)
+
+
+def _pairs(path: Path) -> set[tuple[str, str]]:
+    if not path.exists():
+        return set()
+    return {(row["case_id"], row["arm"]) for row in _rows(path)}
+
+
+def test_a_failed_call_keeps_every_completed_calls_rows(tmp_path: Path) -> None:
+    # The failing call finishes first and the others finish after it, so a
+    # loop that re-raised without writing would leave none of them on disk.
+    ids = _with_texts([f"f{i}" for i in range(4)])
+    try:
+        runner = ScriptedRunner({"f0": "wait", "f1": "boom"})
+        with pytest.raises(RuntimeError, match="provider went away"):
+            run_stage(
+                _stage(runner, builder=Samples(ids)),
+                [_arm("a", concurrency=2)],
+                tmp_path / "out",
+            )
+    finally:
+        _drop_texts(ids)
+    out = tmp_path / "out"
+    assert ("f0", "a") in runner.returned
+    # Every call that returned has its call row and its detail row; the one
+    # that raised has neither.
+    assert _pairs(out / "calls.jsonl") == set(runner.returned)
+    assert _pairs(out / "vectors.jsonl") == set(runner.returned)
+    assert ("f1", "a") not in _pairs(out / "calls.jsonl")
+
+
+def test_an_interrupt_during_submission_keeps_the_finished_calls(
+    tmp_path: Path,
+) -> None:
+    # The interrupt arrives while a later case is being prepared, after two
+    # calls have finished on the worker threads.
+    ids = _with_texts([f"i{i}" for i in range(4)])
+
+    class Interrupted(ScriptedRunner):
+        def prepare(self, case: EvalCase) -> str:
+            if case.case_id == "i2":
+                deadline = time.monotonic() + 10
+                while len(self.returned) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+                raise KeyboardInterrupt
+            return super().prepare(case)
+
+    try:
+        runner = Interrupted({})
+        with pytest.raises(KeyboardInterrupt):
+            run_stage(
+                _stage(runner, builder=Samples(ids)),
+                [_arm("a", concurrency=2)],
+                tmp_path / "out",
+            )
+    finally:
+        _drop_texts(ids)
+    assert set(runner.returned) == {("i0", "a"), ("i1", "a")}
+    assert _pairs(tmp_path / "out" / "calls.jsonl") == set(runner.returned)
+    # A re-run resumes after them.
+    again = EmbedRunner()
+    _with_texts(ids)
+    try:
+        run_stage(
+            _stage(again, builder=Samples(ids)),
+            [_arm("a", concurrency=2)],
+            tmp_path / "out",
+        )
+    finally:
+        _drop_texts(ids)
+    assert sorted(again.ran) == [("i2", "a"), ("i3", "a")]
+
+
+def test_rows_are_written_while_later_cases_are_still_being_prepared(
+    tmp_path: Path,
+) -> None:
+    ids = _with_texts([f"s{i}" for i in range(4)])
+    out = tmp_path / "out"
+    seen_while_preparing: dict[str, set[tuple[str, str]]] = {}
+
+    class Watching(ScriptedRunner):
+        def prepare(self, case: EvalCase) -> str:
+            if case.case_id == "s2":
+                deadline = time.monotonic() + 10
+                while not self.returned and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+            if case.case_id == "s3":
+                seen_while_preparing["s3"] = _pairs(out / "calls.jsonl")
+            return super().prepare(case)
+
+    try:
+        runner = Watching({})
+        run_stage(
+            _stage(runner, builder=Samples(ids)),
+            [_arm("a", concurrency=2)],
+            out,
+        )
+    finally:
+        _drop_texts(ids)
+    # Whichever of the first two calls finished first was written between
+    # submissions, before the last case was prepared.
+    assert seen_while_preparing["s3"] & {("s0", "a"), ("s1", "a")}
+    assert len(_rows(out / "calls.jsonl")) == 4
+
+
+def _call_row_write_fails(monkeypatch: pytest.MonkeyPatch, case_id: str) -> None:
+    """Make writing *case_id*'s call row fail, after its detail row has landed."""
+
+    def flaky(path: Path, rows: Any) -> None:
+        rows = list(rows)
+        if path.name == "calls.jsonl" and rows and rows[0]["case_id"] == case_id:
+            msg = "disk full"
+            raise OSError(msg)
+        append_jsonl(path, rows)
+
+    monkeypatch.setattr(runner_module, "append_jsonl", flaky)
+
+
+def _detail_rows(out: Path, case_id: str) -> list[dict[str, Any]]:
+    return [row for row in _rows(out / "vectors.jsonl") if row["case_id"] == case_id]
+
+
+def test_a_cleanup_write_that_fails_neither_masks_the_error_nor_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # w0 finishes after w1 raised, so it is written during cleanup, and that
+    # write fails part-way. The run's own error must surface, and w0's detail
+    # row must not be appended again by the second cleanup pass.
+    ids = _with_texts([f"w{i}" for i in range(4)])
+    out = tmp_path / "out"
+    _call_row_write_fails(monkeypatch, "w0")
+    try:
+        runner = ScriptedRunner({"w0": "wait", "w1": "boom"})
+        with pytest.raises(RuntimeError, match="provider went away"):
+            run_stage(
+                _stage(runner, builder=Samples(ids)),
+                [_arm("a", concurrency=2)],
+                out,
+            )
+    finally:
+        _drop_texts(ids)
+    assert ("w0", "a") in runner.returned
+    assert len(_detail_rows(out, "w0")) == 1
+    assert ("w0", "a") not in _pairs(out / "calls.jsonl")
+
+
+def test_a_streamed_write_that_fails_is_not_retried_in_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _with_texts([f"x{i}" for i in range(4)])
+    out = tmp_path / "out"
+    _call_row_write_fails(monkeypatch, "x0")
+    try:
+        with pytest.raises(OSError, match="disk full"):
+            run_stage(
+                _stage(ScriptedRunner({}), builder=Samples(ids)),
+                [_arm("a", concurrency=2)],
+                out,
+            )
+    finally:
+        _drop_texts(ids)
+    assert len(_detail_rows(out, "x0")) == 1
+
+
+def test_a_cleanup_write_after_an_interrupt_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both calls finish while the third case is being prepared, so both are
+    # written by the cleanup, and p0's write fails part-way.
+    ids = _with_texts([f"p{i}" for i in range(4)])
+    out = tmp_path / "out"
+    _call_row_write_fails(monkeypatch, "p0")
+
+    class Interrupted(ScriptedRunner):
+        def prepare(self, case: EvalCase) -> str:
+            if case.case_id == "p2":
+                deadline = time.monotonic() + 10
+                while len(self.returned) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+                raise KeyboardInterrupt
+            return super().prepare(case)
+
+        def run(
+            self,
+            arm: EmbedArm,
+            case: EvalCase,
+            prepared: Any,
+            client: Any,
+            *,
+            attempt_id: str,
+        ) -> CallResult:
+            time.sleep(0.1)  # nothing finishes before p2 is being prepared
+            return super().run(arm, case, prepared, client, attempt_id=attempt_id)
+
+    try:
+        runner = Interrupted({})
+        with pytest.raises(KeyboardInterrupt):
+            run_stage(
+                _stage(runner, builder=Samples(ids)),
+                [_arm("a", concurrency=2)],
+                out,
+            )
+    finally:
+        _drop_texts(ids)
+    assert len(_detail_rows(out, "p0")) == 1
+    assert _pairs(out / "calls.jsonl") == {("p1", "a")}
+
+
+def test_queued_calls_are_cancelled_when_a_call_fails(tmp_path: Path) -> None:
+    # q0 fails only after its sibling worker has run a few short calls, while
+    # most cases are still queued; those must never start.
+    ids = _with_texts([f"q{i}" for i in range(12)])
+
+    class Slow(ScriptedRunner):
+        def run(
+            self,
+            arm: EmbedArm,
+            case: EvalCase,
+            prepared: Any,
+            client: Any,
+            *,
+            attempt_id: str,
+        ) -> CallResult:
+            time.sleep(0.3 if case.case_id in self.script else 0.05)
+            return super().run(arm, case, prepared, client, attempt_id=attempt_id)
+
+    try:
+        runner = Slow({"q0": "boom"})
+        with pytest.raises(RuntimeError, match="provider went away"):
+            run_stage(
+                _stage(runner, builder=Samples(ids)),
+                [_arm("a", concurrency=2)],
+                tmp_path / "out",
+            )
+    finally:
+        _drop_texts(ids)
+    assert len(runner.ran) < len(ids)
+    assert _pairs(tmp_path / "out" / "calls.jsonl") == set(runner.returned)
