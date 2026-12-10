@@ -9,6 +9,7 @@ the per-reason counts on the report and its event, and the cost estimate.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -139,6 +140,9 @@ def _assert_logged_safely(logs: list[dict[str, Any]], expected: str) -> None:
     assert len(errors) == 1
     assert errors[0]["reason"] == expected
     assert errors[0]["reason"] in JUDGE_FAILURE_REASONS
+    # A traceback renders the exception's message, so asking for one
+    # (``exc_info=True``) would put the provider's text back in the log.
+    assert "exc_info" not in errors[0]
     assert SENTINEL not in repr(logs)
 
 
@@ -342,6 +346,10 @@ def test_cost_prices_input_and_output_without_pricing_reasoning_twice(
         ("three", "15", ENV_INPUT_PRICE),
         ("-1", "15", ENV_INPUT_PRICE),
         ("nan", "15", ENV_INPUT_PRICE),
+        ("inf", "15", ENV_INPUT_PRICE),
+        ("3", "-inf", ENV_OUTPUT_PRICE),
+        ("-0", "15", ENV_INPUT_PRICE),
+        ("3", "-0.0", ENV_OUTPUT_PRICE),
     ],
 )
 def test_partial_or_bad_prices_are_unpriced_and_name_the_knob(
@@ -378,4 +386,36 @@ def test_zero_prices_are_a_real_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     report = CaptureReport(transcripts_root="/x", judge_input_tokens=10)
     apply_judge_cost(report)
     assert report.judge_cost_estimate_usd == 0.0
+    # ``-0.0 == 0.0`` is true, so the sign is checked on its own.
+    assert math.copysign(1.0, report.judge_cost_estimate_usd) == 1.0
     assert report.judge_cost_basis == BASIS_CONFIGURED
+
+
+def test_an_unset_price_is_noted_but_not_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unset is the default: said in the note, never as a warning per sweep."""
+    from trellis_workers.session_capture.judge_cost import apply_judge_cost
+
+    monkeypatch.delenv(ENV_INPUT_PRICE, raising=False)
+    monkeypatch.delenv(ENV_OUTPUT_PRICE, raising=False)
+    report = CaptureReport(transcripts_root="/x", judge_input_tokens=10)
+    with capture_logs() as logs:
+        apply_judge_cost(report)
+
+    assert report.judge_cost_basis == BASIS_UNPRICED
+    assert [e for e in logs if e["event"] == "capture_judge_price_invalid"] == []
+
+
+def test_a_set_but_unusable_price_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control for the test above: the log line exists and is captured."""
+    from trellis_workers.session_capture.judge_cost import apply_judge_cost
+
+    monkeypatch.setenv(ENV_INPUT_PRICE, "three")
+    monkeypatch.delenv(ENV_OUTPUT_PRICE, raising=False)
+    report = CaptureReport(transcripts_root="/x", judge_input_tokens=10)
+    with capture_logs() as logs:
+        apply_judge_cost(report)
+
+    (warning,) = [e for e in logs if e["event"] == "capture_judge_price_invalid"]
+    assert warning["log_level"] == "warning"

@@ -675,7 +675,7 @@ def _print_capture_coverage(capture: CaptureCoverageReport) -> None:
             f"({capture.suppressed_reason or 'unavailable'})"
         )
         if capture.degraded_reason:
-            console.print(f"    {capture.degraded_reason}")
+            console.print(f"    {escape(capture.degraded_reason)}")
     funnel = capture.funnel
     if funnel.sweeps:
         console.print(
@@ -723,7 +723,7 @@ def _print_capture_coverage(capture: CaptureCoverageReport) -> None:
                 )
             console.print(line)
     for note in capture.notes:
-        console.print(f"    [dim]{note}[/dim]")
+        console.print(f"    [dim]{escape(note)}[/dim]")
 
 
 def _print_precedent_sync(sync: PrecedentSyncReport) -> None:

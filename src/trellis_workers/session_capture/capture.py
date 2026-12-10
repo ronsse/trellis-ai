@@ -1218,6 +1218,9 @@ def _capture_session(
             parse_error=distill_result.parse_error,
         )
         if retry_malformed:
+            # Not counted in ``sessions_triggered`` below, unlike a
+            # never-judged session's malformed reply, which is.
+            report.sessions_judge_malformed_on_rejudge += 1
             return None
 
     report.sessions_triggered += 1

@@ -466,6 +466,12 @@ class CaptureReport:
     #: They remain judged and are watermarked, preserving the retry posture,
     #: but are distinct from a valid empty judgment.
     sessions_judge_malformed: int = 0
+    #: The part of :attr:`sessions_judge_malformed` from sessions judged
+    #: before (an incremental or reset judgement). Only these are *not* also
+    #: in ``sessions_triggered``: a never-judged session's malformed reply is
+    #: watermarked and counted in both. Sessions the judge answered are
+    #: therefore ``sessions_triggered + sessions_judge_malformed_on_rejudge``.
+    sessions_judge_malformed_on_rejudge: int = 0
     #: Sessions judged before whose reply failed to parse on enough consecutive
     #: sweeps that the cursor moved anyway; their unread turns wait for the
     #: file to change.
@@ -520,8 +526,11 @@ class CaptureReport:
     #: ``TRELLIS_CAPTURE_JUDGE_OUTPUT_USD_PER_MTOK``). ``None`` when no usable
     #: prices are configured; ``judge_cost_basis`` is then ``unpriced`` and
     #: ``judge_cost_note`` says why. Reasoning tokens are already inside
-    #: ``judge_output_tokens`` and are not priced again; calls that reported
-    #: no usage add nothing, so the estimate is a floor.
+    #: ``judge_output_tokens`` and are not priced again. Not a floor: calls
+    #: that reported no usage add nothing (pulling it down), but on OpenAI-
+    #: and litellm-routed providers ``prompt_tokens`` includes cached tokens
+    #: billed at a discount, priced here at the full input rate (pushing it
+    #: up). See :mod:`trellis_workers.session_capture.judge_cost`.
     judge_cost_estimate_usd: float | None = None
     #: ``configured_prices`` or ``unpriced``.
     judge_cost_basis: str = "unpriced"
@@ -642,6 +651,9 @@ class CaptureReport:
                 self.sessions_judge_unavailable_by_reason
             ),
             "sessions_judge_malformed": self.sessions_judge_malformed,
+            "sessions_judge_malformed_on_rejudge": (
+                self.sessions_judge_malformed_on_rejudge
+            ),
             "sessions_errored": self.sessions_errored,
             "sessions_with_memory": self.sessions_with_memory,
             "sessions_judged_incremental": self.sessions_judged_incremental,

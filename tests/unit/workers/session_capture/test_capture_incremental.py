@@ -407,6 +407,9 @@ class TestUnparsedReply:
 
         assert report.sessions_judge_malformed == 1
         assert report.to_payload()["sessions_judge_malformed"] == 1
+        # Answered but not triggered: only the rejudge count says so.
+        assert report.sessions_triggered == 0
+        assert report.to_payload()["sessions_judge_malformed_on_rejudge"] == 1
         assert report.sessions_judged_incremental == 0
         assert WatermarkStore(wm).progress(path) == night_one
         retry = FakeLLMClient([candidates_json()])
@@ -456,6 +459,9 @@ class TestUnparsedReply:
         report = _sweep(registry, root, wm, FakeLLMClient([reply]))
 
         assert report.sessions_judge_malformed == 1
+        # A first judgement's malformed reply is counted as triggered too.
+        assert report.sessions_triggered == 1
+        assert report.to_payload()["sessions_judge_malformed_on_rejudge"] == 0
         assert WatermarkStore(wm).progress(path) is None
         # The long-standing posture for a never-judged session: watermarked.
         assert WatermarkStore(wm).is_unchanged(path)

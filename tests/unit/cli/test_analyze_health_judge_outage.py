@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,9 +11,12 @@ import pytest
 from typer.testing import CliRunner
 
 from tests.cli_output import plain
+from trellis.ops.capture_coverage import CaptureCoverageReport
 from trellis.stores.base.event_log import Event, EventType
 from trellis.stores.registry import StoreRegistry
+from trellis_cli import analyze as analyze_cli
 from trellis_cli.main import app
+from trellis_cli.output import build_console
 from trellis_cli.stores import _reset_registry
 
 runner = CliRunner()
@@ -98,3 +102,99 @@ def test_exit_code_does_not_depend_on_format(temp_stores: StoreRegistry) -> None
     as_json = runner.invoke(app, ["analyze", "health", "--format", "json"])
 
     assert text.exit_code == as_json.exit_code
+
+
+# --- the capture section's own lines ------------------------------------------
+#
+# ``analyze health`` also prints every warn reason, and the outage's reason
+# carries the same text as ``degraded_reason``. An end-to-end assertion that
+# the text appears somewhere is satisfied by that reasons line alone, so these
+# render the capture section by itself, at a width that never wraps.
+
+#: Markup and an emoji shortcode, as a payload's per-reason key could carry.
+_HOSTILE = "judge outage: dominant cause: [red]boom[/red] :smile:, 9 of 9"
+
+
+def _render_capture(
+    monkeypatch: pytest.MonkeyPatch, report: CaptureCoverageReport
+) -> list[str]:
+    buffer = io.StringIO()
+    monkeypatch.setattr(
+        analyze_cli, "console", build_console(file=buffer, width=10_000)
+    )
+    analyze_cli._print_capture_coverage(report)
+    return plain(buffer.getvalue()).splitlines()
+
+
+def test_a_measured_rate_with_an_outage_prints_the_degraded_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = CaptureCoverageReport(
+        window_days=7,
+        state="degraded",
+        eligible_sessions=20,
+        sessions_with_memory=17,
+        capture_rate=0.85,
+        judge_outage=True,
+        degraded_reason="judge outage: the most recent capture sweep failed",
+    )
+    lines = _render_capture(monkeypatch, report)
+    assert lines[0].startswith("  Capture: 17/20 eligible sessions")
+    assert "    degraded judge outage: the most recent capture sweep failed" in lines
+
+
+@pytest.mark.parametrize("rate", [None, 0.85])
+def test_a_payload_derived_cause_prints_literally(
+    monkeypatch: pytest.MonkeyPatch, rate: float | None
+) -> None:
+    """Rich would eat ``[red]`` and turn ``:smile:`` into an emoji."""
+    report = CaptureCoverageReport(
+        window_days=7,
+        state="degraded",
+        eligible_sessions=20 if rate else 0,
+        sessions_with_memory=17 if rate else 0,
+        capture_rate=rate,
+        judge_outage=True,
+        degraded_reason=_HOSTILE,
+    )
+    lines = _render_capture(monkeypatch, report)
+    assert any(line.endswith(_HOSTILE) for line in lines[1:]), lines
+
+
+def test_a_payload_derived_note_prints_literally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = [
+        "3 session(s) left unjudged ([red]boom[/red] 3, :smile: 1)",
+        "2 more ([bold]bang[/bold] 2, :fire: 1)",
+    ]
+    report = CaptureCoverageReport(
+        window_days=7,
+        state="measured",
+        eligible_sessions=20,
+        sessions_with_memory=17,
+        capture_rate=0.85,
+        notes=notes,
+    )
+    lines = _render_capture(monkeypatch, report)
+    for note in notes:
+        assert f"    {note}" in lines
+
+
+def test_a_hostile_cause_from_a_sweep_payload_reaches_the_text_report(
+    temp_stores: StoreRegistry,
+) -> None:
+    """End to end: the per-reason key is the text the escaping protects."""
+    now = datetime.now(tz=UTC)
+    _sweep(
+        temp_stores,
+        now - timedelta(hours=1),
+        sessions_triggered=0,
+        sessions_judge_unavailable=9,
+        sessions_judge_unavailable_by_reason={"[red]boom[/red]": 9},
+        sessions_with_memory=0,
+    )
+    result = runner.invoke(app, ["analyze", "health", "--format", "json"])
+    data = json.loads(result.stdout)
+    assert data["capture"]["judge_outage_cause"] == "[red]boom[/red]"
+    assert "[red]boom[/red]" in data["capture"]["degraded_reason"]

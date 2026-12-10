@@ -114,7 +114,9 @@ The rules:
   when not even the first unread turn fits, it is counted read, its tail past
   the cap is lost, and the sweep counts it in `turns_truncated`.
 - A reply that does not parse (`sessions_judge_malformed`) never records
-  progress. For a session judged before, its cursor does not move either, so
+  progress. For a session judged before (also counted in
+  `sessions_judge_malformed_on_rejudge`, and not in `sessions_triggered`),
+  its cursor does not move either, so
   the next sweep asks again, at most three sweeps running; then the cursor
   moves, the progress stays, and the sweep counts it in
   `sessions_judge_malformed_gave_up`. A never-judged session is watermarked
@@ -142,9 +144,13 @@ valid price for a local route) and the estimate is
 `(input × input price + output × output price) / 1e6` with basis
 `configured_prices`. With either unset, or set to something that is not a
 non-negative number, the estimate is `null`, the basis is `unpriced` and the
-note names the knob. Reasoning tokens are already inside the output tokens, so
-they are not priced again. The optional reconcile judge's calls are not
-included.
+note names the knob (a negative price, `-0` included, is not a usable
+number). Reasoning tokens are already inside the output tokens, so they are
+not priced again. The estimate is neither a floor nor a ceiling: calls that
+reported no usage add nothing, and on OpenAI- and litellm-routed providers the
+input tokens include cached tokens, which the provider bills at a discount but
+the estimate prices at the full input rate. The optional reconcile judge's
+calls are not included.
 
 Two idempotency layers make re-runs safe: the watermark skips unchanged files,
 and the content-derived `doc_id` makes `sync_records` skip an identical memory
@@ -522,8 +528,24 @@ the sweep, the count and a hint for the cause; `trellis analyze health` then
 reports `status: warn`. The window's `capture_rate` is still computed beside
 it, because earlier sweeps' judged sessions are real, but a rate kept up by
 them no longer hides a judge that stopped answering. A sweep from before the
-per-reason counts says the cause was not recorded. A **partial** outage (some
-sessions judged, some not) is not degraded: the status stays `ok`, the
+per-reason counts says the cause was not recorded. Two refinements follow
+from which causes fix themselves. A sweep that sent **one** session and lost
+it is an outage only when the cause is `billing` or `auth`: a single timeout
+clears on the next sweep's retry, and because the failed session stays
+un-watermarked, a cause that persists meets a second session as soon as one
+more arrives. Every other cause counts as transient here, `bad_request`
+included even though a retired model id (a 404) never clears: a single such
+failure is let pass for one sweep, and it warns once a sweep loses two or more
+sessions to it. A **partial** outage (some sessions judged, some not) is an
+outage, reported in that same sweep, when the dominant cause is `billing` or
+`auth`, since neither fixes itself, including when it is the largest cause
+but not the only one; a tie between a persistent and another cause goes to the
+persistent one. The `degraded_reason` then gives both counts, and for a
+`billing` or `auth` outage, total or partial, says the failure does not clear
+on retry. Sessions answered are `sessions_triggered` plus
+`sessions_judge_malformed_on_rejudge`, since a never-judged session's malformed
+reply is already in `sessions_triggered`; for a sweep from before that count,
+with both triggered and malformed sessions, the counts read "at least". Any other partial outage is not degraded: the status stays `ok`, the
 funnel carries the summed by-reason counts and a note says how many sessions
 were left unjudged, since those sessions are retried on the next sweep. A
 sweep that sent nothing to the judge is not an outage either.
