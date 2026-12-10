@@ -19,8 +19,9 @@ With every arm at ``concurrency: 1`` the loop is serial and writes rows in
 case order. When any arm has a higher limit, every arm gets its own thread
 pool of its own size and calls are handed to the pools without waiting, so
 an arm whose pool is full never holds up another arm. Rows then land in
-completion order, as calls complete (while later cases are still being
-prepared), and only the calling thread writes them. If the run fails or is
+completion order, written between submissions as calls complete (a slow
+``prepare`` delays them; nothing finished is lost on a crash), and only the
+calling thread writes them. If the run fails or is
 interrupted, queued calls are cancelled, and every call that completed, or
 was in flight and then completed, is written before the error re-raises:
 those calls were paid for. Each arm's first client is built on the calling
@@ -315,7 +316,7 @@ def _drive(
             )
             unwritten[submitted] = None
             submitted.add_done_callback(finished.put)
-            # Rows stream while later cases are still being prepared.
+            # Write whatever finished, between submissions.
             while not finished.empty():
                 write(finished.get())
         while unwritten:
