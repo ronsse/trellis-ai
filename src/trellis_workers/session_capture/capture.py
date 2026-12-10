@@ -85,6 +85,7 @@ from trellis_workers.session_capture import (
     reconcile_pass,
 )
 from trellis_workers.session_capture.incremental import JudgeMode
+from trellis_workers.session_capture.judge_cost import apply_judge_cost
 from trellis_workers.session_capture.models import (
     CandidateMemory,
     CaptureReport,
@@ -540,9 +541,17 @@ def run_capture(
         distill_model_id=distill_model_id,
         dry_run=dry_run,
     )
+    _finish_sweep(registry, report, source_system=source_system)
+    return report
+
+
+def _finish_sweep(
+    registry: StoreRegistry, report: CaptureReport, *, source_system: str
+) -> None:
+    """Price the judge calls, then emit and log the finished report."""
+    apply_judge_cost(report)
     _emit_sweep_completed(registry, report, source_system=source_system)
     logger.info("capture_sweep_complete", **report.to_payload())
-    return report
 
 
 def _plan_judge(
@@ -1194,6 +1203,9 @@ def _capture_session(
     _add_judge_usage(report, distill_result.usage)
     if distill_result.outcome is distill.DistillOutcome.UNAVAILABLE:
         report.sessions_judge_unavailable += 1
+        reason = distill_result.failure_reason or "other"
+        by_reason = report.sessions_judge_unavailable_by_reason
+        by_reason[reason] = by_reason.get(reason, 0) + 1
         report.warnings.append(
             {"kind": "distill_unavailable", "session_id": digest.session_id}
         )

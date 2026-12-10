@@ -456,6 +456,12 @@ class CaptureReport:
     #: :func:`~trellis_workers.session_capture.sweep.judge_unavailable_sessions`,
     #: which reads the same outcome off ``warnings``.
     sessions_judge_unavailable: int = 0
+    #: :attr:`sessions_judge_unavailable` split by why the call failed, keyed
+    #: by :data:`~trellis_workers.session_capture.distill.JUDGE_FAILURE_REASONS`
+    #: (``billing``, ``auth``, ``rate_limited``, ``timeout``, ...). Sums to
+    #: ``sessions_judge_unavailable``. Capture health names its largest entry
+    #: when a sweep loses every session to the judge.
+    sessions_judge_unavailable_by_reason: dict[str, int] = field(default_factory=dict)
     #: Sessions whose judge responded but did not return a candidate array.
     #: They remain judged and are watermarked, preserving the retry posture,
     #: but are distinct from a valid empty judgment.
@@ -500,14 +506,26 @@ class CaptureReport:
     #: its own, so it was counted read with its tail past the cap unshown.
     turns_truncated: int = 0
     #: Distillation judge calls that reported token usage, and the sums of
-    #: what they reported. Reconcile judge calls are not included. No price
-    #: is known to the sweep, so no cost is estimated; tokens are the cost.
+    #: what they reported. Reconcile judge calls are not included. The cost
+    #: estimate below is priced from these sums.
     judge_calls_with_usage: int = 0
     judge_input_tokens: int = 0
     judge_output_tokens: int = 0
     #: An inclusive share of :attr:`judge_output_tokens`; ``None`` when no
     #: call reported it (a provider that does not report reasoning).
     judge_reasoning_tokens: int | None = None
+    #: An **estimate** of the distillation judge's cost for this sweep, in
+    #: USD: input and output token sums times the per-million-token prices an
+    #: operator configured (``TRELLIS_CAPTURE_JUDGE_INPUT_USD_PER_MTOK`` /
+    #: ``TRELLIS_CAPTURE_JUDGE_OUTPUT_USD_PER_MTOK``). ``None`` when no usable
+    #: prices are configured; ``judge_cost_basis`` is then ``unpriced`` and
+    #: ``judge_cost_note`` says why. Reasoning tokens are already inside
+    #: ``judge_output_tokens`` and are not priced again; calls that reported
+    #: no usage add nothing, so the estimate is a floor.
+    judge_cost_estimate_usd: float | None = None
+    #: ``configured_prices`` or ``unpriced``.
+    judge_cost_basis: str = "unpriced"
+    judge_cost_note: str | None = None
     malformed_lines: int = 0
     #: Sessions whose pack join — the ``CAPTURE_SESSION_PACKS`` event naming
     #: the packs a session was served — this sweep wrote, an empty one
@@ -620,6 +638,9 @@ class CaptureReport:
             "sessions_skipped_ephemeral": self.sessions_skipped_ephemeral,
             "sessions_skipped_empty": self.sessions_skipped_empty,
             "sessions_judge_unavailable": self.sessions_judge_unavailable,
+            "sessions_judge_unavailable_by_reason": dict(
+                self.sessions_judge_unavailable_by_reason
+            ),
             "sessions_judge_malformed": self.sessions_judge_malformed,
             "sessions_errored": self.sessions_errored,
             "sessions_with_memory": self.sessions_with_memory,
@@ -632,6 +653,9 @@ class CaptureReport:
             "judge_input_tokens": self.judge_input_tokens,
             "judge_output_tokens": self.judge_output_tokens,
             "judge_reasoning_tokens": self.judge_reasoning_tokens,
+            "judge_cost_estimate_usd": self.judge_cost_estimate_usd,
+            "judge_cost_basis": self.judge_cost_basis,
+            "judge_cost_note": self.judge_cost_note,
             "malformed_lines": self.malformed_lines,
             "pack_joins_recorded": self.pack_joins_recorded,
             "pack_joins_unchanged": self.pack_joins_unchanged,

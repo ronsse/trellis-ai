@@ -210,9 +210,17 @@ def _sweep_main(argv: list[str]) -> int:
     payload["sessions_judge_unavailable"] = unjudged
     sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     if unjudged:
+        by_reason = ", ".join(
+            f"{count} {reason}"
+            for reason, count in sorted(
+                report.sessions_judge_unavailable_by_reason.items()
+            )
+        )
+        reason_clause = f" ({by_reason})" if by_reason else ""
         sys.stderr.write(
-            f"trellis-session-capture: {unjudged} session(s) left unjudged — "
-            f"the judge was unreachable. They stay un-watermarked for retry.\n"
+            f"trellis-session-capture: {unjudged} session(s) left unjudged"
+            f"{reason_clause} — the judge call failed. They stay un-watermarked "
+            "for retry.\n"
         )
     if report.sessions_errored:
         sys.stderr.write(

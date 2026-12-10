@@ -134,9 +134,17 @@ once more, as before, and gains a progress record.
 **Run cost.** The sweep summary and the `capture.sweep_completed` event carry
 `judge_input_tokens`, `judge_output_tokens`, `judge_reasoning_tokens` (`null`
 when no call reported reasoning) and `judge_calls_with_usage` (calls whose
-client reported usage; a local route may report none). The sweep knows no
-price for its route, so it records tokens only and estimates no cost. The
-optional reconcile judge's calls are not included.
+client reported usage; a local route may report none). They also carry
+`judge_cost_estimate_usd`, `judge_cost_basis` and `judge_cost_note`. No price
+is built in: set `TRELLIS_CAPTURE_JUDGE_INPUT_USD_PER_MTOK` and
+`TRELLIS_CAPTURE_JUDGE_OUTPUT_USD_PER_MTOK` (USD per million tokens; `0` is a
+valid price for a local route) and the estimate is
+`(input × input price + output × output price) / 1e6` with basis
+`configured_prices`. With either unset, or set to something that is not a
+non-negative number, the estimate is `null`, the basis is `unpriced` and the
+note names the knob. Reasoning tokens are already inside the output tokens, so
+they are not priced again. The optional reconcile judge's calls are not
+included.
 
 Two idempotency layers make re-runs safe: the watermark skips unchanged files,
 and the content-derived `doc_id` makes `sync_records` skip an identical memory
@@ -444,7 +452,15 @@ Health signals in the JSON `CaptureReport`:
 - `sessions_judge_unavailable` > 0 (equivalently, repeated
   `warnings[].kind == "distill_unavailable"`) → the local model endpoint is
   down; those sessions are retried next sweep (not lost), but nothing is
-  captured until it recovers. The run exits non-zero, so the systemd unit is
+  captured until it recovers. `sessions_judge_unavailable_by_reason` splits
+  that count by a closed set of causes, read from the provider's status code:
+  `billing` (a 400/402/429 naming credit balance, billing or quota), `auth`
+  (401/403), `rate_limited` (429), `overloaded` (503/529), `bad_request`
+  (other 4xx), `server_error` (other 5xx), `timeout`, `connection`,
+  `prompt_too_large`, `no_client` and `other`. The `distill_model_error` log
+  line carries the same `reason` and the `status_code`; the provider's message
+  is read only to tell billing from other 400s and is never logged or stored.
+  The run exits non-zero, so the systemd unit is
   marked failed instead of logging a clean success. **This is a behaviour
   change** for timers installed before this landed: a single transient model
   timeout in an otherwise-good sweep now fails the unit. Set
@@ -496,6 +512,21 @@ zero**: "capture was never deployed here", "capture stopped three weeks ago"
 and "capture runs nightly and keeps nothing" are three different problems, and
 only the third is a defect in the pipeline. See
 [`capture_coverage.py`](../../src/trellis/ops/capture_coverage.py).
+
+**Judge outage.** When the most recent non-dry-run sweep in the window sent at
+least one session to the judge and every call failed (`sessions_judge_unavailable`
+> 0 with no session triggered or answered malformed), the section reads
+`state: degraded` with `judge_outage: true`, `judge_outage_cause` (the largest
+`sessions_judge_unavailable_by_reason` count) and a `degraded_reason` naming
+the sweep, the count and a hint for the cause; `trellis analyze health` then
+reports `status: warn`. The window's `capture_rate` is still computed beside
+it, because earlier sweeps' judged sessions are real, but a rate kept up by
+them no longer hides a judge that stopped answering. A sweep from before the
+per-reason counts says the cause was not recorded. A **partial** outage (some
+sessions judged, some not) is not degraded: the status stays `ok`, the
+funnel carries the summed by-reason counts and a note says how many sessions
+were left unjudged, since those sessions are retried on the next sweep. A
+sweep that sent nothing to the judge is not an outage either.
 
 `CORPUS_SYNCED` does not answer this and cannot: it is emitted by the write
 seam, so a sweep that judged forty sessions and kept none emits nothing and is
