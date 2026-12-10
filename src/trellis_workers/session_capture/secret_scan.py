@@ -12,7 +12,13 @@ a memory doc would be served back to every future session.
 
 The regex classes are the ones named in the #255 implementation guide:
 
-* ``key_value_secret`` — ``api_key=...`` / ``password: ...`` style pairs.
+* ``key_value_secret`` — ``api_key=...`` / ``password: ...`` style pairs,
+  and (#1329) a prefixed name (``MY_SERVICE_API_KEY=...``) or a quoted one
+  (``"api_key": "..."``). The two added shapes take only a credential-shaped
+  value: not code, a template, a placeholder, a reference, a number or words
+  (see :func:`_has_widened_key_value`); the original shapes exempt nothing.
+  The keyword matches in any case, so ``apiKey: ...`` or ``authToken: ...``
+  is a hit, but not after a lowerCamel prefix (``githubToken: ...``).
 * ``bearer_token`` — ``Authorization: Bearer <token>`` headers.
 * ``op_ref`` — secrets-manager URI references (the ``op`` URI scheme).
 * ``pem_private_key`` — ``-----BEGIN ... PRIVATE KEY-----`` blocks.
@@ -42,10 +48,13 @@ number, or a ULID, and at least one part holds a real word. One part that
 mixes case and digits the way random text does keeps the whole token in
 scope. A ``NAME=value`` token is never exempt when the text before its last
 ``=`` contains ``pass``, ``pwd``, ``secret``, ``token``, ``key``, ``cred``,
-``salt`` or ``signing``, because the ``key_value_secret`` pattern does not
-match a prefixed name such as ``DB_PASSWORD`` and this heuristic is the only
-check such a line gets. The match is a substring, so an ordinary setting
-whose name contains one of those words stays blocked when it is long enough.
+``salt`` or ``signing``, because this heuristic is the only check a line such
+as ``PGPASSWORD=...``, ``JWT_SIGNING=...`` or a word-built
+``DB_PASSWORD=Winter2024`` gets: ``key_value_secret`` matches a prefixed name
+only when the keyword ends it and the value is credential-shaped and not built
+of words. The match
+is a substring, so an ordinary setting whose name contains one of those words
+stays blocked when it is long enough.
 
 Limits, stated rather than fixed. A hex string never reaches 4.0 bits/char,
 so a bare hex key passes, as it did before. Letters of one case shape in
@@ -73,12 +82,22 @@ _ENTROPY_MIN_LEN = 20
 #: ~3.0-4.0 over its alphabet; random base64/hex tokens exceed ~4.0.
 _ENTROPY_THRESHOLD = 4.0
 
+#: The credential names ``key_value_secret`` looks for.
+_KEY_VALUE_KEYWORDS = (
+    r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|"
+    r"auth[_-]?token|token|password|passwd|pwd|client[_-]?secret"
+)
+
+#: The class name of the ``name = value`` pattern, kept as a constant because
+#: :func:`scan` also reports it for the widened shapes below.
+KEY_VALUE_CLASS = "key_value_secret"
+
 #: Named, ordered regex classes. The values are compiled once at import.
 _PATTERNS: dict[str, re.Pattern[str]] = {
-    "key_value_secret": re.compile(
-        r"(?i)\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|"
-        r"auth[_-]?token|token|password|passwd|pwd|client[_-]?secret)\b"
-        r"\s*[:=]\s*['\"]?[^\s'\"]{6,}"
+    # The original shape: the keyword as a whole name, then ``:`` or ``=``.
+    # A match is a hit whatever the value is.
+    KEY_VALUE_CLASS: re.compile(
+        rf"(?i)\b(?:{_KEY_VALUE_KEYWORDS})\b\s*[:=]\s*['\"]?[^\s'\"]{{6,}}"
     ),
     "bearer_token": re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{10,}=*"),
     "op_ref": re.compile(re.escape(_OP_SCHEME) + r"[^\s'\"]+"),
@@ -92,6 +111,94 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     # low-entropy by construction, so the entropy heuristic never sees them.
     "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
 }
+
+#: The shapes ``key_value_secret`` gained in #1329: a name that ends in the
+#: keyword after a ``_`` prefix (``MY_SERVICE_API_KEY=``, ``db_password:``;
+#: a ``-`` prefix such as ``db-password`` already matched the original
+#: pattern, since ``-`` ends a word) and a quoted name (``"api_key": "..."``,
+#: the JSON and dict form). A plain ``api_key: value`` already matched. The
+#: keyword must end the name, so ``api_keys``, ``api_key_id`` and ``monkey``
+#: do not match. The lookbehind alone admits a prefix: ``_`` and ``-`` are not
+#: in ``[A-Za-z0-9]``, so the keyword may start right after either. The match
+#: ignores case, so ``apiKey``, ``authToken``, ``clientSecret`` and
+#: ``secretKey`` match; a keyword after a lowerCamel prefix (``githubToken``,
+#: ``myApiKey``) does not, since a letter precedes it. This pattern also matches every
+#: original shape; :func:`scan` only consults it when the original pattern did
+#: not match, so those keep their unexempted verdict.
+#:
+#: No repeated group may sit in front of the keyword: an earlier
+#: ``(?:[A-Za-z0-9]+[_-])*`` prefix backtracked quadratically, so one long
+#: line of ``snake_case_`` text took minutes to scan.
+_KEY_VALUE_WIDENED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    rf"(?P<keyword>{_KEY_VALUE_KEYWORDS})\b['\"]?\s*[:=]\s*['\"]?"
+    r"(?P<value>[^\s'\"]{6,})"
+)
+
+#: Punctuation a value picks up from the sentence or structure around it,
+#: including the backtick that closes a Markdown code span.
+_VALUE_TRIM = ".,;:)]}>`"
+
+#: The shape a credential value has: the entropy heuristic's token alphabet,
+#: plus ``$`` and the symbols a password adds (``!@#%^&~``). Code and template
+#: punctuation is left out (``.`` ``(`` ``[`` ``{`` ``<`` ``*`` ``|`` ``:``
+#: and the backtick), so an attribute access (``settings.GITHUB_TOKEN``), a
+#: call, a subscript, a type annotation, a ``${{ ... }}`` or ``${NAME:-x}``
+#: template, a ``<placeholder>`` or ``[REDACTED]`` and a ``****`` mask are not
+#: values. A secret that holds one of those characters (a JWT) is left to the
+#: entropy heuristic and ``bearer_token``.
+_VALUE_SHAPE_RE = re.compile(r"[A-Za-z0-9+/=_\-$!@#%^&~]{6,}")
+
+#: A value with no letter: a number, a timestamp, a date, a version. Digits
+#: never reach the entropy threshold (log2(10) < 4.0 bits/char), so the
+#: entropy heuristic treats them as not credentials too.
+_NO_LETTER_RE = re.compile(r"[^A-Za-z]+")
+
+#: A reference to a value held elsewhere, not the value itself: ``${NAME}``
+#: with its braces paired, ``$NAME`` in one case (``$DB_PASSWORD``,
+#: ``$db_password``), ``%NAME%``. A mixed-case ``$Xk9pQ2mLw`` is a value that
+#: starts with ``$``, not a reference.
+_VALUE_REFERENCE_RE = re.compile(
+    r"\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+    r"|\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*)"
+    r"|%[A-Za-z_][A-Za-z0-9_]*%"
+)
+
+#: Name prefixes under which ``token`` is a text token or a page cursor, not
+#: a credential: ``next_token``, ``continuation_token``, ``eos_token``,
+#: ``pad_token``, ``cost_per_token``. Checked only for the keyword ``token``.
+_NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:next|prev|previous|page|continuation|cursor|sync|"
+    r"resume|eos|bos|pad|mask|unk|sep|cls|per)[_-]$"
+)
+
+#: Values that name something rather than hold a secret. A generated secret
+#: mixes case or interleaves digits, so none of these shapes admits one:
+#:
+#: * a one-case identifier of two or more ``_``/``-`` parts, digits only at a
+#:   part's end: a variable (``api_key``, ``API_KEY``, ``gh_tok``,
+#:   ``env_str``) or a placeholder (``sk-abc123``, ``ghp_xxx``);
+#: * a lowerCamel identifier with no digit (``apiKey``, ``nextToken``), each
+#:   hump three or more letters;
+#: * a YAML tag (``!vault``, ``!secret``, ``!GetAtt``);
+#: * a UUID, which names a request or a resource (``client_token``), as a
+#:   ULID does for the entropy heuristic; a UUID used as a credential passes;
+#: * a lowercase absolute or relative path of two or more segments
+#:   (``/etc/jwt/k1``, ``~/keys/dev``).
+_NON_SECRET_VALUE_SHAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[a-z]+[0-9]*(?:[_-][a-z]+[0-9]*)+"),
+    re.compile(r"[A-Z]+[0-9]*(?:[_-][A-Z]+[0-9]*)+"),
+    re.compile(r"[a-z]+(?:[A-Z][a-z]{2,})+"),
+    re.compile(r"![A-Za-z_]+"),
+    re.compile(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    ),
+    re.compile(r"(?:~|\.{1,2})?(?:/[a-z0-9_\-]+){2,}/?"),
+)
+
+#: A run of letters long enough to be a word, for a value: four letters, one
+#: fewer than :data:`_REAL_WORD_RE`, so ``test-api-key`` reads as words.
+_VALUE_WORD_RE = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}|[A-Z]{4,}")
 
 #: Token shape fed to the entropy heuristic (base64 / hex / url-safe).
 _TOKEN_RE = re.compile(rf"[A-Za-z0-9+/=_\-]{{{_ENTROPY_MIN_LEN},}}")
@@ -126,7 +233,7 @@ _CREDENTIAL_NAME_RE = re.compile(
 )
 
 
-def _is_built_of_words(token: str) -> bool:
+def _is_built_of_words(token: str, real_word: re.Pattern[str] = _REAL_WORD_RE) -> bool:
     """``True`` iff every separator-delimited part of *token* is word-shaped."""
     # The last ``=``: ``--from-literal=DB_PASSWORD=value`` names a credential.
     name, assigned, _value = token.rpartition("=")
@@ -137,7 +244,52 @@ def _is_built_of_words(token: str) -> bool:
         _WORD_PART_RE.fullmatch(part) or _ULID_RE.fullmatch(part) for part in parts
     ):
         return False
-    return any(_ULID_RE.fullmatch(part) or _REAL_WORD_RE.search(part) for part in parts)
+    return any(_ULID_RE.fullmatch(part) or real_word.search(part) for part in parts)
+
+
+def _has_widened_key_value(text: str) -> bool:
+    """``True`` iff a #1329 shape assigns a value that looks like a credential.
+
+    A value (trailing punctuation and a closing backtick trimmed) is a hit only
+    when all of these hold:
+
+    * it is credential-shaped (:data:`_VALUE_SHAPE_RE`, six or more
+      characters), so code, templates, placeholders and masks are not values;
+    * it is not a ``${NAME}`` / ``$NAME`` / ``%NAME%`` reference;
+    * it holds a letter, so a number, a date or a timestamp is not a value;
+    * it is not built of words (:func:`_is_built_of_words`, with a four-letter
+      word, :data:`_VALUE_WORD_RE`), so ``MY_SERVICE_API_KEY: required`` or
+      ``"api_key": "test-api-key"`` in prose is not a hit;
+    * it is not a variable name, a YAML tag, a UUID or a lowercase path
+      (:data:`_NON_SECRET_VALUE_SHAPES`), so ``{"X-API-Key": api_key}``,
+      ``db_password: !vault`` or ``jwt_secret: /etc/jwt/k1`` is not a hit;
+    * the keyword is not ``token`` under a cursor or tokenizer prefix
+      (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
+
+    These only narrow what these shapes add: before #1329 such a line reached
+    the entropy heuristic alone, and that heuristic still sees it and still
+    refuses its exemption to a credential-named ``NAME=value`` token. A name
+    whose keyword follows a lowerCamel prefix (``githubToken``,
+    ``myApiKey``) is not matched; a keyword alone in any case (``apiKey``,
+    ``authToken``, ``clientSecret``) is.
+    """
+    for match in _KEY_VALUE_WIDENED_RE.finditer(text):
+        value = match.group("value").rstrip(_VALUE_TRIM)
+        if not _VALUE_SHAPE_RE.fullmatch(value):
+            continue
+        if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
+            continue
+        if _is_built_of_words(value, _VALUE_WORD_RE):
+            continue
+        if any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES):
+            continue
+        if match.group("keyword").lower() == "token":
+            # A bounded look back, so a long line costs no more than a short one.
+            before = text[max(0, match.start() - 16) : match.start()]
+            if _NON_CREDENTIAL_TOKEN_PREFIX_RE.search(before):
+                continue
+        return True
+    return False
 
 
 #: The high-entropy class name, kept as a constant so callers can special-case.
@@ -183,6 +335,8 @@ def scan(text: str) -> list[str]:
     for name, pattern in _PATTERNS.items():
         if pattern.search(text):
             hits.add(name)
+    if KEY_VALUE_CLASS not in hits and _has_widened_key_value(text):
+        hits.add(KEY_VALUE_CLASS)
     if _has_high_entropy_token(text):
         hits.add(HIGH_ENTROPY_CLASS)
     return sorted(hits)

@@ -57,7 +57,10 @@ instance are set up here.
    **Fail-closed**: if the model is unavailable the sweep captures *nothing*
    for that session and leaves it un-watermarked so a later run retries it.
 5. **Gate** each candidate: the deterministic secret-scan gate (hard drop on a
-   hit; the content is never logged), the capture-instruction injection guard
+   hit; the content is never logged; its `key_value_secret` class matches a
+   credential name that ends in the keyword, such as `api_key`,
+   `MY_SERVICE_API_KEY`, `"api_key"` or, in any case, `apiKey`, but not
+   one after a lowerCamel prefix such as `githubToken`), the capture-instruction injection guard
    (drops candidates whose text addresses the memory system — "remember
    this…" shapes or worthiness-rubric stuffing), then the worthiness gate
    (durable / actionable / attributed, plus a minimum memory length).
@@ -68,6 +71,17 @@ instance are set up here.
    id-prefix scoped (`capture:claude-code:`), embed-on-ingest, emits
    `MEMORY_STORED`. Each written memory emits a leak-safe
    `MEMORY_OP_JUDGED` (`distillation`) training-pair event.
+
+**What a written memory's metadata carries.** `session_id` (the transcript's
+id), `signal`, `memory_type`, `capture_title`, `distilled: true` and
+`subagent`, plus the reconciliation markers. `source_path` is set too, because
+`sync_records` stores every record's source key there, but for a captured
+memory it is a logical label, `session/<session_id>#<n>` (`n` is the
+candidate's position among that session's survivors in the sweep that wrote
+it), not a file path: it resolves to no file, and a `get_file_context` query
+for a file path never matches this label. To find a memory's transcript, read `metadata.session_id` and
+look for `<session_id>.jsonl` under the transcript root. The key is not
+renamed because rows already written carry it.
 
 **A continued session is judged only for what it added.** The watermark's
 cursor also records how many turns the judge has read of each session and a

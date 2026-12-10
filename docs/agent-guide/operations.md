@@ -3081,7 +3081,8 @@ the correction or withdraw it:
   successor makes a new correction of the target refused as
   `target_superseded` until that stamp is cleared.
 
-With `successor_archived: true` the target is already served again. Reject the
+With `successor_archived: true` the successor is not served: the target is
+served again, unless the refusal is `target_archived`, when neither is. Reject the
 proposal to withdraw the correction, or remove the cause, restore the successor
 and run `apply` again to finish it. A failing check is reported before an
 archived successor, so `successor_archived` as the `refusal` means every check
