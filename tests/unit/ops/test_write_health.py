@@ -2427,7 +2427,7 @@ class TestCaptureCoverageIsComposedIn:
         report = summarize_backend_health(event_log, days=1)
         assert report.capture.state == "degraded"
         assert report.status == "warn"
-        assert any("adjudicated no sessions" in r for r in report.reasons)
+        assert any("capture judge outage" in r for r in report.reasons)
 
     def test_healthy_capture_reports_a_rate_without_warning(
         self, tmp_path: Path
@@ -2445,6 +2445,43 @@ class TestCaptureCoverageIsComposedIn:
         report = summarize_backend_health(event_log, days=1)
         assert report.capture.capture_rate == pytest.approx(0.6)
         assert report.status == "ok"
+
+    def test_judge_outage_warns_with_the_dominant_cause(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        event_log.emit(
+            EventType.CAPTURE_SWEEP_COMPLETED,
+            "worker:session-capture",
+            payload={
+                "dry_run": False,
+                "sessions_triggered": 0,
+                "sessions_judge_unavailable": 9,
+                "sessions_judge_unavailable_by_reason": {"billing": 9},
+                "sessions_with_memory": 0,
+            },
+        )
+        report = summarize_backend_health(event_log, days=1)
+        assert report.status == "warn"
+        reason = next(r for r in report.reasons if "judge outage" in r)
+        assert "billing" in reason
+
+    def test_partial_judge_failure_does_not_warn(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        event_log.emit(
+            EventType.CAPTURE_SWEEP_COMPLETED,
+            "worker:session-capture",
+            payload={
+                "dry_run": False,
+                "sessions_triggered": 10,
+                "sessions_judge_unavailable": 2,
+                "sessions_judge_unavailable_by_reason": {"overloaded": 2},
+                "sessions_with_memory": 6,
+            },
+        )
+        report = summarize_backend_health(event_log, days=1)
+        assert report.status == "ok"
+        assert report.capture.funnel.sessions_judge_unavailable_by_reason == {
+            "overloaded": 2
+        }
 
 
 class TestNormalizeLoc:
