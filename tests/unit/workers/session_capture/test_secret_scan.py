@@ -9,6 +9,7 @@ from __future__ import annotations
 import random
 import string
 import time
+import uuid
 
 import pytest
 
@@ -454,3 +455,104 @@ def test_code_templates_placeholders_and_numbers_are_not_values(line: str) -> No
 )
 def test_random_values_are_still_caught(line: str) -> None:
     assert _KV in secret_scan.scan(line), line
+
+
+# -- key_value_secret: names, tags and placeholders as values (#1351 review 2)
+
+_RANDOM_8 = "".join(_RNG.choice(_ALNUM) for _ in range(8))
+_RANDOM_HEX32 = "".join(_RNG.choice("0123456789abcdef") for _ in range(32))
+_UUID = str(uuid.UUID(int=_RNG.getrandbits(128)))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'headers = {"X-API-Key": api_key}',
+        '{"X-Api-Key": API_KEY}',
+        "fetch('/x', { headers: { 'X-API-Key': readyKey } })",
+        "Client(github_token=gh_tok)",
+        "REDIS_PASSWORD = env_str",
+        "vault_db_password: !vault |",
+        "mqtt_password: !secret mqtt_pw",
+        "db_password: !GetAtt DbSecret.Arn",
+        "jwt_secret: /etc/jwt/k1",
+        "OPENAI_API_KEY=" + "sk-" + "abc123",
+        "GITHUB_TOKEN=" + "ghp" + "_xxx",
+        f'"client_token": "{_UUID}"',
+        '"input_token": "nextToken"',
+    ],
+)
+def test_variables_tags_and_placeholders_are_not_values(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"next_token: {_RANDOM_14}",
+        f"prev_token: {_RANDOM_14}",
+        f"previous_token: {_RANDOM_14}",
+        f"page_token: {_RANDOM_14}",
+        f"continuation_token: {_RANDOM_14}",
+        f"cursor_token: {_RANDOM_14}",
+        f"sync_token: {_RANDOM_14}",
+        f"resume_token: {_RANDOM_14}",
+        f'"eos_token": "{_RANDOM_14}"',
+        f'"bos_token": "{_RANDOM_14}"',
+        f'"pad_token": "{_RANDOM_14}"',
+        f'"mask_token": "{_RANDOM_14}"',
+        f'"unk_token": "{_RANDOM_14}"',
+        f'"sep_token": "{_RANDOM_14}"',
+        f'"cls_token": "{_RANDOM_14}"',
+        f"cost_per_token: {_RANDOM_14}",
+    ],
+)
+def test_cursor_and_tokenizer_names_exempt_a_credential_shaped_value(
+    line: str,
+) -> None:
+    # Each value is one no other rule exempts, so only the name rule clears it.
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"export MY_API_KEY={_RANDOM_14}",
+        f'export MY_API_KEY="{_RANDOM_14}"',
+        f"export MY_API_KEY='{_RANDOM_14}'",
+        f'{{"api_key": "{_RANDOM_32}"}}',
+        f'{{"client_secret": "{_RANDOM_14}"}}',
+        f'{{"db_password":"{_RANDOM_14}"}}',
+        f'api_token: "{_RANDOM_14}"',
+        f"api_token: '{_RANDOM_14}'",
+        f"api_token: {_RANDOM_14}",
+        "DB_PASSWORD=" + "Xk9%2B" + "pQ2%3D" + "mLw",
+        "MY_SECRET=" + "Ab3+dE5/" + "fG7hJ9==",
+        # Base64 may start with ``/``; a lowercase path is the only exempt one.
+        "MY_SECRET=" + "/Ab3+dE5/" + "fG7hJ9==",
+        "DB_PASSWORD=" + "Xk9!pQ2@" + "mLw#",
+        f"--password={_RANDOM_14}",
+        f"X-Auth-Token: {_RANDOM_14}",
+        f"SERVICE_TOKEN={_RANDOM_8}",
+        f"MY_API_KEY={_RANDOM_HEX32}",
+        f"MY_API_KEY={_RANDOM_HEX32.upper()}",
+        "DB_PASSWORD=$" + "Xk9" + "pQ2" + "mLw",
+        f'"apiKey": "{_RANDOM_14}"',
+        f"authToken: {_RANDOM_14}",
+        f"clientSecret={_RANDOM_14}",
+        f"secretKey: {_RANDOM_14}",
+        "DB_PASSWORD=" + "k3x9" + "q2m7v8",
+        "db_password=" + "xk9q-" + "pz4m",
+        # ``page_`` must end the name: a page access token is a credential.
+        f"page_access_token: {_RANDOM_14}",
+        f"next_refresh_token: {_RANDOM_14}",
+    ],
+)
+def test_credential_values_in_every_quote_style_are_caught(line: str) -> None:
+    assert _KV in secret_scan.scan(line), line
+
+
+def test_a_lower_camel_prefix_hides_the_keyword() -> None:
+    # Stated limit: the keyword must follow a non-alphanumeric character.
+    assert _KV not in secret_scan.scan(f"githubToken: {_RANDOM_14}")
+    assert _KV not in secret_scan.scan(f"myApiKey: {_RANDOM_14}")

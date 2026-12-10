@@ -17,7 +17,8 @@ The regex classes are the ones named in the #255 implementation guide:
   (``"api_key": "..."``). The two added shapes take only a credential-shaped
   value: not code, a template, a placeholder, a reference, a number or words
   (see :func:`_has_widened_key_value`); the original shapes exempt nothing.
-  A CamelCase name (``githubToken: ...``) is not matched.
+  The keyword matches in any case, so ``apiKey: ...`` or ``authToken: ...``
+  is a hit, but not after a lowerCamel prefix (``githubToken: ...``).
 * ``bearer_token`` — ``Authorization: Bearer <token>`` headers.
 * ``op_ref`` — secrets-manager URI references (the ``op`` URI scheme).
 * ``pem_private_key`` — ``-----BEGIN ... PRIVATE KEY-----`` blocks.
@@ -118,8 +119,10 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
 #: the JSON and dict form). A plain ``api_key: value`` already matched. The
 #: keyword must end the name, so ``api_keys``, ``api_key_id`` and ``monkey``
 #: do not match. The lookbehind alone admits a prefix: ``_`` and ``-`` are not
-#: in ``[A-Za-z0-9]``, so the keyword may start right after either. A CamelCase
-#: name (``githubToken: ...``) is not matched. This pattern also matches every
+#: in ``[A-Za-z0-9]``, so the keyword may start right after either. The match
+#: ignores case, so ``apiKey``, ``authToken``, ``clientSecret`` and
+#: ``secretKey`` match; a keyword after a lowerCamel prefix (``githubToken``,
+#: ``myApiKey``) does not, since a letter precedes it. This pattern also matches every
 #: original shape; :func:`scan` only consults it when the original pattern did
 #: not match, so those keep their unexempted verdict.
 #:
@@ -167,6 +170,30 @@ _VALUE_REFERENCE_RE = re.compile(
 _NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:next|prev|previous|page|continuation|cursor|sync|"
     r"resume|eos|bos|pad|mask|unk|sep|cls|per)[_-]$"
+)
+
+#: Values that name something rather than hold a secret. A generated secret
+#: mixes case or interleaves digits, so none of these shapes admits one:
+#:
+#: * a one-case identifier of two or more ``_``/``-`` parts, digits only at a
+#:   part's end: a variable (``api_key``, ``API_KEY``, ``gh_tok``,
+#:   ``env_str``) or a placeholder (``sk-abc123``, ``ghp_xxx``);
+#: * a lowerCamel identifier with no digit (``apiKey``, ``nextToken``), each
+#:   hump three or more letters;
+#: * a YAML tag (``!vault``, ``!secret``, ``!GetAtt``);
+#: * a UUID, which names a request or a resource (``client_token``), as a
+#:   ULID does for the entropy heuristic; a UUID used as a credential passes;
+#: * a lowercase absolute or relative path of two or more segments
+#:   (``/etc/jwt/k1``, ``~/keys/dev``).
+_NON_SECRET_VALUE_SHAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[a-z]+[0-9]*(?:[_-][a-z]+[0-9]*)+"),
+    re.compile(r"[A-Z]+[0-9]*(?:[_-][A-Z]+[0-9]*)+"),
+    re.compile(r"[a-z]+(?:[A-Z][a-z]{2,})+"),
+    re.compile(r"![A-Za-z_]+"),
+    re.compile(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    ),
+    re.compile(r"(?:~|\.{1,2})?(?:/[a-z0-9_\-]+){2,}/?"),
 )
 
 #: A run of letters long enough to be a word, for a value: four letters, one
@@ -233,13 +260,18 @@ def _has_widened_key_value(text: str) -> bool:
     * it is not built of words (:func:`_is_built_of_words`, with a four-letter
       word, :data:`_VALUE_WORD_RE`), so ``MY_SERVICE_API_KEY: required`` or
       ``"api_key": "test-api-key"`` in prose is not a hit;
+    * it is not a variable name, a YAML tag, a UUID or a lowercase path
+      (:data:`_NON_SECRET_VALUE_SHAPES`), so ``{"X-API-Key": api_key}``,
+      ``db_password: !vault`` or ``jwt_secret: /etc/jwt/k1`` is not a hit;
     * the keyword is not ``token`` under a cursor or tokenizer prefix
       (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
 
     These only narrow what these shapes add: before #1329 such a line reached
     the entropy heuristic alone, and that heuristic still sees it and still
-    refuses its exemption to a credential-named ``NAME=value`` token. A
-    CamelCase name (``githubToken``) is not matched at all.
+    refuses its exemption to a credential-named ``NAME=value`` token. A name
+    whose keyword follows a lowerCamel prefix (``githubToken``,
+    ``myApiKey``) is not matched; a keyword alone in any case (``apiKey``,
+    ``authToken``, ``clientSecret``) is.
     """
     for match in _KEY_VALUE_WIDENED_RE.finditer(text):
         value = match.group("value").rstrip(_VALUE_TRIM)
@@ -248,6 +280,8 @@ def _has_widened_key_value(text: str) -> bool:
         if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
             continue
         if _is_built_of_words(value, _VALUE_WORD_RE):
+            continue
+        if any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES):
             continue
         if match.group("keyword").lower() == "token":
             # A bounded look back, so a long line costs no more than a short one.
