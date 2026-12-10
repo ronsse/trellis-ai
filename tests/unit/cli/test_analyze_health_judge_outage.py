@@ -164,17 +164,21 @@ def test_a_payload_derived_cause_prints_literally(
 def test_a_payload_derived_note_prints_literally(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    note = "3 session(s) left unjudged ([red]boom[/red] 3, :smile: 1)"
+    notes = [
+        "3 session(s) left unjudged ([red]boom[/red] 3, :smile: 1)",
+        "2 more ([bold]bang[/bold] 2, :fire: 1)",
+    ]
     report = CaptureCoverageReport(
         window_days=7,
         state="measured",
         eligible_sessions=20,
         sessions_with_memory=17,
         capture_rate=0.85,
-        notes=[note],
+        notes=notes,
     )
     lines = _render_capture(monkeypatch, report)
-    assert f"    {note}" in lines
+    for note in notes:
+        assert f"    {note}" in lines
 
 
 def test_a_hostile_cause_from_a_sweep_payload_reaches_the_text_report(

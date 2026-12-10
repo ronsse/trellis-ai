@@ -466,6 +466,12 @@ class CaptureReport:
     #: They remain judged and are watermarked, preserving the retry posture,
     #: but are distinct from a valid empty judgment.
     sessions_judge_malformed: int = 0
+    #: The part of :attr:`sessions_judge_malformed` from sessions judged
+    #: before (an incremental or reset judgement). Only these are *not* also
+    #: in ``sessions_triggered``: a never-judged session's malformed reply is
+    #: watermarked and counted in both. Sessions the judge answered are
+    #: therefore ``sessions_triggered + sessions_judge_malformed_on_rejudge``.
+    sessions_judge_malformed_on_rejudge: int = 0
     #: Sessions judged before whose reply failed to parse on enough consecutive
     #: sweeps that the cursor moved anyway; their unread turns wait for the
     #: file to change.
@@ -645,6 +651,9 @@ class CaptureReport:
                 self.sessions_judge_unavailable_by_reason
             ),
             "sessions_judge_malformed": self.sessions_judge_malformed,
+            "sessions_judge_malformed_on_rejudge": (
+                self.sessions_judge_malformed_on_rejudge
+            ),
             "sessions_errored": self.sessions_errored,
             "sessions_with_memory": self.sessions_with_memory,
             "sessions_judged_incremental": self.sessions_judged_incremental,

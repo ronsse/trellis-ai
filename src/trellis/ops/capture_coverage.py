@@ -315,13 +315,41 @@ def _payload_int(payload: Mapping[str, Any], key: str) -> int:
 
 
 def _dominant_cause(payload: Mapping[str, Any]) -> tuple[str, int] | None:
-    """The largest per-reason count in one sweep payload; ties break by name."""
+    """The largest per-reason count in one sweep payload.
+
+    A tie goes to a persistent cause (:data:`_PERSISTENT_CAUSES`), so one
+    billing failure beside one ``bad_request`` warns exactly as it does beside
+    one ``timeout``; the name breaks any remaining tie.
+    """
     counts: dict[str, int] = {}
     _add_counts(counts, payload.get("sessions_judge_unavailable_by_reason"))
     counts = {label: n for label, n in counts.items() if n > 0}
     if not counts:
         return None
-    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return min(
+        counts.items(),
+        key=lambda kv: (-kv[1], kv[0] not in _PERSISTENT_CAUSES, kv[0]),
+    )
+
+
+def _answered(payload: Mapping[str, Any]) -> tuple[int, bool]:
+    """``(sessions the judge answered, whether that count is exact)``.
+
+    A never-judged session's malformed reply is counted in both
+    ``sessions_triggered`` and ``sessions_judge_malformed``; a malformed reply
+    on a session judged before is counted only in the latter, and also in
+    ``sessions_judge_malformed_on_rejudge``. Answered is triggered plus that
+    rejudge count. A sweep from before the rejudge count is exact only when
+    one of the two counts is zero; otherwise the larger is a lower bound.
+    """
+    triggered = _payload_int(payload, "sessions_triggered")
+    malformed = _payload_int(payload, "sessions_judge_malformed")
+    rejudge = payload.get("sessions_judge_malformed_on_rejudge")
+    if isinstance(rejudge, int) and not isinstance(rejudge, bool):
+        return triggered + rejudge, True
+    if triggered == 0 or malformed == 0:
+        return triggered + malformed, True
+    return max(triggered, malformed), False
 
 
 #: What to check first, per dominant judge failure reason.
@@ -372,6 +400,8 @@ def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
     unavailable = _payload_int(payload, "sessions_judge_unavailable")
     if unavailable == 0:
         return None
+    # Zero exactly when the judge answered nothing; for the counts printed
+    # below see :func:`_answered`, since a malformed reply can be in both.
     judged = _payload_int(payload, "sessions_triggered") + _payload_int(
         payload, "sessions_judge_malformed"
     )
@@ -390,23 +420,33 @@ def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
         cause_clause = f"dominant cause: {cause}, {count} of {unavailable}" + (
             f" — {hint}" if hint else ""
         )
+    answered, exact = _answered(payload)
+    at_least = "" if exact else "at least "
     sent = (
         f"({_as_utc(newest.occurred_at):%Y-%m-%d %H:%M} UTC) sent "
-        f"{unavailable + judged} session(s) to the distillation judge"
+        f"{at_least}{unavailable + answered} session(s) to the distillation judge"
     )
+    if persistent:
+        retry_clause = (
+            f"A {cause} failure does not clear on retry, so the failed sessions "
+            "stay un-watermarked and the next sweep will fail them again until "
+            "it is fixed"
+        )
+    else:
+        retry_clause = (
+            "The sessions stay un-watermarked and are retried on the next sweep"
+        )
     if judged:
         reason = (
             f"judge outage: the most recent capture sweep {sent} and "
-            f"{unavailable} call(s) failed while {judged} were answered; "
-            f"{cause_clause}. A {cause} failure does not clear on retry, so "
-            "the failed sessions stay un-watermarked and the next sweep will "
-            "fail them again until it is fixed"
+            f"{unavailable} call(s) failed while {at_least}{answered} were "
+            f"answered; {cause_clause}. {retry_clause}"
         )
     else:
         reason = (
             f"judge outage: the most recent capture sweep {sent} and every "
             f"call failed, so nothing was judged or captured; {cause_clause}. "
-            "The sessions stay un-watermarked and are retried on the next sweep"
+            f"{retry_clause}"
         )
     return reason, cause
 

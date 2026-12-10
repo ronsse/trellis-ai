@@ -29,6 +29,7 @@ from trellis.ops.capture_coverage import (
 )
 from trellis.stores.base.event_log import Event, EventType
 from trellis.stores.sqlite.event_log import SQLiteEventLog
+from trellis_workers.session_capture.distill import JUDGE_FAILURE_REASONS
 
 
 def _sweep_payload(**overrides: Any) -> dict[str, Any]:
@@ -943,7 +944,10 @@ def _after_a_good_sweep(tmp_path: Path, **newest: Any) -> SQLiteEventLog:
 class TestJudgeOutageCauses:
     """Which causes make a sweep an outage (#1355)."""
 
-    @pytest.mark.parametrize("cause", ["timeout", "rate_limited", "connection"])
+    @pytest.mark.parametrize(
+        "cause",
+        sorted(JUDGE_FAILURE_REASONS - {"billing", "auth"}),
+    )
     def test_one_transient_failure_is_not_an_outage(
         self, tmp_path: Path, cause: str
     ) -> None:
@@ -1059,3 +1063,123 @@ class TestJudgeOutageCauses:
         report = summarize_capture_coverage(event_log, days=7)
         assert report.judge_outage is False
         assert report.state == "measured"
+
+
+class TestJudgeOutageCounts:
+    """The counts and wording in ``degraded_reason`` (#1355 round 2)."""
+
+    def test_a_first_judge_malformed_reply_is_counted_once(
+        self, tmp_path: Path
+    ) -> None:
+        """Three answered, one of them malformed on its first judgement.
+
+        That reply is in both ``sessions_triggered`` and
+        ``sessions_judge_malformed``, so summing them says 44 sent and 4
+        answered.
+        """
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=43,
+            sessions_triggered=3,
+            sessions_judge_malformed=1,
+            sessions_judge_malformed_on_rejudge=0,
+            sessions_with_memory=2,
+            sessions_judge_unavailable=40,
+            sessions_judge_unavailable_by_reason={"billing": 40},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        reason = report.degraded_reason or ""
+        assert "sent 43 session(s)" in reason
+        assert "40 call(s) failed while 3 were answered" in reason
+        assert "at least" not in reason
+
+    def test_a_rejudge_malformed_reply_adds_to_the_answered(
+        self, tmp_path: Path
+    ) -> None:
+        """A rejudged session's malformed reply is not in triggered."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_triggered=3,
+            sessions_judge_malformed=1,
+            sessions_judge_malformed_on_rejudge=1,
+            sessions_judge_unavailable=40,
+            sessions_judge_unavailable_by_reason={"billing": 40},
+        )
+        reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
+        assert "sent 44 session(s)" in reason
+        assert "40 call(s) failed while 4 were answered" in reason
+
+    def test_a_sweep_without_the_rejudge_count_gives_a_lower_bound(
+        self, tmp_path: Path
+    ) -> None:
+        """Either split is possible, so the smaller total is printed as a bound."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_triggered=3,
+            sessions_judge_malformed=1,
+            sessions_judge_unavailable=40,
+            sessions_judge_unavailable_by_reason={"billing": 40},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        reason = report.degraded_reason or ""
+        assert "sent at least 43 session(s)" in reason
+        assert "40 call(s) failed while at least 3 were answered" in reason
+
+    @pytest.mark.parametrize("other", ["bad_request", "timeout", "overloaded"])
+    @pytest.mark.parametrize("persistent", ["billing", "auth"])
+    def test_a_tie_goes_to_the_persistent_cause(
+        self, tmp_path: Path, persistent: str, other: str
+    ) -> None:
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_triggered=5,
+            sessions_judge_unavailable=2,
+            sessions_judge_unavailable_by_reason={persistent: 1, other: 1},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == persistent
+
+    def test_a_dominant_but_mixed_billing_cause_is_an_outage(
+        self, tmp_path: Path
+    ) -> None:
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_triggered=5,
+            sessions_judge_unavailable=40,
+            sessions_judge_unavailable_by_reason={"billing": 30, "timeout": 10},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == "billing"
+        assert "dominant cause: billing, 30 of 40" in (report.degraded_reason or "")
+
+    @pytest.mark.parametrize("cause", ["billing", "auth"])
+    def test_a_total_persistent_outage_does_not_promise_a_retry(
+        self, tmp_path: Path, cause: str
+    ) -> None:
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=1,
+            sessions_triggered=0,
+            sessions_judge_unavailable=1,
+            sessions_judge_unavailable_by_reason={cause: 1},
+        )
+        reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
+        assert "every call failed" in reason
+        assert f"A {cause} failure does not clear on retry" in reason
+        assert "retried on the next sweep" not in reason
+
+    def test_a_total_transient_outage_says_it_is_retried(self, tmp_path: Path) -> None:
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=2,
+            sessions_triggered=0,
+            sessions_judge_unavailable=2,
+            sessions_judge_unavailable_by_reason={"timeout": 2},
+        )
+        reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
+        assert "retried on the next sweep" in reason
+        assert "does not clear on retry" not in reason

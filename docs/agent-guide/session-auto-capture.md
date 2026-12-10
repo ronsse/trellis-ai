@@ -114,7 +114,9 @@ The rules:
   when not even the first unread turn fits, it is counted read, its tail past
   the cap is lost, and the sweep counts it in `turns_truncated`.
 - A reply that does not parse (`sessions_judge_malformed`) never records
-  progress. For a session judged before, its cursor does not move either, so
+  progress. For a session judged before (also counted in
+  `sessions_judge_malformed_on_rejudge`, and not in `sessions_triggered`),
+  its cursor does not move either, so
   the next sweep asks again, at most three sweeps running; then the cursor
   moves, the progress stays, and the sweep counts it in
   `sessions_judge_malformed_gave_up`. A never-judged session is watermarked
@@ -531,10 +533,19 @@ from which causes fix themselves. A sweep that sent **one** session and lost
 it is an outage only when the cause is `billing` or `auth`: a single timeout
 clears on the next sweep's retry, and because the failed session stays
 un-watermarked, a cause that persists meets a second session as soon as one
-more arrives. A **partial** outage (some sessions judged, some not) is an
+more arrives. Every other cause counts as transient here, `bad_request`
+included even though a retired model id (a 404) never clears: a single such
+failure is let pass for one sweep, and it warns once a sweep loses two or more
+sessions to it. A **partial** outage (some sessions judged, some not) is an
 outage, reported in that same sweep, when the dominant cause is `billing` or
-`auth`, since neither fixes itself; the `degraded_reason` then gives both
-counts. Any other partial outage is not degraded: the status stays `ok`, the
+`auth`, since neither fixes itself, including when it is the largest cause
+but not the only one; a tie between a persistent and another cause goes to the
+persistent one. The `degraded_reason` then gives both counts, and for a
+`billing` or `auth` outage, total or partial, says the failure does not clear
+on retry. Sessions answered are `sessions_triggered` plus
+`sessions_judge_malformed_on_rejudge`, since a never-judged session's malformed
+reply is already in `sessions_triggered`; for a sweep from before that count,
+with both triggered and malformed sessions, the counts read "at least". Any other partial outage is not degraded: the status stays `ok`, the
 funnel carries the summed by-reason counts and a note says how many sessions
 were left unjudged, since those sessions are retried on the next sweep. A
 sweep that sent nothing to the judge is not an outage either.
