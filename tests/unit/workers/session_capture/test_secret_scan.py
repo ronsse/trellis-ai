@@ -648,3 +648,56 @@ def test_a_uuid_under_token_is_not_a_value(line: str) -> None:
 )
 def test_values_just_outside_each_exempt_shape_are_caught(line: str) -> None:
     assert _KV in secret_scan.scan(line), line
+
+
+# -- review of #1361: pins for the scheme bound and the token-only UUID rule -
+
+_DSN_TAIL = "://" + "u" + ":" + "p" + "@h"
+
+
+@pytest.mark.parametrize(
+    "scheme",
+    [
+        # A digit before ``://``: a scheme bound of zero misses these.
+        "s3",
+        "h2",
+        # Eight digits after the last letter: a bound under eight misses it.
+        "svc" + "20261210",
+    ],
+)
+def test_short_and_digit_ending_schemes_are_caught(scheme: str) -> None:
+    assert "connection_string" in secret_scan.scan(scheme + _DSN_TAIL)
+
+
+#: A UUID with a short suffix: it holds a UUID but is not one.
+_UUID_WITH_SUFFIX = _UUID_VALUE + "-" + "q7"
+#: 32 hex characters with no hyphen: a UUID's digits, not its shape.
+_HEX_32_1359 = "".join(_RNG_1359.choice("0123456789abcdef") for _ in range(32))
+
+
+def test_the_token_keyword_matches_in_any_case_for_a_uuid() -> None:
+    assert _KV not in secret_scan.scan(f"CLIENT_TOKEN: {_UUID_VALUE}")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # The UUID must be the whole value, not a part of it.
+        f"client_token: {_UUID_WITH_SUFFIX}",
+        # The keyword must be ``token`` itself, not one that contains it. The
+        # name is quoted or prefixed: the original pattern, which exempts
+        # nothing, already matches a bare ``auth_token:``.
+        f'"auth_token": "{_UUID_VALUE}"',
+        f"MY_AUTH_TOKEN: {_UUID_VALUE}",
+        # A UUID's hex digits without its hyphens are not a UUID.
+        f"client_token: {_HEX_32_1359}",
+    ],
+    ids=[
+        "uuid_with_suffix",
+        "auth_token_quoted",
+        "auth_token_prefixed",
+        "hex_32_no_hyphens",
+    ],
+)
+def test_only_a_whole_uuid_under_token_is_exempt(line: str) -> None:
+    assert _KV in secret_scan.scan(line), line

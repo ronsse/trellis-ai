@@ -107,8 +107,10 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     # The scheme and the password are bounded (#1357): unbounded, a long run
     # of scheme characters, or a line of repeated ``x://u:p``, was retried
     # from every start position and scanned in quadratic time. A match may
-    # start inside a longer run, so a scheme of any length is still caught by
-    # its last 32 characters; a password longer than 256 characters is not.
+    # start inside a longer run, so a longer scheme is still caught when a
+    # letter falls within its last 32 characters; one whose last 32 are all
+    # digits, ``+``, ``.`` or ``-`` (``a`` then 32 digits) is not caught, and
+    # neither is a password longer than 256 characters.
     "connection_string": re.compile(
         r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@'\"]+:[^\s@'\"]{1,256}@"
     ),
