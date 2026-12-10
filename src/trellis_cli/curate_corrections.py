@@ -28,10 +28,14 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   beside its label.
   An apply that a re-run check refuses after an earlier, interrupted apply
   (a resume, or one whose successor was never stamped or lost its stamp)
-  names that successor and the target, since the earlier run's writes stay.
+  names that successor and the target, since the earlier run's writes stay,
+  and every successor an earlier apply left that is not archived
+  (``live_successor_ids``).
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
-  warning (``live_successor_ids``): rejecting does not withdraw it.
+  warning (``live_successor_ids``): rejecting does not withdraw it. A store
+  error while reading those successors is a ``successor_read_failed``
+  refusal (``EXIT_STORE``) and the proposal stays pending.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 ``--format``.
@@ -40,6 +44,8 @@ The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 from __future__ import annotations
 
 import hashlib
+import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -51,6 +57,7 @@ from rich.markup import escape
 
 from trellis.core.hashing import content_hash
 from trellis.core.ids import generate_ulid
+from trellis.errors import TrellisError
 from trellis.feedback.corrections import (
     CORRECTION_STATUSES,
     CORRECTIONS_CLI_SURFACE,
@@ -366,8 +373,8 @@ def _require_applicable(
     An earlier apply of this proposal may have written a successor without
     stamping the target, or the target may have lost that stamp since (an
     archive replaces it). Then the refusal cannot say nothing was written: it
-    names the newest such successor, live before archived, and says what is
-    served.
+    names every live successor (``live_successor_ids``), says what is served,
+    and keeps ``successor_id`` for the newest one, live before archived.
     """
     refusal, target = _check(registry, proposal)
     if refusal is None and target is not None:
@@ -383,10 +390,9 @@ def _require_applicable(
     check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
     if live:
         state = (
-            f"An earlier apply wrote {successor_id}, and "
-            f"{_served_state(registry, proposal, [successor_id])}. The proposal "
+            f"{_written_and_served(registry, proposal, live)}. The proposal "
             "stays pending: remove the cause and re-run apply to finish the "
-            f"correction, or reject the proposal and archive {successor_id} "
+            f"correction, or reject the proposal and {_archive_advice(live)} "
             "directly in the document store to withdraw it "
             f"({NO_SINGLE_ARCHIVE_COMMAND})"
         )
@@ -405,12 +411,14 @@ def _require_applicable(
         target_id=proposal.target_id,
         successor_id=successor_id,
         successor_archived=not live,
+        live_successor_ids=live,
     )
 
 
 def _require_resumable(
     registry: StoreRegistry,
     proposal: CorrectionProposal,
+    started_ids: list[str],
     successor_id: str,
     successor: dict[str, Any],
 ) -> None:
@@ -419,10 +427,11 @@ def _require_resumable(
     The same checks refuse a resume as a first apply, less the superseded
     stamp this proposal's own earlier run left. Unlike a first apply's
     refusal, this one cannot say nothing was written: the earlier run wrote
-    ``successor_id`` and stamped the target, so the refusal names both and
-    says what is served now. A failed check is reported before an archived
-    successor, so the advice is never to restore a successor the next apply
-    would refuse.
+    ``successor_id`` and stamped the target, so the refusal names both, every
+    live successor an earlier apply left (``live_successor_ids``), and what
+    is served now. A failed check is reported before an archived successor,
+    so the advice is never to restore a successor the next apply would
+    refuse.
     """
     refusal, target = _check(registry, proposal, resuming_successor=successor_id)
     if refusal is None and target is not None:
@@ -434,20 +443,30 @@ def _require_resumable(
     )
     target_id = proposal.target_id
     archived = is_archived(successor.get("metadata"))
+    live = [sid for sid, gone in _started_successors(registry, started_ids) if not gone]
     if archived:
         state = (
             f"Its successor {successor_id}, written by an earlier apply, has been "
             f"archived since, so {target_id} is served again while its superseded "
-            f"stamp still names {successor_id}. The proposal stays pending: reject "
-            f"it to withdraw the correction, or remove the cause, restore "
-            f"{successor_id} and re-run apply to finish it"
+            f"stamp still names {successor_id}"
+        )
+        withdraw = "reject it to withdraw the correction"
+        if live:
+            # Other earlier applies left successors that are still served.
+            state += f", and {_served_state(registry, proposal, live)}"
+            withdraw += (
+                f" and {_archive_advice(live)} directly in the document store "
+                f"({NO_SINGLE_ARCHIVE_COMMAND})"
+            )
+        state += (
+            f". The proposal stays pending: {withdraw}, or remove the cause, "
+            f"restore {successor_id} and re-run apply to finish it"
         )
     else:
         state = (
-            f"Its successor {successor_id}, written by an earlier apply, currently "
-            f"supersedes {target_id} and is served in its place. The proposal "
+            f"{_written_and_served(registry, proposal, live)}. The proposal "
             "stays pending: remove the cause and re-run apply to finish the "
-            f"correction, or reject the proposal and archive {successor_id} "
+            f"correction, or reject the proposal and {_archive_advice(live)} "
             "directly in the document store to withdraw it "
             f"({NO_SINGLE_ARCHIVE_COMMAND})"
         )
@@ -459,6 +478,7 @@ def _require_resumable(
         target_id=target_id,
         successor_id=successor_id,
         successor_archived=archived,
+        live_successor_ids=live,
     )
 
 
@@ -554,7 +574,7 @@ def _apply_locked(
             # The same checks a first apply runs, less the superseded stamp
             # this proposal's own earlier run left; a failed check before an
             # archived successor.
-            _require_resumable(registry, proposal, *resumed)
+            _require_resumable(registry, proposal, started_ids, *resumed)
             _refuse_archived(proposal, *resumed)
             return _record_applied(
                 registry, proposal, reason=reason, successor_id=resumed[0]
@@ -657,18 +677,27 @@ def _reject_locked(
         msg = "--reason must not be blank"
         raise _RefusedError(msg, EXIT_VALIDATION)
     # Read before the verdict is written, so a store error here leaves the
-    # proposal pending rather than rejected with no report.
-    live = [
-        sid
-        for sid, archived in _started_successors(
-            registry,
-            apply_started_successor_ids(
-                registry.operational.event_log, proposal.proposal_id
-            ),
+    # proposal pending and is a refusal rather than a traceback.
+    try:
+        live = [
+            sid
+            for sid, archived in _started_successors(
+                registry,
+                apply_started_successor_ids(
+                    registry.operational.event_log, proposal.proposal_id
+                ),
+            )
+            if not archived
+        ]
+        warning = _live_successor_warning(registry, proposal, live) if live else None
+    except _store_read_errors() as exc:
+        msg = (
+            f"cannot reject {proposal_id}: reading the successors an earlier "
+            f"apply may have written failed ({_describe_store_error(exc)}); "
+            "nothing was written and the proposal stays pending. Re-run reject "
+            "once the store answers"
         )
-        if not archived
-    ]
-    warning = _live_successor_warning(registry, proposal, live) if live else None
+        raise _RefusedError(msg, EXIT_STORE, refusal="successor_read_failed") from exc
     _require_success(
         _resolve(registry, proposal, decision="rejected", reason=reason),
         "the rejected verdict",
@@ -735,6 +764,44 @@ def _served_state(
             state += f", and {', '.join(others)} {other_verb} served beside it"
         return state
     return f"{names} {verb} served beside {target_id}"
+
+
+def _written_and_served(
+    registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
+) -> str:
+    """Which earlier applies wrote the live successors ``live``, and what is served."""
+    who = "An earlier apply" if len(live) == 1 else "Earlier applies"
+    return (
+        f"{who} wrote {', '.join(live)}, and {_served_state(registry, proposal, live)}"
+    )
+
+
+def _archive_advice(live: list[str]) -> str:
+    """``archive X``, or ``archive each of X, Y``: every live successor."""
+    if len(live) == 1:
+        return f"archive {live[0]}"
+    return f"archive each of {', '.join(live)}"
+
+
+def _store_read_errors() -> tuple[type[BaseException], ...]:
+    """What a failed read of the stores raises.
+
+    ``TrellisError`` from a well-behaved backend or the registry (a
+    ``StoreError`` or ``ConfigError``), ``sqlite3.Error`` from the default
+    SQLite stores, which raise it unmapped, and ``psycopg.Error`` when the
+    optional Postgres driver is loaded (read from ``sys.modules``, never
+    imported, as :mod:`trellis.mutate.executor` does).
+    """
+    errors: tuple[type[BaseException], ...] = (TrellisError, sqlite3.Error)
+    driver = getattr(sys.modules.get("psycopg"), "Error", None)
+    return (*errors, driver) if driver is not None else errors
+
+
+def _describe_store_error(exc: BaseException) -> str:
+    """The error's class, plus its text where that cannot quote a DSN or a row."""
+    if isinstance(exc, (TrellisError, sqlite3.Error)):
+        return f"{type(exc).__name__}: {exc}"
+    return type(exc).__name__
 
 
 def _live_successor_warning(
