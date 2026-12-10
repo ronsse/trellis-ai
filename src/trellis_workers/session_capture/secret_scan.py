@@ -104,8 +104,13 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     "pem_private_key": re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
     # Any URI whose userinfo carries a password segment (user:pass@host).
     # Plain URLs (no "@") and passwordless userinfo (git@host) don't match.
+    # The scheme and the password are bounded (#1357): unbounded, a long run
+    # of scheme characters, or a line of repeated ``x://u:p``, was retried
+    # from every start position and scanned in quadratic time. A match may
+    # start inside a longer run, so a scheme of any length is still caught by
+    # its last 32 characters; a password longer than 256 characters is not.
     "connection_string": re.compile(
-        r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s/:@'\"]+:[^\s@'\"]+@"
+        r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@'\"]+:[^\s@'\"]{1,256}@"
     ),
     # AWS long-lived (AKIA) / temporary (ASIA) access-key ids — structured,
     # low-entropy by construction, so the entropy heuristic never sees them.
@@ -181,19 +186,27 @@ _NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
 #: * a lowerCamel identifier with no digit (``apiKey``, ``nextToken``), each
 #:   hump three or more letters;
 #: * a YAML tag (``!vault``, ``!secret``, ``!GetAtt``);
-#: * a UUID, which names a request or a resource (``client_token``), as a
-#:   ULID does for the entropy heuristic; a UUID used as a credential passes;
 #: * a lowercase absolute or relative path of two or more segments
 #:   (``/etc/jwt/k1``, ``~/keys/dev``).
+#:
+#: A UUID is exempt only under the keyword ``token``
+#: (:data:`_NON_CREDENTIAL_TOKEN_UUID_RE`).
 _NON_SECRET_VALUE_SHAPES: tuple[re.Pattern[str], ...] = (
     re.compile(r"[a-z]+[0-9]*(?:[_-][a-z]+[0-9]*)+"),
     re.compile(r"[A-Z]+[0-9]*(?:[_-][A-Z]+[0-9]*)+"),
     re.compile(r"[a-z]+(?:[A-Z][a-z]{2,})+"),
     re.compile(r"![A-Za-z_]+"),
-    re.compile(
-        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    ),
     re.compile(r"(?:~|\.{1,2})?(?:/[a-z0-9_\-]+){2,}/?"),
+)
+
+#: A UUID, which under the keyword ``token`` names a request or a resource
+#: (``client_token``, an idempotency key), as a ULID does for the entropy
+#: heuristic. Checked only for the keyword ``token``, like
+#: :data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`: many vendors issue UUID API keys
+#: and passwords, so a UUID under ``api_key``, ``client_secret`` or
+#: ``password`` is a hit (#1359).
+_NON_CREDENTIAL_TOKEN_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 
 #: A run of letters long enough to be a word, for a value: four letters, one
@@ -260,11 +273,12 @@ def _has_widened_key_value(text: str) -> bool:
     * it is not built of words (:func:`_is_built_of_words`, with a four-letter
       word, :data:`_VALUE_WORD_RE`), so ``MY_SERVICE_API_KEY: required`` or
       ``"api_key": "test-api-key"`` in prose is not a hit;
-    * it is not a variable name, a YAML tag, a UUID or a lowercase path
+    * it is not a variable name, a YAML tag or a lowercase path
       (:data:`_NON_SECRET_VALUE_SHAPES`), so ``{"X-API-Key": api_key}``,
       ``db_password: !vault`` or ``jwt_secret: /etc/jwt/k1`` is not a hit;
-    * the keyword is not ``token`` under a cursor or tokenizer prefix
-      (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
+    * the keyword is not ``token`` with a UUID value
+      (:data:`_NON_CREDENTIAL_TOKEN_UUID_RE`) or under a cursor or tokenizer
+      prefix (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
 
     These only narrow what these shapes add: before #1329 such a line reached
     the entropy heuristic alone, and that heuristic still sees it and still
@@ -284,6 +298,8 @@ def _has_widened_key_value(text: str) -> bool:
         if any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES):
             continue
         if match.group("keyword").lower() == "token":
+            if _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(value):
+                continue
             # A bounded look back, so a long line costs no more than a short one.
             before = text[max(0, match.start() - 16) : match.start()]
             if _NON_CREDENTIAL_TOKEN_PREFIX_RE.search(before):

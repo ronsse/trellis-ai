@@ -369,8 +369,28 @@ _RANDOM_14 = "".join(_RNG.choice(_ALNUM) for _ in range(14))
         "a_" * 16_000,
         "a-" * 16_000,
         "API_" * 50_000,
+        # An unbounded ``connection_string`` scheme was retried from every
+        # start position of a scheme-alphabet run (#1357).
+        "a" * 200_000,
+        "aA9-" * 50_000,
+        "a." * 100_000,
+        "fooBarBaz9" * 20_000,
+        "api_key: !" + "a" * 200_000,
+        # An unbounded password was retried from every ``://`` (#1357).
+        "x://u:p" * 30_000,
     ],
-    ids=["snake_case_200k", "a_underscore_32k", "a_hyphen_32k", "API_200k"],
+    ids=[
+        "snake_case_200k",
+        "a_underscore_32k",
+        "a_hyphen_32k",
+        "API_200k",
+        "a_200k",
+        "aA9-_200k",
+        "a._200k",
+        "camel_200k",
+        "bang_value_200k",
+        "dsn_repeat_210k",
+    ],
 )
 def test_scan_time_is_linear_on_long_unspaced_lines(text: str) -> None:
     # A repeated group in front of the keyword backtracked quadratically: the
@@ -556,3 +576,75 @@ def test_a_lower_camel_prefix_hides_the_keyword() -> None:
     # Stated limit: the keyword must follow a non-alphanumeric character.
     assert _KV not in secret_scan.scan(f"githubToken: {_RANDOM_14}")
     assert _KV not in secret_scan.scan(f"myApiKey: {_RANDOM_14}")
+
+
+def test_connection_string_bounds_keep_real_dsns() -> None:
+    # A scheme longer than the 32-character bound is still caught by its tail,
+    # and a password up to 256 characters still reaches its ``@``.
+    long_scheme = "x" * 40 + "+postgresql"
+    assert "connection_string" in secret_scan.scan(
+        f"{long_scheme}" + "://admin:hunter2@db.fake.internal/prod"
+    )
+    assert "connection_string" in secret_scan.scan(
+        "redis" + "://user:" + "p" * 256 + "@cache.fake.internal"
+    )
+
+
+# -- key_value_secret: the UUID exemption and shape boundaries (#1359) ------
+
+_RNG_1359 = random.Random(1359)  # noqa: S311 - a fixed test value
+_UUID_VALUE = str(uuid.UUID(int=_RNG_1359.getrandbits(128)))
+#: 36 random characters with no hyphen: the length of a UUID, not its shape.
+_RANDOM_36 = "".join(_RNG_1359.choice(_ALNUM) for _ in range(36))
+#: Mixed-case groups joined by ``_``: outside the upper-identifier shape.
+_MIXED_GROUPS = "aBc1_" + "DeF2_" + "gHi3"
+#: lowerCamel with a digit inside a hump: outside the lowerCamel shape.
+_CAMEL_DIGITS = "xkq" + "Zt9w" + "Rm4p"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"stripe_api_key": "{_UUID_VALUE}"',
+        f"STRIPE_API_KEY: {_UUID_VALUE}",
+        f"  stripe_api_key: '{_UUID_VALUE}'",
+        f'"client_secret": "{_UUID_VALUE}"',
+        f"OAUTH_CLIENT_SECRET: {_UUID_VALUE}",
+        f'  oauth_client_secret: "{_UUID_VALUE.upper()}"',
+        f'"password": "{_UUID_VALUE}"',
+        f"DB_PASSWORD: {_UUID_VALUE}",
+        f"  db_password: '{_UUID_VALUE}'",
+    ],
+)
+def test_a_uuid_credential_is_caught(line: str) -> None:
+    # A UUID names a resource only under ``token``; vendors issue UUID keys.
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"client_token": "{_UUID_VALUE}"',
+        f"client_token: {_UUID_VALUE}",
+        f"  idempotency_token: '{_UUID_VALUE.upper()}'",
+        f'"token": "{_UUID_VALUE}"',
+    ],
+)
+def test_a_uuid_under_token_is_not_a_value(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Kills a UUID shape loosened to any 36 alphanumerics or hyphens.
+        f'"client_token": "{_RANDOM_36}"',
+        # Kills an upper-identifier shape that accepts mixed case.
+        f'"stripe_api_key": "{_MIXED_GROUPS}"',
+        # Kills lowerCamel humps that allow digits.
+        f'"stripe_api_key": "{_CAMEL_DIGITS}"',
+    ],
+    ids=["random_36_not_uuid", "mixed_case_groups", "camel_digit_in_hump"],
+)
+def test_values_just_outside_each_exempt_shape_are_caught(line: str) -> None:
+    assert _KV in secret_scan.scan(line), line
