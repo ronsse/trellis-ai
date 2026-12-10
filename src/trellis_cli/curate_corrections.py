@@ -35,7 +35,8 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it. A store
   error while reading those successors is a ``successor_read_failed``
-  refusal (``EXIT_STORE``) and the proposal stays pending.
+  refusal (``EXIT_STORE``, or the code a ``TrellisError`` maps to) and the
+  proposal stays pending.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 ``--format``.
@@ -95,6 +96,7 @@ from trellis_cli.exit_codes import (
     EXIT_POLICY,
     EXIT_STORE,
     EXIT_VALIDATION,
+    exit_code_for,
 )
 from trellis_cli.output import build_console, emit_json
 from trellis_cli.stores import _get_registry
@@ -397,8 +399,12 @@ def _require_applicable(
     An earlier apply of this proposal may have written a successor without
     stamping the target, or the target may have lost that stamp since (an
     archive replaces it). Then the refusal cannot say nothing was written: it
-    names every live successor (``live_successor_ids``), says what is served,
-    and keeps ``successor_id`` for the newest one, live before archived.
+    names every live successor (``live_successor_ids``) and says what is
+    served. ``successor_id`` is the one a finishing apply would use: this
+    proposal's newest own successor (:func:`_own_successor`), else the newest
+    live one, else the newest. Only the own one is left out of the advice to
+    archive the rest after finishing: a successor whose text or label was
+    changed since is not own, so finishing would leave it served.
     """
     refusal, target = _check(registry, proposal)
     if refusal is None and target is not None:
@@ -410,13 +416,34 @@ def _require_applicable(
         msg = f"cannot apply {proposal.proposal_id}: {check}"
         raise _RefusedError(msg, EXIT_VALIDATION, refusal=reason)
     live = [sid for sid, archived in earlier if not archived]
-    successor_id = live[-1] if live else earlier[-1][0]
+    stored_target = visible_document(
+        registry.knowledge.document_store, proposal.target_id, clearance=_CLI_CLEARANCE
+    )
+    own = (
+        _own_successor(
+            registry, proposal, target=stored_target, started_ids=started_ids
+        )
+        if stored_target is not None
+        else None
+    )
+    own_id = own[0] if own is not None else None
+    if own_id is not None:
+        successor_id = own_id
+    else:
+        successor_id = live[-1] if live else earlier[-1][0]
     check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
     if live:
-        others = [sid for sid in live if sid != successor_id]
+        # Finishing uses the own successor (restored first if archived), so
+        # every other live one stays served unless archived too.
+        others = [sid for sid in live if sid != own_id]
+        finish = (
+            f"remove the cause, restore {own_id} and re-run apply"
+            if own_id is not None and own_id not in live
+            else "remove the cause and re-run apply"
+        )
         state = (
             f"{_written_and_served(registry, proposal, live)}. The proposal "
-            "stays pending: remove the cause and re-run apply to finish the "
+            f"stays pending: {finish} to finish the "
             f"correction{_leftover_advice(proposal, others)}, or reject the "
             f"proposal and {_archive_advice(live)} directly in the document "
             f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
@@ -435,7 +462,7 @@ def _require_applicable(
         refusal=reason,
         target_id=proposal.target_id,
         successor_id=successor_id,
-        successor_archived=not live,
+        successor_archived=successor_id not in live,
         live_successor_ids=live,
     )
 
@@ -724,7 +751,10 @@ def _reject_locked(
             "nothing was written and the proposal stays pending. Re-run reject "
             "once the store answers"
         )
-        raise _RefusedError(msg, EXIT_STORE, refusal="successor_read_failed") from exc
+        # A typed error keeps the exit the CLI boundary gives it; a driver's
+        # error is a store failure.
+        code = exit_code_for(exc) if isinstance(exc, TrellisError) else EXIT_STORE
+        raise _RefusedError(msg, code, refusal="successor_read_failed") from exc
     _require_success(
         _resolve(registry, proposal, decision="rejected", reason=reason),
         "the rejected verdict",

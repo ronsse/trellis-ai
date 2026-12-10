@@ -20,7 +20,7 @@ import trellis_cli.curate_corrections as corrections_mod
 from tests.cli_output import plain
 from tests.integration._live_server import repo_src_pythonpath
 from trellis.core.hashing import content_hash
-from trellis.errors import StoreError
+from trellis.errors import PolicyViolationError, StoreError, ValidationError
 from trellis.feedback.corrections import (
     PROPOSE_CORRECTION_SURFACE,
     proposal_id_for,
@@ -40,6 +40,7 @@ from trellis.stores.registry import StoreRegistry
 from trellis_cli.exit_codes import (
     EXIT_IDEMPOTENCY,
     EXIT_OK,
+    EXIT_POLICY,
     EXIT_STORE,
     EXIT_VALIDATION,
 )
@@ -720,7 +721,10 @@ class TestOwnershipComesFromTheEventLog:
         for message in (body["message"], plain(text.output)):
             assert "has been archived since" in message
             assert f"doc-other is served beside {TARGET}" in message
-            assert "archive doc-other directly in the document store" in message
+            assert (
+                "reject it to withdraw the correction and archive doc-other "
+                f"directly in the document store ({NO_SINGLE_ARCHIVE_COMMAND})"
+            ) in message
             assert (
                 f"restore {successor} and re-run apply to finish it, then archive "
                 "doc-other directly in the document store, which finishing leaves "
@@ -944,20 +948,26 @@ class TestARejectAfterAStartedApply:
         assert _status(pid) == "pending"
 
     @pytest.mark.parametrize(
-        "error",
+        ("error", "exit_code"),
         [
-            sqlite3.OperationalError("disk I/O error"),
-            StoreError("document store unavailable", store="document"),
+            (sqlite3.OperationalError("disk I/O error"), EXIT_STORE),
+            (StoreError("document store unavailable", store="document"), EXIT_STORE),
+            (ValidationError("stored row failed validation"), EXIT_VALIDATION),
+            (PolicyViolationError("read denied", policy_id="p-1"), EXIT_POLICY),
         ],
-        ids=["sqlite", "store_error"],
+        ids=["sqlite", "store_error", "validation_error", "policy_violation"],
     )
     def test_a_store_error_reading_successors_is_a_refusal_alike(
         self,
         registry: StoreRegistry,
         monkeypatch: pytest.MonkeyPatch,
         error: Exception,
+        exit_code: int,
     ) -> None:
-        """Not a traceback: a structured refusal, the same exit in both formats."""
+        """Not a traceback: a structured refusal, the same exit in both formats.
+
+        A ``TrellisError`` keeps the exit the CLI boundary maps it to.
+        """
         pid = _propose(registry)
         proposal = corrections_mod._require_proposal(registry, pid)
         corrections_mod._record_apply_started(registry, proposal, "doc-first")
@@ -969,7 +979,7 @@ class TestARejectAfterAStartedApply:
 
         monkeypatch.setattr(docs, "get", boom)
         text, js = _both("reject", pid, "--reason", "wrong")
-        assert text.exit_code == js.exit_code == EXIT_STORE
+        assert text.exit_code == js.exit_code == exit_code
         for result in (text, js):
             assert isinstance(result.exception, SystemExit), result.exception
         body = json.loads(js.output)
@@ -977,7 +987,7 @@ class TestARejectAfterAStartedApply:
         assert body["refusal"] == "successor_read_failed"
         for message in (body["message"], plain(text.output)):
             assert f"cannot reject {pid}" in message
-            assert type(error).__name__ in message
+            assert f"({type(error).__name__}: {error})" in message
             assert "the proposal stays pending" in message
         # ``show`` reads only the event log, so the broken read does not matter.
         assert _status(pid) == "pending"
@@ -1095,9 +1105,51 @@ class TestAnApplyAfterAnInterruptedOne:
         assert "archived since, so it is not served" in body["message"]
         assert "nothing was written" not in body["message"]
 
-    def test_names_the_newest_live_successor_over_an_archived_one(
+    def test_finish_advice_follows_the_own_successor_not_the_newest_live(
         self, registry: StoreRegistry
     ) -> None:
+        """A hand-edited newer successor is not own, so finishing uses the older.
+
+        The advice must say to archive the edited one after finishing, not the
+        one finishing serves in the target's place.
+        """
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        for successor in ("doc-s1", "doc-s2"):
+            corrections_mod._record_apply_started(registry, proposal, successor)
+            docs.put(successor, X_TEXT, {})
+        docs.put("doc-s2", X_TEXT + " (edited by hand)", {})
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_chunk"
+        assert body["successor_id"] == "doc-s1"
+        assert body["successor_archived"] is False
+        assert body["live_successor_ids"] == ["doc-s1", "doc-s2"]
+        for message in (body["message"], plain(text.output)):
+            assert (
+                "re-run apply to finish the correction, then archive doc-s2 "
+                "directly in the document store, which finishing leaves served "
+                f"beside the superseded {TARGET}"
+            ) in message
+            assert "then archive doc-s1" not in message
+        docs.put(TARGET, T_TEXT, target["metadata"])
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        assert json.loads(result.output)["successor_id"] == "doc-s1"
+        assert declared_successor(docs.get(TARGET)["metadata"]) == "doc-s1"
+
+    def test_names_every_live_successor_and_the_archived_one_finishing_uses(
+        self, registry: StoreRegistry
+    ) -> None:
+        """The newest own successor is archived: finishing would restore it.
+
+        ``successor_id`` names it, as the one a finishing apply uses, and both
+        live successors are named, to archive on either route.
+        """
         pid = _propose(registry)
         proposal = corrections_mod._require_proposal(registry, pid)
         docs = registry.knowledge.document_store
@@ -1115,8 +1167,8 @@ class TestAnApplyAfterAnInterruptedOne:
         assert text.exit_code == js.exit_code == EXIT_VALIDATION
         body = json.loads(js.output)
         assert body["refusal"] == "target_chunk"
-        assert body["successor_id"] == "doc-newer-live"
-        assert body["successor_archived"] is False
+        assert body["successor_id"] == "doc-newest-archived"
+        assert body["successor_archived"] is True
         # Every live successor, so archiving them all withdraws the correction.
         assert body["live_successor_ids"] == ["doc-old-live", "doc-newer-live"]
         for message in (body["message"], plain(text.output)):
@@ -1125,12 +1177,12 @@ class TestAnApplyAfterAnInterruptedOne:
                 f"doc-newer-live are served beside {TARGET}"
             ) in message
             assert (
-                "re-run apply to finish the correction, then archive doc-old-live "
-                "directly in the document store, which finishing leaves served "
-                f"beside the superseded {TARGET}"
+                "remove the cause, restore doc-newest-archived and re-run apply "
+                "to finish the correction, then archive each of doc-old-live, "
+                "doc-newer-live directly in the document store, which finishing "
+                f"leaves served beside the superseded {TARGET}"
             ) in message
             assert "archive each of doc-old-live, doc-newer-live directly" in message
-            assert "doc-newest-archived" not in message
 
     def test_with_no_earlier_document_nothing_was_written(
         self, registry: StoreRegistry
