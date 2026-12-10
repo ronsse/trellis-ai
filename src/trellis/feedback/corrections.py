@@ -153,8 +153,13 @@ def proposal_id_for(target_id: str, digest: str) -> str:
     return PROPOSAL_ID_PREFIX + hashlib.sha256(raw).hexdigest()[:26]
 
 
+#: The suffix every refusal message ends with. A caller for whom it is untrue,
+#: such as a resumed apply whose earlier run already wrote, strips it.
+NOTHING_WRITTEN_SUFFIX = "; nothing was written"
+
+
 def _refused(reason: str, field: str, message: str) -> CorrectionRefusal:
-    return CorrectionRefusal(reason, field, f"{message}; nothing was written")
+    return CorrectionRefusal(reason, field, f"{message}{NOTHING_WRITTEN_SUFFIX}")
 
 
 def correction_refusal(

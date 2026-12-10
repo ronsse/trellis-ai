@@ -140,7 +140,10 @@ class TestVerdicts:
             "reject", pid, "--reason", "vendor sheet is wrong", "--format", "json"
         )
         assert result.exit_code == EXIT_OK
-        assert json.loads(result.output)["proposal_status"] == "rejected"
+        body = json.loads(result.output)
+        assert body["proposal_status"] == "rejected"
+        assert body["live_successor_ids"] == []
+        assert "warning" not in body
         assert (docs.count(), docs.get(TARGET)) == before
         again = _both("reject", pid, "--reason", "twice")
         assert again[0].exit_code == again[1].exit_code == EXIT_IDEMPOTENCY
@@ -576,6 +579,52 @@ class TestOwnershipComesFromTheEventLog:
         assert body["refusal"] == refusal
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
+        # The earlier run's writes are live, and the refusal says so.
+        assert docs.get(successor)["content"] == X_TEXT
+        assert declared_successor(docs.get(TARGET)["metadata"]) == successor
+        assert body["successor_id"] == successor
+        assert body["target_id"] == TARGET
+        assert body["successor_archived"] is False
+        for message in (body["message"], plain(text.output)):
+            assert "nothing was written" not in message
+            assert f"{successor}, written by an earlier apply" in message
+            assert f"currently supersedes {TARGET}" in message
+            assert "reject" in message
+
+    def test_a_failing_check_is_named_before_an_archived_successor(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both hold: the re-run check wins, so restoring is not the advice.
+
+        Restoring the successor and re-running would only meet the check, with
+        the successor served again meanwhile.
+        """
+        import trellis_workers.session_capture.secret_scan as scan_mod
+
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            successor,
+            X_TEXT,
+            {**docs.get(successor)["metadata"], LIFECYCLE_KEY: archived},
+        )
+        monkeypatch.setattr(
+            scan_mod, "scan", lambda text: ["invented_rule"] if text == X_TEXT else []
+        )
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "secret_detected"
+        assert body["successor_id"] == successor
+        assert body["successor_archived"] is True
+        assert "has been archived since" in body["message"]
+        assert "currently supersedes" not in body["message"]
+        assert "nothing was written" not in body["message"]
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
 
     def test_an_intent_with_no_document_starts_afresh(
         self, registry: StoreRegistry
@@ -601,6 +650,69 @@ class TestOwnershipComesFromTheEventLog:
         )
         assert body["proposal"]["status"] == "pending"
         assert body["proposal"]["apply_started_successor_ids"] == [successor]
+
+
+class TestARejectAfterAStartedApply:
+    """A reject writes only its verdict, and names a successor left live."""
+
+    @pytest.mark.parametrize("output_format", ["text", "json"])
+    def test_names_the_live_successor(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        output_format: str,
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        before = (docs.count(), docs.get(TARGET), docs.get(successor))
+        result = _run("reject", pid, "--reason", "wrong", "--format", output_format)
+        assert result.exit_code == EXIT_OK, result.output
+        if output_format == "json":
+            body = json.loads(result.output)
+            assert body["status"] == "ok"
+            assert body["proposal_status"] == "rejected"
+            assert body["live_successor_ids"] == [successor]
+            message = body["warning"]
+        else:
+            message = plain(result.output)
+            assert f"Rejected {pid}" in message
+        assert successor in message
+        assert "archive it by hand" in message
+        assert "nothing served changed" not in message
+        # Option (a): reject still writes nothing but its verdict.
+        assert (docs.count(), docs.get(TARGET), docs.get(successor)) == before
+        assert _status(pid) == "rejected"
+
+    def test_an_archived_successor_is_not_named_live(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            successor,
+            X_TEXT,
+            {**docs.get(successor)["metadata"], LIFECYCLE_KEY: archived},
+        )
+        result = _run("reject", pid, "--reason", "wrong", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        body = json.loads(result.output)
+        assert body["live_successor_ids"] == []
+        assert "warning" not in body
+
+    def test_an_intent_that_wrote_nothing_is_not_named(
+        self, registry: StoreRegistry
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-never-written")
+        result = _run("reject", pid, "--reason", "wrong", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        assert json.loads(result.output)["live_successor_ids"] == []
 
 
 _HOLDER = """

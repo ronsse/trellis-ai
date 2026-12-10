@@ -3018,30 +3018,64 @@ trellis curate corrections reject PROPOSAL_ID --reason TEXT --format json
   by running `apply` again. That re-run applies the same checks as a first
   apply, less the superseded stamp the earlier run left, so a target that has
   since been archived, chunked or changed, or text the secret scan now matches,
-  is refused as on a first apply and the proposal stays pending.
-- `reject` records `CORRECTION_REJECTED` and writes nothing else.
+  is refused as on a first apply and the proposal stays pending. The earlier
+  run's writes stay in place, so that refusal also carries `target_id`,
+  `successor_id` and `successor_archived`; see [Recovering a refused
+  resume](#recovering-a-refused-resume).
+- `reject` records `CORRECTION_REJECTED` and writes nothing else. It always
+  prints `live_successor_ids`: the documents an earlier `apply` of the proposal
+  wrote that exist and are not archived. When that list is not empty it adds a
+  `warning` naming them (also printed in text output): rejecting does not
+  withdraw a successor, which stays served until it is archived by hand.
 
-A refusal writes nothing and prints
-`{"status": "error", "message": ..., "refusal": ..., ...}`; the `refusal` key is
-present wherever a code names the cause:
+A refusal prints `{"status": "error", "message": ..., "refusal": ..., ...}`; the
+`refusal` key is present wherever a code names the cause. A refusal from a check
+or the lock (every exit-2 row, and `apply_in_progress`) writes nothing in that
+run, but a refused resume still leaves what the earlier run wrote. A refusal
+from a governed write (the exit-3 and exit-5 rows, and a duplicate at exit 4)
+can come after this run's own writes. Wherever a successor already exists,
+`successor_id` names it:
 
 | Exit | `refusal` | Meaning |
 |------|-----------|---------|
-| 2 | absent | No such proposal, or a blank `--reason` on `reject`. |
-| 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds. |
+| 2 | absent | No such proposal, a blank `--reason` on `reject`, or `list --status` with a value other than `pending`, `applied` or `rejected`. |
+| 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, on a first apply. |
+| 2 | a `propose_correction` reason, plus `target_id`, `successor_id` and `successor_archived` | A resume: an earlier apply wrote `successor_id` and stamped the target, and a re-run check now fails. The successor and the stamp stay; see [Recovering a refused resume](#recovering-a-refused-resume). |
 | 2 | `content_exists` | Another document already holds the corrected text; `existing_id` names it. |
-| 2 | `successor_archived` | This proposal's own earlier successor was archived; `successor_id` names it. |
-| 3 | absent | A policy rejected one of the governed writes. |
+| 2 | `successor_archived` | This proposal's own earlier successor was archived and every re-run check passes; `successor_id` names it. |
+| 3 | absent | A policy rejected the apply intent, the corrected memory or the verdict. A rejected verdict carries `successor_id`: the successor was written and the target stamped. |
 | 4 | absent | The proposal is already applied or rejected; `proposal_status` says which. |
+| 4 | absent | The executor answered a write as a duplicate. There is no `proposal_status`; a duplicate verdict carries `successor_id`. |
 | 4 | `apply_in_progress` | Another `apply` or `reject` of the same proposal holds its lock. Re-run after it finishes. |
 | 5 | `lock_unavailable` | The lock file under `<stores dir>/locks/` could not be opened. |
-| 5 | absent | A write failed partway; `successor_id` names anything already written, and re-running `apply` finishes it. |
+| 5 | absent | A write failed partway, or stamping the target superseded failed for any reason, a policy rejection included; `successor_id` names anything already written, and re-running `apply` finishes it. |
 
 The `apply_in_progress` refusal comes before anything is read:
 
 ```json
 {"status": "error", "message": "another apply or reject of corr-... is running; nothing was written. Re-run after it finishes", "refusal": "apply_in_progress"}
 ```
+
+#### Recovering a refused resume
+
+A resume refused by a re-run check names the check in `refusal`, and
+`successor_id` names the document the earlier run wrote. While that successor is
+not archived (`successor_archived: false`) it supersedes the target and is
+served in its place, although the proposal reads pending. Either finish the
+correction or withdraw it:
+
+- To finish it, remove the cause the message names and run `apply` again.
+- To withdraw it, run `reject`, then archive `successor_id` by hand; no
+  `trellis curate corrections` command archives it, and `reject` names it in
+  its `warning`. Once the successor is archived the target is served again,
+  but its superseded stamp still names the successor, so a new correction of
+  the target is refused as `target_superseded` until that stamp is cleared.
+
+With `successor_archived: true` the target is already served again. Reject the
+proposal to withdraw the correction, or remove the cause, restore the successor
+and run `apply` again to finish it. A failing check is reported before an
+archived successor, so `successor_archived` as the `refusal` means every check
+passed.
 
 One `apply` or `reject` of a proposal runs at a time: each holds an exclusive,
 non-blocking `flock` on a per-proposal file under `<stores dir>/locks/` for its
