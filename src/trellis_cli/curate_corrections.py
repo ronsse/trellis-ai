@@ -254,20 +254,44 @@ def _own_successor(
 
 
 def _refuse_archived(
-    proposal: CorrectionProposal, successor_id: str, doc: dict[str, Any]
+    registry: StoreRegistry,
+    proposal: CorrectionProposal,
+    started_ids: list[str],
+    successor_id: str,
+    doc: dict[str, Any],
 ) -> None:
-    if is_archived(doc.get("metadata")):
-        msg = (
-            f"cannot apply {proposal.proposal_id}: its successor {successor_id} "
-            "has been archived since an earlier apply wrote it; restore it or "
-            "reject the proposal. The proposal stays pending"
+    """Refuse when ``successor_id``, the one apply would finish, is archived.
+
+    Another earlier apply may have left a successor that is still served, so
+    the refusal names every live one (``live_successor_ids``) and says to
+    archive them on either route.
+    """
+    if not is_archived(doc.get("metadata")):
+        return
+    live = [sid for sid, gone in _started_successors(registry, started_ids) if not gone]
+    state = (
+        f"cannot apply {proposal.proposal_id}: its successor {successor_id} has "
+        "been archived since an earlier apply wrote it"
+    )
+    withdraw = "reject it to withdraw the correction"
+    if live:
+        state += f", and {_served_state(registry, proposal, live)}"
+        withdraw += (
+            f" and {_archive_advice(live)} directly in the document store "
+            f"({NO_SINGLE_ARCHIVE_COMMAND})"
         )
-        raise _RefusedError(
-            msg,
-            EXIT_VALIDATION,
-            refusal="successor_archived",
-            successor_id=successor_id,
-        )
+    msg = (
+        f"{state}. The proposal stays pending: {withdraw}, or restore "
+        f"{successor_id} and re-run apply to finish it"
+        f"{_leftover_advice(proposal, live)}"
+    )
+    raise _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal="successor_archived",
+        successor_id=successor_id,
+        live_successor_ids=live,
+    )
 
 
 #: Target metadata keys the successor carries over, so the corrected memory
@@ -389,12 +413,13 @@ def _require_applicable(
     successor_id = live[-1] if live else earlier[-1][0]
     check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
     if live:
+        others = [sid for sid in live if sid != successor_id]
         state = (
             f"{_written_and_served(registry, proposal, live)}. The proposal "
             "stays pending: remove the cause and re-run apply to finish the "
-            f"correction, or reject the proposal and {_archive_advice(live)} "
-            "directly in the document store to withdraw it "
-            f"({NO_SINGLE_ARCHIVE_COMMAND})"
+            f"correction{_leftover_advice(proposal, others)}, or reject the "
+            f"proposal and {_archive_advice(live)} directly in the document "
+            f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
         )
     else:
         state = (
@@ -461,14 +486,16 @@ def _require_resumable(
         state += (
             f". The proposal stays pending: {withdraw}, or remove the cause, "
             f"restore {successor_id} and re-run apply to finish it"
+            f"{_leftover_advice(proposal, live)}"
         )
     else:
+        others = [sid for sid in live if sid != successor_id]
         state = (
             f"{_written_and_served(registry, proposal, live)}. The proposal "
             "stays pending: remove the cause and re-run apply to finish the "
-            f"correction, or reject the proposal and {_archive_advice(live)} "
-            "directly in the document store to withdraw it "
-            f"({NO_SINGLE_ARCHIVE_COMMAND})"
+            f"correction{_leftover_advice(proposal, others)}, or reject the "
+            f"proposal and {_archive_advice(live)} directly in the document "
+            f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
         )
     msg = f"cannot finish {proposal.proposal_id}: {check}. {state}"
     raise _RefusedError(
@@ -575,7 +602,7 @@ def _apply_locked(
             # this proposal's own earlier run left; a failed check before an
             # archived successor.
             _require_resumable(registry, proposal, started_ids, *resumed)
-            _refuse_archived(proposal, *resumed)
+            _refuse_archived(registry, proposal, started_ids, *resumed)
             return _record_applied(
                 registry, proposal, reason=reason, successor_id=resumed[0]
             )
@@ -584,7 +611,7 @@ def _apply_locked(
     own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
     if own is not None:
         # An earlier apply wrote it but did not stamp the target.
-        _refuse_archived(proposal, *own)
+        _refuse_archived(registry, proposal, started_ids, *own)
         successor_id = own[0]
     else:
         existing = document_store.get_by_hash(proposal.content_digest)
@@ -769,11 +796,19 @@ def _served_state(
 def _written_and_served(
     registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
 ) -> str:
-    """Which earlier applies wrote the live successors ``live``, and what is served."""
+    """That earlier applies left the live successors ``live``, and what is served.
+
+    :func:`_served_state` names every id in ``live`` once, so this does not.
+    """
     who = "An earlier apply" if len(live) == 1 else "Earlier applies"
-    return (
-        f"{who} wrote {', '.join(live)}, and {_served_state(registry, proposal, live)}"
-    )
+    return f"{who} {_left_live(live)}, and {_served_state(registry, proposal, live)}"
+
+
+def _left_live(live: list[str]) -> str:
+    """``left a live successor`` or ``left N live successors``."""
+    if len(live) == 1:
+        return "left a live successor"
+    return f"left {len(live)} live successors"
 
 
 def _archive_advice(live: list[str]) -> str:
@@ -781,6 +816,20 @@ def _archive_advice(live: list[str]) -> str:
     if len(live) == 1:
         return f"archive {live[0]}"
     return f"archive each of {', '.join(live)}"
+
+
+def _leftover_advice(proposal: CorrectionProposal, others: list[str]) -> str:
+    """The archive a finished apply still needs: ``others`` stay served beside it.
+
+    Finishing stamps the target superseded by one successor; any other live
+    successor an earlier apply left is served beside that superseded target.
+    """
+    if not others:
+        return ""
+    return (
+        f", then {_archive_advice(others)} directly in the document store, "
+        f"which finishing leaves served beside the superseded {proposal.target_id}"
+    )
 
 
 def _store_read_errors() -> tuple[type[BaseException], ...]:
@@ -807,9 +856,10 @@ def _describe_store_error(exc: BaseException) -> str:
 def _live_successor_warning(
     registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
 ) -> str:
-    pronoun = "it" if len(live) == 1 else "them"
+    who = "an earlier apply" if len(live) == 1 else "earlier applies"
+    pronoun = "it" if len(live) == 1 else "each of them"
     return (
-        f"an earlier apply of {proposal.proposal_id} wrote {', '.join(live)}, and "
+        f"{who} of {proposal.proposal_id} {_left_live(live)}, and "
         f"{_served_state(registry, proposal, live)}. The reject does not withdraw "
         f"that: archive {pronoun} directly in the document store "
         f"({NO_SINGLE_ARCHIVE_COMMAND})"

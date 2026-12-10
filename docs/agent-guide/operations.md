@@ -3048,7 +3048,7 @@ can come after this run's own writes. Wherever a successor already exists,
 | 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, and no earlier apply of it left a document; nothing was written. |
 | 2 | a `propose_correction` reason, plus `target_id`, `successor_id`, `successor_archived` and `live_successor_ids` | A check now fails and an earlier, interrupted apply left `successor_id`: either a resume (it wrote and stamped the target) or an apply after one that wrote but did not stamp, or whose stamp an archive of the target replaced. `live_successor_ids` lists every successor earlier applies left that is not archived, oldest first; all of them stay served. See [Recovering a refused resume](#recovering-a-refused-resume). |
 | 2 | `content_exists` | Another document already holds the corrected text; `existing_id` names it. |
-| 2 | `successor_archived` | This proposal's own earlier successor was archived and every re-run check passes; `successor_id` names it. |
+| 2 | `successor_archived`, plus `successor_id` and `live_successor_ids` | Every re-run check passes, but the successor `apply` would finish with (on a resume, the one the target is stamped superseded by; otherwise this proposal's newest own successor) has been archived; `successor_id` names it. `live_successor_ids` lists every other successor earlier applies left that is not archived, oldest first; each is served beside the target. Reject and archive every id in `live_successor_ids`, or restore `successor_id`, re-run `apply` and then archive them. |
 | 3 | absent | A policy rejected the apply intent, the corrected memory or the verdict. A rejected verdict carries `successor_id`: the successor was written and the target stamped. |
 | 4 | absent | The proposal is already applied or rejected; `proposal_status` says which. |
 | 4 | absent | The executor answered a write as a duplicate. There is no `proposal_status`; a duplicate verdict carries `successor_id`. |
@@ -3076,7 +3076,10 @@ and says how: in the target's place for the one the target is stamped
 superseded by, beside the target for any other, or alone if the target has
 been archived since. Either finish the correction or withdraw it:
 
-- To finish it, remove the cause the message names and run `apply` again.
+- To finish it, remove the cause the message names and run `apply` again,
+  then archive every other id in `live_successor_ids` directly in the document
+  store: finishing stamps the target superseded by one successor and leaves
+  the others served beside it. The message names them.
 - To withdraw it, run `reject`, then archive every id in `live_successor_ids`
   directly in the document store: no governed command archives a single
   document today, and `reject` names them in its `warning`. Archiving only
@@ -3089,7 +3092,7 @@ With `successor_archived: true` the successor is not served: the target is
 served again, unless the refusal is `target_archived`, when neither is. Reject the
 proposal to withdraw the correction, archiving any id still in
 `live_successor_ids`, or remove the cause, restore the successor and run `apply`
-again to finish it. A failing check is reported before an
+again to finish it, then archive any id in `live_successor_ids`. A failing check is reported before an
 archived successor, so `successor_archived` as the `refusal` means every check
 passed.
 

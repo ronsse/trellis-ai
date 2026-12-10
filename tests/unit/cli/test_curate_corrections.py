@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import types
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -548,8 +549,8 @@ class TestOwnershipComesFromTheEventLog:
         assert body["successor_archived"] is False
         for message in (body["message"], plain(text.output)):
             assert "nothing was written" not in message
-            assert f"An earlier apply wrote {successor}" in message
-            assert f"{TARGET} is archived" in message
+            assert "An earlier apply left a live successor, and" in message
+            assert f"{TARGET} is archived, so {successor} is served" in message
             assert NO_SINGLE_ARCHIVE_COMMAND in message
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
@@ -608,12 +609,14 @@ class TestOwnershipComesFromTheEventLog:
         assert body["live_successor_ids"] == [successor]
         for message in (body["message"], plain(text.output)):
             assert "nothing was written" not in message
-            assert f"An earlier apply wrote {successor}" in message
             assert (
+                "An earlier apply left a live successor, and "
                 f"{TARGET} is stamped superseded by {successor}, which is served "
                 "in its place."
             ) in message
             assert f"reject the proposal and archive {successor} directly" in message
+            # Nothing else is live, so finishing needs no further archive.
+            assert "which finishing leaves served" not in message
 
     def test_a_failing_check_is_named_before_an_archived_successor(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -674,12 +677,18 @@ class TestOwnershipComesFromTheEventLog:
         assert body["successor_archived"] is False
         for message in (body["message"], plain(text.output)):
             assert f"cannot finish {pid}" in message
-            assert f"Earlier applies wrote {successor}, doc-other" in message
             assert (
+                "Earlier applies left 2 live successors, and "
                 f"{TARGET} is stamped superseded by {successor}, which is served "
                 "in its place, and doc-other is served beside it."
             ) in message
             assert f"archive each of {successor}, doc-other directly" in message
+            assert message.count("doc-other") == 3
+            assert (
+                "re-run apply to finish the correction, then archive doc-other "
+                "directly in the document store, which finishing leaves served "
+                f"beside the superseded {TARGET}, or reject"
+            ) in message
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
 
@@ -712,6 +721,81 @@ class TestOwnershipComesFromTheEventLog:
             assert "has been archived since" in message
             assert f"doc-other is served beside {TARGET}" in message
             assert "archive doc-other directly in the document store" in message
+            assert (
+                f"restore {successor} and re-run apply to finish it, then archive "
+                "doc-other directly in the document store, which finishing leaves "
+                f"served beside the superseded {TARGET}"
+            ) in message
+
+    def test_an_archived_stamped_successor_names_a_live_older_one(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Resume: every check passes, the stamped successor is archived, and
+        another earlier apply's successor is still served beside the target."""
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-other")
+        docs.put("doc-other", X_TEXT, {})
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            successor,
+            X_TEXT,
+            {**docs.get(successor)["metadata"], LIFECYCLE_KEY: archived},
+        )
+        assert declared_successor(docs.get(TARGET)["metadata"]) == successor
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "successor_archived"
+        assert body["successor_id"] == successor
+        assert body["live_successor_ids"] == ["doc-other"]
+        for message in (body["message"], plain(text.output)):
+            assert f"its successor {successor} has been archived since" in message
+            assert f"doc-other is served beside {TARGET}" in message
+            assert (
+                "reject it to withdraw the correction and archive doc-other "
+                f"directly in the document store ({NO_SINGLE_ARCHIVE_COMMAND})"
+            ) in message
+            assert (
+                f"restore {successor} and re-run apply to finish it, then archive "
+                "doc-other directly in the document store, which finishing leaves "
+                f"served beside the superseded {TARGET}"
+            ) in message
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
+    def test_an_archived_unstamped_successor_names_a_live_older_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        """First apply: the newest own successor is archived, an older one is
+        live and served beside the unstamped target."""
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        for successor, metadata in (
+            ("doc-old-live", {}),
+            ("doc-new-archived", {LIFECYCLE_KEY: archived}),
+        ):
+            corrections_mod._record_apply_started(registry, proposal, successor)
+            docs.put(successor, X_TEXT, metadata)
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "successor_archived"
+        assert body["successor_id"] == "doc-new-archived"
+        assert body["live_successor_ids"] == ["doc-old-live"]
+        for message in (body["message"], plain(text.output)):
+            assert "its successor doc-new-archived has been archived" in message
+            assert f"doc-old-live is served beside {TARGET}" in message
+            assert "and archive doc-old-live directly in the document" in message
+            assert "then archive doc-old-live directly" in message
+        assert declared_successor(docs.get(TARGET)["metadata"]) is None
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
 
     def test_an_intent_with_no_document_starts_afresh(
         self, registry: StoreRegistry
@@ -819,8 +903,13 @@ class TestARejectAfterAStartedApply:
         assert result.exit_code == EXIT_OK, result.output
         body = json.loads(result.output)
         assert body["live_successor_ids"] == ["doc-first", "doc-second"]
-        assert "doc-first, doc-second are served beside" in body["warning"]
-        assert "archive them directly in the document store" in body["warning"]
+        assert "earlier applies of " in body["warning"]
+        assert (
+            " left 2 live successors, and doc-first, doc-second are served beside"
+            in body["warning"]
+        )
+        assert body["warning"].count("doc-first") == 1
+        assert "archive each of them directly in the document store" in body["warning"]
 
     def test_an_archived_target_is_not_called_servable_beside(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -893,6 +982,48 @@ class TestARejectAfterAStartedApply:
         # ``show`` reads only the event log, so the broken read does not matter.
         assert _status(pid) == "pending"
 
+    def test_a_loaded_driver_error_is_a_refusal_without_its_text(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``psycopg.Error`` is refused like the others, naming only its class.
+
+        A stand-in module takes the driver's place in ``sys.modules``; its
+        error carries an obviously fake DSN that must not reach the output.
+        """
+        fake_driver = types.ModuleType("psycopg")
+
+        class Error(Exception):
+            pass
+
+        class OperationalError(Error):
+            pass
+
+        fake_driver.Error = Error  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "psycopg", fake_driver)
+        # Built at runtime so the source holds no URI with credentials.
+        scheme = "postgresql"
+        fake_dsn = f"{scheme}://fake-user:not-a-real-pw@db.invalid"
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-first")
+        docs = registry.knowledge.document_store
+        docs.put("doc-first", X_TEXT, {})
+
+        def boom(doc_id: str) -> Any:
+            msg = f"connection to {fake_dsn} failed"
+            raise OperationalError(msg)
+
+        monkeypatch.setattr(docs, "get", boom)
+        text, js = _both("reject", pid, "--reason", "wrong")
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        body = json.loads(js.output)
+        assert body["refusal"] == "successor_read_failed"
+        for output in (js.output, plain(text.output)):
+            assert "OperationalError" in output
+            assert "not-a-real-pw" not in output
+            assert "db.invalid" not in output
+        assert _status(pid) == "pending"
+
 
 def _write_without_stamping(
     monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry
@@ -935,8 +1066,10 @@ class TestAnApplyAfterAnInterruptedOne:
         assert body["live_successor_ids"] == [successor]
         for message in (body["message"], plain(text.output)):
             assert "nothing was written" not in message
-            assert f"An earlier apply wrote {successor}" in message
-            assert f"{successor} is served beside {TARGET}" in message
+            assert (
+                f"An earlier apply left a live successor, and {successor} is "
+                f"served beside {TARGET}"
+            ) in message
             assert NO_SINGLE_ARCHIVE_COMMAND in message
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
@@ -987,8 +1120,15 @@ class TestAnApplyAfterAnInterruptedOne:
         # Every live successor, so archiving them all withdraws the correction.
         assert body["live_successor_ids"] == ["doc-old-live", "doc-newer-live"]
         for message in (body["message"], plain(text.output)):
-            assert "Earlier applies wrote doc-old-live, doc-newer-live" in message
-            assert f"doc-old-live, doc-newer-live are served beside {TARGET}" in message
+            assert (
+                "Earlier applies left 2 live successors, and doc-old-live, "
+                f"doc-newer-live are served beside {TARGET}"
+            ) in message
+            assert (
+                "re-run apply to finish the correction, then archive doc-old-live "
+                "directly in the document store, which finishing leaves served "
+                f"beside the superseded {TARGET}"
+            ) in message
             assert "archive each of doc-old-live, doc-newer-live directly" in message
             assert "doc-newest-archived" not in message
 
