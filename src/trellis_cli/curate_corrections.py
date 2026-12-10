@@ -30,15 +30,18 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   (a resume, or one whose successor was never stamped or lost its stamp)
   names the target, since the earlier run's writes stay, every successor an
   earlier apply left that is not archived (``live_successor_ids``), and the
-  own successor finishing would stamp (``successor_id``), or ``null`` when
-  there is none and finishing would write a new one.
+  own successor finishing would stamp (``successor_id``). That is ``null``
+  when no successor is own, and finishing writes a new one unless a successor
+  still holds the corrected text (``content_exists``), or when the target is
+  missing, so ownership cannot be judged until it is restored. A finishing
+  apply lists the live successors too and warns about any it left served.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it. A store
   error while reading those successors is a ``successor_read_failed``
   refusal (``EXIT_STORE``, or the code a ``TrellisError`` maps to) and the
   proposal stays pending; only an ``EXIT_STORE`` one is advised to re-run
-  once the store answers.
+  once the store answers, and an ``EXIT_INTERNAL`` one is reported as a bug.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 ``--format``.
@@ -94,6 +97,7 @@ from trellis.stores.registry import StoreRegistry
 from trellis_cli.config import get_data_dir
 from trellis_cli.exit_codes import (
     EXIT_IDEMPOTENCY,
+    EXIT_INTERNAL,
     EXIT_OK,
     EXIT_POLICY,
     EXIT_STORE,
@@ -404,11 +408,16 @@ def _require_applicable(
     archive replaces it). Then the refusal cannot say nothing was written: it
     names every live successor (``live_successor_ids``) and says what is
     served. ``successor_id`` is the own successor a finishing apply would
-    stamp (:func:`_own_successor`), or ``None`` when there is none: finishing
-    then writes a new successor. A successor whose text or label was changed
-    since is not own, so finishing leaves it served; the advice names every
-    live successor but a non-null ``successor_id`` to archive after
-    finishing, and says to restore a successor only when it is the own one.
+    stamp (:func:`_own_successor`), or ``None`` for one of two causes. There
+    is no own successor: finishing then writes a new one, unless an earlier
+    successor still holds the corrected text (``content_exists``). Or the
+    target is missing, so ownership, which compares labels with the
+    target's, cannot be judged: the advice then says only to restore the
+    target and re-run apply, which names any successor left served. A
+    successor whose text or label was changed since is not own, so finishing
+    leaves it served; the advice names every live successor but a non-null
+    ``successor_id`` to archive after finishing, and says to restore a
+    successor only when it is the own one.
     """
     refusal, target = _check(registry, proposal)
     if refusal is None and target is not None:
@@ -431,23 +440,40 @@ def _require_applicable(
         else None
     )
     # The own successor finishing would stamp (restored first if archived), or
-    # None: with no own successor, finishing writes a new one.
+    # None: no own successor, or no target to judge ownership against.
     successor_id = own[0] if own is not None else None
     check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
-    if successor_id is None:
-        finish = "remove the cause and re-run apply, which writes a new successor,"
+    note = ""
+    if stored_target is None:
+        # Which successor finishing reuses depends on the restored target's
+        # label, so the finish route claims nothing and archives nothing.
+        finish = f"restore {proposal.target_id} and re-run apply"
+        note = (
+            " (which successor finishing uses can be told only once the target "
+            "is back, and apply will name any others to archive then)"
+        )
+    elif successor_id is None:
+        finish = "remove the cause and re-run apply"
+        note = (
+            " (it writes a new successor unless one of these still holds the "
+            "corrected text, which it then reports as content_exists)"
+        )
     elif successor_id in live:
         finish = "remove the cause and re-run apply"
     else:
         finish = f"remove the cause, restore {successor_id} and re-run apply"
     if live:
         # Every live successor but the one finishing stamps stays served
-        # unless archived too.
-        others = [sid for sid in live if sid != successor_id]
+        # unless archived too; with no target, apply names them once it is back.
+        others = (
+            [sid for sid in live if sid != successor_id]
+            if stored_target is not None
+            else []
+        )
         state = (
             f"{_written_and_served(registry, proposal, live)}. The proposal "
-            f"stays pending: {finish} to finish the "
-            f"correction{_leftover_advice(proposal, others)}, or reject the "
+            f"stays pending: {finish} to finish the correction{note}"
+            f"{_leftover_advice(proposal, others)}, or reject the "
             f"proposal and {_archive_advice(live)} directly in the document "
             f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
         )
@@ -464,7 +490,7 @@ def _require_applicable(
         )
         state = (
             f"{wrote}. The proposal stays pending: reject it to withdraw the "
-            f"correction, or {finish} to finish it"
+            f"correction, or {finish} to finish it{note}"
         )
     msg = f"cannot apply {proposal.proposal_id}: {check}. {state}"
     raise _RefusedError(
@@ -567,10 +593,19 @@ def _record_apply_started(
 def _record_applied(
     registry: StoreRegistry,
     proposal: CorrectionProposal,
+    started_ids: list[str],
     *,
     reason: str,
     successor_id: str,
 ) -> dict[str, Any]:
+    """Record the verdict; name any other live successor finishing left served.
+
+    Read before the verdict, so a failed read leaves the proposal pending.
+    """
+    # A fresh write declared its id after ``started_ids`` was read.
+    ids = started_ids if successor_id in started_ids else [*started_ids, successor_id]
+    live = [sid for sid, gone in _started_successors(registry, ids) if not gone]
+    others = [sid for sid in live if sid != successor_id]
     _require_success(
         _resolve(
             registry,
@@ -586,12 +621,22 @@ def _record_applied(
         ),
         successor_id=successor_id,
     )
-    return {
+    written: dict[str, Any] = {
         "proposal_id": proposal.proposal_id,
         "target_id": proposal.target_id,
         "successor_id": successor_id,
         "proposal_status": "applied",
+        "live_successor_ids": live,
     }
+    if others:
+        verb = "is" if len(others) == 1 else "are"
+        written["warning"] = (
+            f"earlier applies also left {', '.join(others)}, which {verb} served "
+            f"beside the superseded {proposal.target_id}: "
+            f"{_archive_advice(others)} directly in the document store "
+            f"({NO_SINGLE_ARCHIVE_COMMAND})"
+        )
+    return written
 
 
 def apply_correction(
@@ -642,7 +687,7 @@ def _apply_locked(
             _require_resumable(registry, proposal, started_ids, *resumed)
             _refuse_archived(registry, proposal, started_ids, *resumed)
             return _record_applied(
-                registry, proposal, reason=reason, successor_id=resumed[0]
+                registry, proposal, started_ids, reason=reason, successor_id=resumed[0]
             )
     target = _require_applicable(registry, proposal, started_ids)
 
@@ -718,7 +763,9 @@ def _apply_locked(
             f"superseded: {error}; the proposal stays pending"
         )
         raise _RefusedError(msg, EXIT_STORE, successor_id=successor_id)
-    return _record_applied(registry, proposal, reason=reason, successor_id=successor_id)
+    return _record_applied(
+        registry, proposal, started_ids, reason=reason, successor_id=successor_id
+    )
 
 
 def reject_correction(
@@ -760,15 +807,14 @@ def _reject_locked(
         # error is a store failure.
         code = exit_code_for(exc) if isinstance(exc, TrellisError) else EXIT_STORE
         # Only a store failure clears by waiting; a refused read needs its
-        # cause fixed first.
-        retry = (
-            "Re-run reject once the store answers"
-            if code == EXIT_STORE
-            else (
-                f"The read was refused ({type(exc).__name__}): fix the cause and "
-                "re-run reject"
-            )
-        )
+        # cause fixed first; an untyped TrellisError is a bug. The message
+        # already names the class once.
+        if code == EXIT_STORE:
+            retry = "Re-run reject once the store answers"
+        elif code == EXIT_INTERNAL:
+            retry = "That error is unexpected: file a bug naming its class"
+        else:
+            retry = "The read was refused: fix the cause and re-run reject"
         msg = (
             f"cannot reject {proposal_id}: reading the successors an earlier "
             f"apply may have written failed ({_describe_store_error(exc)}); "
@@ -996,17 +1042,16 @@ def apply_command(
     except _RefusedError as exc:
         _refused_output(output_format, exc)
         return
-    _finish(
-        output_format,
-        code=EXIT_OK,
-        payload=written,
-        text=[
-            (
-                f"Applied {escape(proposal_id)}: {escape(written['successor_id'])} "
-                f"supersedes {escape(written['target_id'])}."
-            )
-        ],
-    )
+    text = [
+        (
+            f"Applied {escape(proposal_id)}: {escape(written['successor_id'])} "
+            f"supersedes {escape(written['target_id'])}."
+        )
+    ]
+    warning = written.get("warning")
+    if warning:
+        text.append(f"[yellow]Warning: {escape(warning)}.[/yellow]")
+    _finish(output_format, code=EXIT_OK, payload=written, text=text)
 
 
 @corrections_app.command("reject")
