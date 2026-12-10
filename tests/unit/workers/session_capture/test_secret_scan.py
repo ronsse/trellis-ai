@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import random
 import string
+import time
 
 import pytest
 
@@ -349,3 +350,107 @@ def test_widening_leaves_the_entropy_class_alone() -> None:
     # and one it let through is still let through by it.
     assert secret_scan._has_high_entropy_token("DB_PASSWORD=Winter2024")
     assert not secret_scan._has_high_entropy_token(f"GITHUB_TOKEN: {_FAKE_VALUE}")
+
+
+# -- key_value_secret: scan time and false positives (#1351 review) ---------
+
+#: A seeded random value, so it is fixed across runs and never a real secret.
+_RNG = random.Random(1351)  # noqa: S311 - a fixed test value
+_ALNUM = string.ascii_letters + string.digits
+_RANDOM_32 = "".join(_RNG.choice(_ALNUM) for _ in range(32))
+_RANDOM_14 = "".join(_RNG.choice(_ALNUM) for _ in range(14))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ("snake_case_identifier_" * 10_000)[:200_000],
+        "a_" * 16_000,
+        "a-" * 16_000,
+        "API_" * 50_000,
+    ],
+    ids=["snake_case_200k", "a_underscore_32k", "a_hyphen_32k", "API_200k"],
+)
+def test_scan_time_is_linear_on_long_unspaced_lines(text: str) -> None:
+    # A repeated group in front of the keyword backtracked quadratically: the
+    # 200k line took minutes. ``propose_correction`` scans its input uncapped.
+    started = time.perf_counter()
+    secret_scan.scan(text)
+    assert time.perf_counter() - started < 2.0
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Markdown code spans.
+        "Set `MY_SERVICE_API_KEY=${MY_SERVICE_API_KEY}` in compose.",
+        "use `GITHUB_TOKEN: provided` here",
+        "(`DB_PASSWORD=${DB_PASSWORD}`)",
+        # Python code.
+        'db_password = os.environ["DB_PASSWORD"]',
+        "github_token = settings.GITHUB_TOKEN",
+        "self.github_token = config.github_token",
+        "tokenizer.pad_token = tokenizer.eos_token",
+        'access_token = response.json()["access_token"]',
+        "bearer_token = request.headers.get('Authorization')",
+        'UNKNOWN_TOKEN = re.compile(r"...")',
+        # Type annotations.
+        "def f(self, refresh_token: Optional[str]):",
+        "access_token: typing.Optional[str]",
+        # CI and shell.
+        "GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}",
+        'MY_TOKEN="${MY_TOKEN:-default}"',
+        'SERVICE_TOKEN="${SERVICE_TOKEN:-$(cat /path/to/file)}"',
+        "DB_PASSWORD=$DB_PASSWORD_FROM_VAULT",
+        "DB_PASSWORD=$db_password_from_vault",
+        # Config numbers.
+        "input_cost_per_token: 1.3e-7",
+        "output_cost_per_token: 0.000015",
+        # Placeholders.
+        '"api_key": "[REDACTED]"',
+        '"api_key": "<redacted>"',
+        '"password": "********"',
+        "OPENAI_API_KEY=<your-key>",
+        "OPENAI_API_KEY=sk-...",
+        '"api_key": "test-api-key"',
+        # Tokenizer and pagination.
+        '"eos_token": "<|endoftext|>"',
+        '"mask_token": "<mask>"',
+        "next_token: 1733812345",
+        "sync_token: 2026-12-10",
+        "continuation_token: 1a2b3c4d",
+        # A number or date under a name with no cursor prefix.
+        '"session_token": 1733812345',
+        "rotated_token: 2026-12-10",
+        # A CamelCase name is not matched (stated limit).
+        f"githubToken: {_FAKE_VALUE}",
+    ],
+)
+def test_code_templates_placeholders_and_numbers_are_not_values(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"api_key: {_RANDOM_32}",
+        f'"api_key": "{_RANDOM_32}"',
+        f"{{'api_key': '{_RANDOM_32}'}}",
+        f"DB_PASSWORD={_RANDOM_14}",
+        f'DB_PASSWORD="{_RANDOM_14}"',
+        f"DB_PASSWORD: {_RANDOM_14}",
+        f"GITHUB_TOKEN: {_RANDOM_14}",
+        # A code span still yields its value once the backtick is trimmed.
+        f"set `GITHUB_TOKEN={_RANDOM_14}` first",
+        f"set `GITHUB_TOKEN: {_RANDOM_14}`",
+        # A value that starts with ``$`` but is not a one-case name.
+        "DB_PASSWORD=$" + "Xk9" + "pQ2" + "mLw",
+        # Password symbols are part of a value.
+        "DB_PASSWORD=" + "Xk9!" + "pQ2@" + "mLw",
+        # ``token`` under a prefix that is not a cursor name.
+        f"refresh_token: {_RANDOM_14}",
+        f"access_token: {_RANDOM_14}",
+    ],
+)
+def test_random_values_are_still_caught(line: str) -> None:
+    assert _KV in secret_scan.scan(line), line

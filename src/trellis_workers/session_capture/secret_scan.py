@@ -14,8 +14,10 @@ The regex classes are the ones named in the #255 implementation guide:
 
 * ``key_value_secret`` — ``api_key=...`` / ``password: ...`` style pairs,
   and (#1329) a prefixed name (``MY_SERVICE_API_KEY=...``) or a quoted one
-  (``"api_key": "..."``). The two added shapes exempt a value built of words
+  (``"api_key": "..."``). The two added shapes take only a credential-shaped
+  value: not code, a template, a placeholder, a reference, a number or words
   (see :func:`_has_widened_key_value`); the original shapes exempt nothing.
+  A CamelCase name (``githubToken: ...``) is not matched.
 * ``bearer_token`` — ``Authorization: Bearer <token>`` headers.
 * ``op_ref`` — secrets-manager URI references (the ``op`` URI scheme).
 * ``pem_private_key`` — ``-----BEGIN ... PRIVATE KEY-----`` blocks.
@@ -48,7 +50,8 @@ scope. A ``NAME=value`` token is never exempt when the text before its last
 ``salt`` or ``signing``, because this heuristic is the only check a line such
 as ``PGPASSWORD=...``, ``JWT_SIGNING=...`` or a word-built
 ``DB_PASSWORD=Winter2024`` gets: ``key_value_secret`` matches a prefixed name
-only when the keyword ends it and the value is not built of words. The match
+only when the keyword ends it and the value is credential-shaped and not built
+of words. The match
 is a substring, so an ordinary setting whose name contains one of those words
 stays blocked when it is long enough.
 
@@ -113,24 +116,62 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
 #: a ``-`` prefix such as ``db-password`` already matched the original
 #: pattern, since ``-`` ends a word) and a quoted name (``"api_key": "..."``,
 #: the JSON and dict form). A plain ``api_key: value`` already matched. The
-#: keyword must end the name, and the prefix must end at ``_`` or ``-``, so
-#: ``api_keys``, ``api_key_id`` and ``monkey`` do not match. This pattern also
-#: matches every original shape; :func:`scan` only consults it when the
-#: original pattern did not match, so those keep their unexempted verdict.
+#: keyword must end the name, so ``api_keys``, ``api_key_id`` and ``monkey``
+#: do not match. The lookbehind alone admits a prefix: ``_`` and ``-`` are not
+#: in ``[A-Za-z0-9]``, so the keyword may start right after either. A CamelCase
+#: name (``githubToken: ...``) is not matched. This pattern also matches every
+#: original shape; :func:`scan` only consults it when the original pattern did
+#: not match, so those keep their unexempted verdict.
+#:
+#: No repeated group may sit in front of the keyword: an earlier
+#: ``(?:[A-Za-z0-9]+[_-])*`` prefix backtracked quadratically, so one long
+#: line of ``snake_case_`` text took minutes to scan.
 _KEY_VALUE_WIDENED_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*"
-    rf"(?:{_KEY_VALUE_KEYWORDS})\b['\"]?\s*[:=]\s*['\"]?"
+    r"(?i)(?<![A-Za-z0-9])"
+    rf"(?P<keyword>{_KEY_VALUE_KEYWORDS})\b['\"]?\s*[:=]\s*['\"]?"
     r"(?P<value>[^\s'\"]{6,})"
 )
 
-#: Punctuation a value picks up from the sentence or structure around it.
-_VALUE_TRIM = ".,;:)]}>"
+#: Punctuation a value picks up from the sentence or structure around it,
+#: including the backtick that closes a Markdown code span.
+_VALUE_TRIM = ".,;:)]}>`"
 
-#: A reference to a value held elsewhere, not the value itself:
-#: ``$NAME``, ``${NAME}``, ``%NAME%``.
+#: The shape a credential value has: the entropy heuristic's token alphabet,
+#: plus ``$`` and the symbols a password adds (``!@#%^&~``). Code and template
+#: punctuation is left out (``.`` ``(`` ``[`` ``{`` ``<`` ``*`` ``|`` ``:``
+#: and the backtick), so an attribute access (``settings.GITHUB_TOKEN``), a
+#: call, a subscript, a type annotation, a ``${{ ... }}`` or ``${NAME:-x}``
+#: template, a ``<placeholder>`` or ``[REDACTED]`` and a ``****`` mask are not
+#: values. A secret that holds one of those characters (a JWT) is left to the
+#: entropy heuristic and ``bearer_token``.
+_VALUE_SHAPE_RE = re.compile(r"[A-Za-z0-9+/=_\-$!@#%^&~]{6,}")
+
+#: A value with no letter: a number, a timestamp, a date, a version. Digits
+#: never reach the entropy threshold (log2(10) < 4.0 bits/char), so the
+#: entropy heuristic treats them as not credentials too.
+_NO_LETTER_RE = re.compile(r"[^A-Za-z]+")
+
+#: A reference to a value held elsewhere, not the value itself: ``${NAME}``
+#: with its braces paired, ``$NAME`` in one case (``$DB_PASSWORD``,
+#: ``$db_password``), ``%NAME%``. A mixed-case ``$Xk9pQ2mLw`` is a value that
+#: starts with ``$``, not a reference.
 _VALUE_REFERENCE_RE = re.compile(
-    r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%"
+    r"\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+    r"|\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*)"
+    r"|%[A-Za-z_][A-Za-z0-9_]*%"
 )
+
+#: Name prefixes under which ``token`` is a text token or a page cursor, not
+#: a credential: ``next_token``, ``continuation_token``, ``eos_token``,
+#: ``pad_token``, ``cost_per_token``. Checked only for the keyword ``token``.
+_NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:next|prev|previous|page|continuation|cursor|sync|"
+    r"resume|eos|bos|pad|mask|unk|sep|cls|per)[_-]$"
+)
+
+#: A run of letters long enough to be a word, for a value: four letters, one
+#: fewer than :data:`_REAL_WORD_RE`, so ``test-api-key`` reads as words.
+_VALUE_WORD_RE = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}|[A-Z]{4,}")
 
 #: Token shape fed to the entropy heuristic (base64 / hex / url-safe).
 _TOKEN_RE = re.compile(rf"[A-Za-z0-9+/=_\-]{{{_ENTROPY_MIN_LEN},}}")
@@ -165,7 +206,7 @@ _CREDENTIAL_NAME_RE = re.compile(
 )
 
 
-def _is_built_of_words(token: str) -> bool:
+def _is_built_of_words(token: str, real_word: re.Pattern[str] = _REAL_WORD_RE) -> bool:
     """``True`` iff every separator-delimited part of *token* is word-shaped."""
     # The last ``=``: ``--from-literal=DB_PASSWORD=value`` names a credential.
     name, assigned, _value = token.rpartition("=")
@@ -176,25 +217,44 @@ def _is_built_of_words(token: str) -> bool:
         _WORD_PART_RE.fullmatch(part) or _ULID_RE.fullmatch(part) for part in parts
     ):
         return False
-    return any(_ULID_RE.fullmatch(part) or _REAL_WORD_RE.search(part) for part in parts)
+    return any(_ULID_RE.fullmatch(part) or real_word.search(part) for part in parts)
 
 
 def _has_widened_key_value(text: str) -> bool:
-    """``True`` iff a #1329 shape assigns a value that is not built of words.
+    """``True`` iff a #1329 shape assigns a value that looks like a credential.
 
-    The exemption is the one the entropy class has (:func:`_is_built_of_words`),
-    applied to the value alone, so ``MY_SERVICE_API_KEY: required`` or
-    ``"password": "placeholder"`` in prose is not a hit. It only narrows what
-    these shapes add: before #1329 such a line reached the entropy heuristic
-    alone, and that heuristic still sees it and still refuses its exemption to
-    a credential-named ``NAME=value`` token.
+    A value (trailing punctuation and a closing backtick trimmed) is a hit only
+    when all of these hold:
+
+    * it is credential-shaped (:data:`_VALUE_SHAPE_RE`, six or more
+      characters), so code, templates, placeholders and masks are not values;
+    * it is not a ``${NAME}`` / ``$NAME`` / ``%NAME%`` reference;
+    * it holds a letter, so a number, a date or a timestamp is not a value;
+    * it is not built of words (:func:`_is_built_of_words`, with a four-letter
+      word, :data:`_VALUE_WORD_RE`), so ``MY_SERVICE_API_KEY: required`` or
+      ``"api_key": "test-api-key"`` in prose is not a hit;
+    * the keyword is not ``token`` under a cursor or tokenizer prefix
+      (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
+
+    These only narrow what these shapes add: before #1329 such a line reached
+    the entropy heuristic alone, and that heuristic still sees it and still
+    refuses its exemption to a credential-named ``NAME=value`` token. A
+    CamelCase name (``githubToken``) is not matched at all.
     """
     for match in _KEY_VALUE_WIDENED_RE.finditer(text):
         value = match.group("value").rstrip(_VALUE_TRIM)
-        if _VALUE_REFERENCE_RE.fullmatch(value):
+        if not _VALUE_SHAPE_RE.fullmatch(value):
             continue
-        if not _is_built_of_words(value):
-            return True
+        if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
+            continue
+        if _is_built_of_words(value, _VALUE_WORD_RE):
+            continue
+        if match.group("keyword").lower() == "token":
+            # A bounded look back, so a long line costs no more than a short one.
+            before = text[max(0, match.start() - 16) : match.start()]
+            if _NON_CREDENTIAL_TOKEN_PREFIX_RE.search(before):
+                continue
+        return True
     return False
 
 
