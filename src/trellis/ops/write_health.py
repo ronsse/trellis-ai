@@ -2270,7 +2270,9 @@ def summarize_backend_health(
     # facts without escalating status: on a fresh install, or on any store
     # that simply has no capture worker pointed at it, a permanent warn is
     # noise — and a health surface that always warns is one nobody reads.
-    if capture.state == "degraded":
+    if capture.judge_outage:
+        reasons.append(f"capture {capture.degraded_reason}")
+    elif capture.state == "degraded":
         reasons.append(
             f"capture sweeps ran but adjudicated no sessions: {capture.degraded_reason}"
         )

@@ -40,6 +40,11 @@ earned from evidence in the log rather than asserted:
 ``degraded``     Sweeps ran inside the window and adjudicated nothing —
                  every session was skipped, sampled out, or lost to an
                  unreachable judge. ``degraded_reason`` names the stage.
+                 Also set when the **most recent** sweep lost every session
+                 it sent to the judge (a judge outage, ``judge_outage``),
+                 even though earlier sweeps in the window judged sessions:
+                 the rate is still reported for the window, but it describes
+                 a pipeline that is not running any more.
 ``measured``     Sweeps ran and adjudicated sessions. The ratio means what
                  it says.
 ===============  ===========================================================
@@ -144,6 +149,11 @@ class CaptureFunnel(TrellisModel):
     sessions_sampled_out: int = 0
     sessions_triggered: int = 0
     sessions_judge_unavailable: int = 0
+    #: ``sessions_judge_unavailable`` by failure reason (``billing``,
+    #: ``auth``, ``rate_limited``, ...). Sweeps that predate the per-reason
+    #: counts add nothing here, so over a mixed window this sums to less than
+    #: ``sessions_judge_unavailable``.
+    sessions_judge_unavailable_by_reason: dict[str, int] = Field(default_factory=dict)
     sessions_judge_malformed: int = 0
     #: Sessions that raised mid-sweep and were left un-watermarked for
     #: retry. Reads 0 for sweeps that predate the counter.
@@ -209,6 +219,14 @@ class CaptureCoverageReport(TrellisModel):
     suppressed_reason: str = ""
     #: Which funnel stage consumed everything, when ``state="degraded"``.
     degraded_reason: str = ""
+    #: The most recent non-dry-run sweep sent at least one session to the
+    #: judge and every one came back judge-unavailable (none judged, none
+    #: malformed). Sets ``state="degraded"``. A partial outage (some judged,
+    #: some unavailable) does not; it is reported in ``notes`` and the funnel.
+    judge_outage: bool = False
+    #: The largest entry of that sweep's per-reason counts (``billing``,
+    #: ``auth``, ...); ``None`` when the sweep predates them or no outage.
+    judge_outage_cause: str | None = None
     #: Most recent sweep in the window, or the most recent one found at all
     #: when the window holds none.
     last_sweep_at: datetime | None = None
@@ -238,6 +256,7 @@ def _funnel_from_events(events: list[Any]) -> tuple[CaptureFunnel, int]:
         "sweeps",
         "sweeps_reporting_label_inheritance",
         "memories_label_inherited_by_level",
+        "sessions_judge_unavailable_by_reason",
     }
     for event in events:
         payload = event.payload or {}
@@ -265,7 +284,104 @@ def _funnel_from_events(events: list[Any]) -> tuple[CaptureFunnel, int]:
                     and not isinstance(count, bool)
                 ):
                     totals[level] = totals.get(level, 0) + count
+        _add_counts(
+            funnel.sessions_judge_unavailable_by_reason,
+            payload.get("sessions_judge_unavailable_by_reason"),
+        )
     return funnel, dry_runs
+
+
+def _add_counts(totals: dict[str, int], counts: object) -> None:
+    """Add a payload's ``{label: int}`` map into ``totals``, skipping junk."""
+    if not isinstance(counts, Mapping):
+        return
+    for label, count in counts.items():
+        if (
+            isinstance(label, str)
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+        ):
+            totals[label] = totals.get(label, 0) + count
+
+
+def _payload_int(payload: Mapping[str, Any], key: str) -> int:
+    value = payload.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return 0
+
+
+def _dominant_cause(payload: Mapping[str, Any]) -> tuple[str, int] | None:
+    """The largest per-reason count in one sweep payload; ties break by name."""
+    counts: dict[str, int] = {}
+    _add_counts(counts, payload.get("sessions_judge_unavailable_by_reason"))
+    counts = {label: n for label, n in counts.items() if n > 0}
+    if not counts:
+        return None
+    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+#: What to check first, per dominant judge failure reason.
+_OUTAGE_HINTS: dict[str, str] = {
+    "billing": "check the judge provider account's credit balance or quota",
+    "auth": "check the judge's API key",
+    "rate_limited": "the provider is rate-limiting the judge",
+    "overloaded": "the provider reported itself overloaded",
+    "bad_request": "the provider rejected the request as malformed",
+    "server_error": "the provider returned server errors",
+    "timeout": "judge calls timed out",
+    "connection": "the judge endpoint could not be reached",
+    "no_client": "no distillation judge is configured",
+    "prompt_too_large": "every prompt exceeded the judge's declared window",
+}
+
+
+def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
+    """``(degraded_reason, cause)`` when the newest live sweep lost every session.
+
+    "Lost every session" means at least one session reached the judge and
+    came back unavailable, and none was judged (``sessions_triggered``) or
+    answered malformed. ``None`` for a partial outage, for a sweep that
+    sent nothing to the judge, and when no live sweep is in ``events``.
+    """
+    live = [e for e in events if not (e.payload or {}).get("dry_run")]
+    if not live:
+        return None
+    newest = max(live, key=lambda e: e.occurred_at)
+    payload = newest.payload or {}
+    unavailable = _payload_int(payload, "sessions_judge_unavailable")
+    if unavailable == 0:
+        return None
+    if _payload_int(payload, "sessions_triggered") or _payload_int(
+        payload, "sessions_judge_malformed"
+    ):
+        return None
+    dominant = _dominant_cause(payload)
+    if dominant is None:
+        cause = None
+        cause_clause = (
+            "cause not recorded (the sweep predates per-reason judge failure counts)"
+        )
+    else:
+        cause, count = dominant
+        hint = _OUTAGE_HINTS.get(cause)
+        cause_clause = f"dominant cause: {cause}, {count} of {unavailable}" + (
+            f" — {hint}" if hint else ""
+        )
+    reason = (
+        f"judge outage: the most recent capture sweep "
+        f"({_as_utc(newest.occurred_at):%Y-%m-%d %H:%M} UTC) sent "
+        f"{unavailable} session(s) to the distillation judge and every call "
+        f"failed, so nothing was judged or captured; {cause_clause}. The "
+        "sessions stay un-watermarked and are retried on the next sweep"
+    )
+    return reason, cause
+
+
+def _as_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
 
 
 def _egress_reason(funnel: CaptureFunnel) -> str | None:
@@ -346,6 +462,68 @@ def _sessions_with_stored_memory(
     return len(session_ids), scan.coverage
 
 
+def _record_judge_outage(
+    report: CaptureCoverageReport, funnel: CaptureFunnel, events: list[Any]
+) -> tuple[str, str | None] | None:
+    """Flag a current judge outage on *report*, or note a partial one.
+
+    A partial outage (the newest sweep judged something) stays a note: those
+    sessions are retried on the next sweep, and a warn for one failed call
+    in forty is one nobody reads twice.
+    """
+    outage = _judge_outage(events)
+    if outage is not None:
+        report.judge_outage = True
+        report.judge_outage_cause = outage[1]
+    elif funnel.sessions_judge_unavailable_by_reason:
+        by_reason = ", ".join(
+            f"{label} {count}"
+            for label, count in sorted(
+                funnel.sessions_judge_unavailable_by_reason.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+        )
+        report.notes.append(
+            f"{funnel.sessions_judge_unavailable} session(s) in the window were "
+            f"left unjudged by a failed judge call ({by_reason}); the most "
+            "recent sweep did not lose every session it sent to the judge, "
+            "so this is not reported as an outage"
+        )
+    return outage
+
+
+def _append_funnel_notes(report: CaptureCoverageReport, funnel: CaptureFunnel) -> None:
+    """Notes for funnel stages that lose or defer sessions without degrading."""
+    if funnel.sessions_judge_malformed > 0:
+        report.notes.append(
+            f"{funnel.sessions_judge_malformed} malformed distillation "
+            "response(s) were judged empty and watermarked; inspect "
+            "distill_response_malformed warnings"
+        )
+    if funnel.sessions_errored > 0:
+        report.notes.append(
+            f"{funnel.sessions_errored} session(s) raised mid-sweep and were "
+            "left un-watermarked for retry; inspect capture_session_failed "
+            "warnings in the capture run log"
+        )
+
+    if funnel.sessions_skipped_egress_withheld > 0:
+        report.notes.append(
+            f"{funnel.sessions_skipped_egress_withheld} session(s) were not "
+            "distilled because they were served a document labelled above "
+            "internal and the session_capture route is not declared local "
+            "(egress_withheld); they stay un-watermarked and are retried"
+        )
+    if funnel.sessions_skipped_egress_unreadable > 0:
+        report.notes.append(
+            f"{funnel.sessions_skipped_egress_unreadable} session(s) were kept "
+            "off the distillation route because a store could not be asked "
+            "whether what they were served may leave the host "
+            "(egress_unreadable); inspect capture_session_egress_unreadable "
+            "warnings in the capture run log"
+        )
+
+
 def summarize_capture_coverage(
     event_log: EventLog,
     *,
@@ -412,47 +590,29 @@ def summarize_capture_coverage(
         return report
 
     funnel, dry_runs = _funnel_from_events(events)
+    outage = _record_judge_outage(report, funnel, events)
     report.funnel = funnel
     report.dry_run_sweeps_excluded = dry_runs
     report.last_sweep_at = max(e.occurred_at for e in events)
     report.eligible_sessions = funnel.sessions_triggered
     report.sessions_with_memory = funnel.sessions_with_memory
-    if funnel.sessions_judge_malformed > 0:
-        report.notes.append(
-            f"{funnel.sessions_judge_malformed} malformed distillation "
-            "response(s) were judged empty and watermarked; inspect "
-            "distill_response_malformed warnings"
-        )
-    if funnel.sessions_errored > 0:
-        report.notes.append(
-            f"{funnel.sessions_errored} session(s) raised mid-sweep and were "
-            "left un-watermarked for retry; inspect capture_session_failed "
-            "warnings in the capture run log"
-        )
-
-    if funnel.sessions_skipped_egress_withheld > 0:
-        report.notes.append(
-            f"{funnel.sessions_skipped_egress_withheld} session(s) were not "
-            "distilled because they were served a document labelled above "
-            "internal and the session_capture route is not declared local "
-            "(egress_withheld); they stay un-watermarked and are retried"
-        )
-    if funnel.sessions_skipped_egress_unreadable > 0:
-        report.notes.append(
-            f"{funnel.sessions_skipped_egress_unreadable} session(s) were kept "
-            "off the distillation route because a store could not be asked "
-            "whether what they were served may leave the host "
-            "(egress_unreadable); inspect capture_session_egress_unreadable "
-            "warnings in the capture run log"
-        )
+    _append_funnel_notes(report, funnel)
 
     if funnel.sessions_triggered == 0:
         report.state = "degraded"
         report.suppressed_reason = SUPPRESSED_DEGRADED
-        report.degraded_reason = _degraded_reason(funnel)
+        report.degraded_reason = (
+            outage[0] if outage is not None else _degraded_reason(funnel)
+        )
         return report
 
-    report.state = "measured"
+    if outage is not None:
+        # Earlier sweeps judged sessions, so the window's rate is real and
+        # still reported, but the pipeline is down now: degraded, not measured.
+        report.state = "degraded"
+        report.degraded_reason = outage[0]
+    else:
+        report.state = "measured"
     if funnel.sessions_triggered < MIN_ELIGIBLE_SESSIONS:
         report.suppressed_reason = SUPPRESSED_THIN_SAMPLE
         report.notes.append(
