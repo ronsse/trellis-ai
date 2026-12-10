@@ -5,6 +5,7 @@
   "calls_reporting_usage": 2,
   "candidates_accepted": 6,
   "candidates_proposed": 8,
+  "case_kind": "full",
   "completion_tokens": 40,
   "context_tokens": 64000,
   "duplicate_rate": 0.25,
@@ -49,6 +50,7 @@
     "secret_scan": 2
   },
   "salient_chars": 8000,
+  "skipped_exceeds_context": 0,
   "timeouts": 0,
   "transcripts": 5
 }
