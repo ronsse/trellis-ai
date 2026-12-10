@@ -520,8 +520,11 @@ class CaptureReport:
     #: ``TRELLIS_CAPTURE_JUDGE_OUTPUT_USD_PER_MTOK``). ``None`` when no usable
     #: prices are configured; ``judge_cost_basis`` is then ``unpriced`` and
     #: ``judge_cost_note`` says why. Reasoning tokens are already inside
-    #: ``judge_output_tokens`` and are not priced again; calls that reported
-    #: no usage add nothing, so the estimate is a floor.
+    #: ``judge_output_tokens`` and are not priced again. Not a floor: calls
+    #: that reported no usage add nothing (pulling it down), but on OpenAI-
+    #: and litellm-routed providers ``prompt_tokens`` includes cached tokens
+    #: billed at a discount, priced here at the full input rate (pushing it
+    #: up). See :mod:`trellis_workers.session_capture.judge_cost`.
     judge_cost_estimate_usd: float | None = None
     #: ``configured_prices`` or ``unpriced``.
     judge_cost_basis: str = "unpriced"

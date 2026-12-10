@@ -16,8 +16,16 @@ Reasoning (thinking) tokens are **not** priced separately: both provider
 adapters report them as an inclusive share of the completion tokens
 (:class:`trellis.llm.types.TokenUsage`), which is what
 ``judge_output_tokens`` sums, so pricing them again would double count.
-Cache read and write tokens are not part of ``judge_input_tokens`` and the
-judge does not request prompt caching, so they are not priced either.
+
+The estimate is neither a floor nor a ceiling. Calls that reported no usage
+add nothing, which pulls it below the real cost. Input tokens are all priced
+at the configured full input rate, which can push it above: the judge does
+not request prompt caching, but OpenAI- and litellm-routed providers cache
+long prompts on their own, and their ``prompt_tokens`` (which is what
+``judge_input_tokens`` sums) *includes* those cached tokens, billed at a
+discount (:class:`trellis.llm.types.TokenUsage`). Anthropic's
+``prompt_tokens`` excludes its cache counters, and the judge requests no
+cache there, so on that route the input sum is the standard-rate share.
 
 A reporting knob, not a write-behaviour one, so it lives with the capture
 worker's other ``TRELLIS_CAPTURE_*`` settings rather than in
@@ -57,7 +65,9 @@ def _read_price(var: str) -> tuple[float | None, str | None]:
         value = float(raw)
     except ValueError:
         return None, f"{var} is not a number"
-    if not math.isfinite(value) or value < 0:
+    # ``copysign`` rejects ``-0`` too, which ``value < 0`` lets through and
+    # which would make a zero-token estimate print as ``-0.0``.
+    if not math.isfinite(value) or math.copysign(1.0, value) < 0:
         return None, f"{var} must be a non-negative number"
     return value, None
 

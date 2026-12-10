@@ -922,3 +922,140 @@ class TestJudgeOutage:
         )
         report = summarize_capture_coverage(event_log, days=7)
         assert report.judge_outage is True  # the real rule says False
+
+
+def _after_a_good_sweep(tmp_path: Path, **newest: Any) -> SQLiteEventLog:
+    """A healthy sweep two days ago, then *newest* an hour ago."""
+    event_log = SQLiteEventLog(tmp_path / "events.db")
+    now = datetime.now(tz=UTC)
+    _emit_sweep_at(
+        event_log,
+        now - timedelta(days=2),
+        sessions_triggered=20,
+        sessions_with_memory=17,
+    )
+    _emit_sweep_at(
+        event_log, now - timedelta(hours=1), **{"sessions_with_memory": 0, **newest}
+    )
+    return event_log
+
+
+class TestJudgeOutageCauses:
+    """Which causes make a sweep an outage (#1355)."""
+
+    @pytest.mark.parametrize("cause", ["timeout", "rate_limited", "connection"])
+    def test_one_transient_failure_is_not_an_outage(
+        self, tmp_path: Path, cause: str
+    ) -> None:
+        """It clears on the next sweep's retry, so a warn for it is noise."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=1,
+            sessions_triggered=0,
+            sessions_judge_unavailable=1,
+            sessions_judge_unavailable_by_reason={cause: 1},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is False
+        assert report.state == "measured"
+        assert any(f"{cause} 1" in note for note in report.notes)
+
+    def test_one_failure_without_a_recorded_cause_is_not_an_outage(
+        self, tmp_path: Path
+    ) -> None:
+        """Only a cause known to persist makes a single failure an outage."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=1,
+            sessions_triggered=0,
+            sessions_judge_unavailable=1,
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is False
+        assert report.state == "measured"
+
+    @pytest.mark.parametrize("cause", ["billing", "auth"])
+    def test_one_persistent_failure_is_an_outage(
+        self, tmp_path: Path, cause: str
+    ) -> None:
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=1,
+            sessions_triggered=0,
+            sessions_judge_unavailable=1,
+            sessions_judge_unavailable_by_reason={cause: 1},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == cause
+        assert report.state == "degraded"
+        assert "every call failed" in report.degraded_reason
+
+    def test_two_transient_failures_are_an_outage(self, tmp_path: Path) -> None:
+        """The single-session exemption is exactly one session wide."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=2,
+            sessions_triggered=0,
+            sessions_judge_unavailable=2,
+            sessions_judge_unavailable_by_reason={"timeout": 2},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == "timeout"
+
+    @pytest.mark.parametrize("cause", ["billing", "auth"])
+    def test_a_partial_persistent_outage_warns_in_that_sweep(
+        self, tmp_path: Path, cause: str
+    ) -> None:
+        """A balance that ran out mid-sweep is reported now, not one sweep late."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=43,
+            sessions_triggered=3,
+            sessions_with_memory=2,
+            sessions_judge_unavailable=40,
+            sessions_judge_unavailable_by_reason={cause: 40},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == cause
+        assert report.state == "degraded"
+        assert "sent 43 session(s)" in report.degraded_reason
+        assert "40 call(s) failed while 3 were answered" in report.degraded_reason
+        assert f"dominant cause: {cause}, 40 of 40" in report.degraded_reason
+        # The window's rate is still real and still reported.
+        assert report.capture_rate == pytest.approx(19 / 23, abs=1e-4)
+
+    def test_a_partial_outage_counts_by_its_dominant_cause(
+        self, tmp_path: Path
+    ) -> None:
+        """One billing failure among many timeouts is a transient sweep."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_triggered=10,
+            sessions_with_memory=5,
+            sessions_judge_unavailable=6,
+            sessions_judge_unavailable_by_reason={"billing": 1, "timeout": 5},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is False
+        assert report.state == "measured"
+
+    def test_malformed_answers_mean_the_judge_answered(self, tmp_path: Path) -> None:
+        """A sweep whose only answers were malformed still reached the judge.
+
+        Triggered is 0 here, so only ``sessions_judge_malformed`` stops the
+        transient failures from reading as a total outage.
+        """
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=5,
+            sessions_triggered=0,
+            sessions_judge_malformed=2,
+            sessions_judge_unavailable=3,
+            sessions_judge_unavailable_by_reason={"timeout": 3},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is False
+        assert report.state == "measured"

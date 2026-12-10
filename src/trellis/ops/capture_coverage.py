@@ -40,9 +40,9 @@ earned from evidence in the log rather than asserted:
 ``degraded``     Sweeps ran inside the window and adjudicated nothing —
                  every session was skipped, sampled out, or lost to an
                  unreachable judge. ``degraded_reason`` names the stage.
-                 Also set when the **most recent** sweep lost every session
-                 it sent to the judge (a judge outage, ``judge_outage``),
-                 even though earlier sweeps in the window judged sessions:
+                 Also set when the **most recent** sweep shows a judge
+                 outage (``judge_outage``; see :func:`_judge_outage`), even
+                 though earlier sweeps in the window judged sessions:
                  the rate is still reported for the window, but it describes
                  a pipeline that is not running any more.
 ``measured``     Sweeps ran and adjudicated sessions. The ratio means what
@@ -219,10 +219,13 @@ class CaptureCoverageReport(TrellisModel):
     suppressed_reason: str = ""
     #: Which funnel stage consumed everything, when ``state="degraded"``.
     degraded_reason: str = ""
-    #: The most recent non-dry-run sweep sent at least one session to the
-    #: judge and every one came back judge-unavailable (none judged, none
-    #: malformed). Sets ``state="degraded"``. A partial outage (some judged,
-    #: some unavailable) does not; it is reported in ``notes`` and the funnel.
+    #: The most recent non-dry-run sweep shows a judge outage: every session
+    #: it sent to the judge came back judge-unavailable (none judged, none
+    #: malformed; for a single session only when the cause is ``billing`` or
+    #: ``auth``), or some were judged but the dominant failure cause is
+    #: ``billing`` or ``auth``, which retrying does not fix. Sets
+    #: ``state="degraded"``. Any other failure does not; it is reported in
+    #: ``notes`` and the funnel.
     judge_outage: bool = False
     #: The largest entry of that sweep's per-reason counts (``billing``,
     #: ``auth``, ...); ``None`` when the sweep predates them or no outage.
@@ -336,13 +339,30 @@ _OUTAGE_HINTS: dict[str, str] = {
 }
 
 
-def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
-    """``(degraded_reason, cause)`` when the newest live sweep lost every session.
+#: Judge failure causes that retrying does not fix: a spent balance or quota,
+#: and a rejected key. Every other cause (a timeout, a rate limit, an
+#: overloaded or unreachable endpoint) can clear by the next sweep.
+_PERSISTENT_CAUSES: frozenset[str] = frozenset({"billing", "auth"})
 
-    "Lost every session" means at least one session reached the judge and
-    came back unavailable, and none was judged (``sessions_triggered``) or
-    answered malformed. ``None`` for a partial outage, for a sweep that
-    sent nothing to the judge, and when no live sweep is in ``events``.
+
+def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
+    """``(degraded_reason, cause)`` when the newest live sweep shows a judge outage.
+
+    Two shapes count, both read from the newest live sweep alone:
+
+    * **Total**: at least one session reached the judge and came back
+      unavailable, and none was judged (``sessions_triggered``) or answered
+      malformed. When exactly one session reached the judge, it counts only
+      when its cause is persistent (``billing`` / ``auth``): a single timeout
+      clears on the next sweep's retry, and the failed session stays
+      un-watermarked, so a cause that does persist meets a second session
+      as soon as one more arrives.
+    * **Partial**: some sessions were judged, but the dominant failure cause
+      is persistent. Neither fixes itself, so waiting a sweep for the total
+      outage only reports it late.
+
+    ``None`` otherwise: a partial outage with a transient dominant cause, a
+    sweep that sent nothing to the judge, and no live sweep in ``events``.
     """
     live = [e for e in events if not (e.payload or {}).get("dry_run")]
     if not live:
@@ -352,11 +372,13 @@ def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
     unavailable = _payload_int(payload, "sessions_judge_unavailable")
     if unavailable == 0:
         return None
-    if _payload_int(payload, "sessions_triggered") or _payload_int(
+    judged = _payload_int(payload, "sessions_triggered") + _payload_int(
         payload, "sessions_judge_malformed"
-    ):
-        return None
+    )
     dominant = _dominant_cause(payload)
+    persistent = dominant is not None and dominant[0] in _PERSISTENT_CAUSES
+    if not persistent and (judged or unavailable == 1):
+        return None
     if dominant is None:
         cause = None
         cause_clause = (
@@ -368,13 +390,24 @@ def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
         cause_clause = f"dominant cause: {cause}, {count} of {unavailable}" + (
             f" — {hint}" if hint else ""
         )
-    reason = (
-        f"judge outage: the most recent capture sweep "
+    sent = (
         f"({_as_utc(newest.occurred_at):%Y-%m-%d %H:%M} UTC) sent "
-        f"{unavailable} session(s) to the distillation judge and every call "
-        f"failed, so nothing was judged or captured; {cause_clause}. The "
-        "sessions stay un-watermarked and are retried on the next sweep"
+        f"{unavailable + judged} session(s) to the distillation judge"
     )
+    if judged:
+        reason = (
+            f"judge outage: the most recent capture sweep {sent} and "
+            f"{unavailable} call(s) failed while {judged} were answered; "
+            f"{cause_clause}. A {cause} failure does not clear on retry, so "
+            "the failed sessions stay un-watermarked and the next sweep will "
+            "fail them again until it is fixed"
+        )
+    else:
+        reason = (
+            f"judge outage: the most recent capture sweep {sent} and every "
+            f"call failed, so nothing was judged or captured; {cause_clause}. "
+            "The sessions stay un-watermarked and are retried on the next sweep"
+        )
     return reason, cause
 
 
@@ -467,9 +500,9 @@ def _record_judge_outage(
 ) -> tuple[str, str | None] | None:
     """Flag a current judge outage on *report*, or note a partial one.
 
-    A partial outage (the newest sweep judged something) stays a note: those
-    sessions are retried on the next sweep, and a warn for one failed call
-    in forty is one nobody reads twice.
+    A failure that is not an outage (see :func:`_judge_outage`) stays a
+    note: those sessions are retried on the next sweep, and a warn for one
+    timed-out call in forty is one nobody reads twice.
     """
     outage = _judge_outage(events)
     if outage is not None:
@@ -486,8 +519,9 @@ def _record_judge_outage(
         report.notes.append(
             f"{funnel.sessions_judge_unavailable} session(s) in the window were "
             f"left unjudged by a failed judge call ({by_reason}); the most "
-            "recent sweep did not lose every session it sent to the judge, "
-            "so this is not reported as an outage"
+            "recent sweep is not reported as an outage, because its failures, "
+            "if any, were not mostly billing or auth and it either had other "
+            "sessions answered or lost only one"
         )
     return outage
 

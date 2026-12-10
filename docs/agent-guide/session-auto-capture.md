@@ -142,9 +142,13 @@ valid price for a local route) and the estimate is
 `(input × input price + output × output price) / 1e6` with basis
 `configured_prices`. With either unset, or set to something that is not a
 non-negative number, the estimate is `null`, the basis is `unpriced` and the
-note names the knob. Reasoning tokens are already inside the output tokens, so
-they are not priced again. The optional reconcile judge's calls are not
-included.
+note names the knob (a negative price, `-0` included, is not a usable
+number). Reasoning tokens are already inside the output tokens, so they are
+not priced again. The estimate is neither a floor nor a ceiling: calls that
+reported no usage add nothing, and on OpenAI- and litellm-routed providers the
+input tokens include cached tokens, which the provider bills at a discount but
+the estimate prices at the full input rate. The optional reconcile judge's
+calls are not included.
 
 Two idempotency layers make re-runs safe: the watermark skips unchanged files,
 and the content-derived `doc_id` makes `sync_records` skip an identical memory
@@ -522,8 +526,15 @@ the sweep, the count and a hint for the cause; `trellis analyze health` then
 reports `status: warn`. The window's `capture_rate` is still computed beside
 it, because earlier sweeps' judged sessions are real, but a rate kept up by
 them no longer hides a judge that stopped answering. A sweep from before the
-per-reason counts says the cause was not recorded. A **partial** outage (some
-sessions judged, some not) is not degraded: the status stays `ok`, the
+per-reason counts says the cause was not recorded. Two refinements follow
+from which causes fix themselves. A sweep that sent **one** session and lost
+it is an outage only when the cause is `billing` or `auth`: a single timeout
+clears on the next sweep's retry, and because the failed session stays
+un-watermarked, a cause that persists meets a second session as soon as one
+more arrives. A **partial** outage (some sessions judged, some not) is an
+outage, reported in that same sweep, when the dominant cause is `billing` or
+`auth`, since neither fixes itself; the `degraded_reason` then gives both
+counts. Any other partial outage is not degraded: the status stays `ok`, the
 funnel carries the summed by-reason counts and a note says how many sessions
 were left unjudged, since those sessions are retried on the next sweep. A
 sweep that sent nothing to the judge is not an outage either.
