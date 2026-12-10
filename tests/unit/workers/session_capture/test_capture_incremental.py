@@ -320,8 +320,10 @@ class TestRunCost:
         assert event.payload["judge_input_tokens"] == 2000
         assert event.payload["judge_output_tokens"] == 400
         assert event.payload["judge_reasoning_tokens"] == 100
-        # No price source exists in the sweep, so no cost is invented.
-        assert not any("cost" in key for key in event.payload)
+        # No price is configured here, so no cost is invented: the estimate
+        # is null and the basis says so (#1329).
+        assert event.payload["judge_cost_estimate_usd"] is None
+        assert event.payload["judge_cost_basis"] == "unpriced"
 
     def test_unreported_usage_reads_as_zero_calls_and_null_reasoning(
         self, tmp_path: Path

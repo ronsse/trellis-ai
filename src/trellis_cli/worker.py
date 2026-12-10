@@ -2716,10 +2716,17 @@ def _render_capture_text(payload: dict[str, Any]) -> None:
             f"not be applied — see warnings.[/red]"
         )
     if payload["sessions_judge_unavailable"]:
+        by_reason = ", ".join(
+            f"{count} {escape(str(reason))}"
+            for reason, count in sorted(
+                payload.get("sessions_judge_unavailable_by_reason", {}).items()
+            )
+        )
+        reason_clause = f" ({by_reason})" if by_reason else ""
         console.print(
             f"[red]  {payload['sessions_judge_unavailable']} session(s) left "
-            f"unjudged — the judge was unreachable; they stay un-watermarked "
-            f"for a later retry.[/red]"
+            f"unjudged{reason_clause} — the judge call failed; they stay "
+            f"un-watermarked for a later retry.[/red]"
         )
     if payload["sessions_errored"]:
         console.print(

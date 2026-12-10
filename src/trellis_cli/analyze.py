@@ -663,6 +663,12 @@ def _print_capture_coverage(capture: CaptureCoverageReport) -> None:
             f"{capture.eligible_sessions} eligible sessions produced a memory "
             f"({capture.capture_rate:.0%}) over {capture.funnel.sweeps} sweep(s)"
         )
+        if capture.judge_outage:
+            # The window's rate predates the outage; say the pipeline is down
+            # now, beside the number it would otherwise vouch for.
+            console.print(
+                f"    [yellow]degraded[/yellow] {escape(capture.degraded_reason)}"
+            )
     else:
         console.print(
             f"  Capture: [yellow]{capture.state}[/yellow] \u2014 no rate "
@@ -682,6 +688,14 @@ def _print_capture_coverage(capture: CaptureCoverageReport) -> None:
             f"{funnel.sessions_sampled_out} sampled out, "
             f"{funnel.sessions_judge_unavailable} judge down)"
         )
+        if funnel.sessions_judge_unavailable_by_reason:
+            by_reason = ", ".join(
+                f"{count} {escape(reason)}"
+                for reason, count in sorted(
+                    funnel.sessions_judge_unavailable_by_reason.items()
+                )
+            )
+            console.print(f"    judge down by reason: {by_reason}")
         if funnel.sessions_skipped_egress_withheld or (
             funnel.sessions_skipped_egress_unreadable
         ):

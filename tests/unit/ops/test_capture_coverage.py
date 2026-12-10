@@ -144,7 +144,11 @@ class TestStatesAreDistinguished:
         assert report.state == "degraded"
         assert report.capture_rate is None
         assert report.suppressed_reason == SUPPRESSED_DEGRADED
-        assert "judge was unreachable" in report.degraded_reason
+        # A judge outage now names itself; this payload predates the
+        # per-reason counts, so the cause is said to be unrecorded.
+        assert report.degraded_reason.startswith("judge outage:")
+        assert "cause not recorded" in report.degraded_reason
+        assert report.judge_outage is True
 
     def test_healthy_sweeps_are_measured_with_a_rate(self, tmp_path: Path) -> None:
         event_log = SQLiteEventLog(tmp_path / "events.db")
@@ -737,3 +741,184 @@ class TestInheritedLabelsAreSummed:
 
         assert report.funnel.memories_label_inherited_by_level == {}
         assert report.funnel.sweeps == 2
+
+
+def _emit_sweep_at(event_log: SQLiteEventLog, at: datetime, **overrides: Any) -> None:
+    event_log.append(
+        Event(
+            event_type=EventType.CAPTURE_SWEEP_COMPLETED,
+            source="worker:session-capture",
+            entity_id="capture:claude-code",
+            entity_type="capture_sweep",
+            occurred_at=at,
+            recorded_at=at,
+            payload=_sweep_payload(**overrides),
+        )
+    )
+
+
+#: The newest sweep sent 9 sessions to the judge and every call failed.
+_OUTAGE = {
+    "sessions_parsed": 9,
+    "sessions_triggered": 0,
+    "sessions_judge_unavailable": 9,
+    "sessions_judge_unavailable_by_reason": {"billing": 9},
+    "sessions_with_memory": 0,
+    "memories_written": 0,
+}
+
+
+class TestJudgeOutage:
+    """A sweep whose every judge call failed degrades capture health (#1329).
+
+    Before this, nine credit-balance failures in a row read ``ok`` because
+    earlier sweeps in the window kept the rate up.
+    """
+
+    def test_outage_after_healthy_sweeps_degrades_and_keeps_the_rate(
+        self, tmp_path: Path
+    ) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        now = datetime.now(tz=UTC)
+        _emit_sweep_at(
+            event_log,
+            now - timedelta(days=2),
+            sessions_triggered=20,
+            sessions_with_memory=17,
+        )
+        _emit_sweep_at(event_log, now - timedelta(hours=1), **_OUTAGE)
+
+        report = summarize_capture_coverage(event_log, days=7)
+
+        assert report.state == "degraded"
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == "billing"
+        assert "dominant cause: billing, 9 of 9" in report.degraded_reason
+        assert "credit balance" in report.degraded_reason
+        # The window's rate is still worth reading; the outage is the reason.
+        assert report.capture_rate == pytest.approx(17 / 20)
+        assert report.funnel.sessions_judge_unavailable_by_reason == {"billing": 9}
+
+    def test_dominant_cause_is_the_largest_count(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            event_log,
+            **{
+                **_OUTAGE,
+                "sessions_judge_unavailable_by_reason": {"auth": 2, "billing": 7},
+            },
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage_cause == "billing"
+        assert "billing, 7 of 9" in report.degraded_reason
+
+    def test_partial_outage_is_not_degraded_but_counted(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            event_log,
+            sessions_triggered=10,
+            sessions_with_memory=5,
+            sessions_judge_unavailable=3,
+            sessions_judge_unavailable_by_reason={"rate_limited": 3},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.state == "measured"
+        assert report.judge_outage is False
+        assert report.funnel.sessions_judge_unavailable_by_reason == {"rate_limited": 3}
+        assert any("rate_limited 3" in note for note in report.notes)
+
+    def test_an_earlier_outage_recovered_by_the_newest_sweep_is_not_current(
+        self, tmp_path: Path
+    ) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        now = datetime.now(tz=UTC)
+        _emit_sweep_at(event_log, now - timedelta(days=1), **_OUTAGE)
+        _emit_sweep_at(
+            event_log,
+            now - timedelta(hours=1),
+            sessions_triggered=10,
+            sessions_with_memory=5,
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is False
+        assert report.state == "measured"
+
+    def test_nothing_sent_to_the_judge_is_not_an_outage(self, tmp_path: Path) -> None:
+        """A sweep with no new sessions triggered nothing and lost nothing."""
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        now = datetime.now(tz=UTC)
+        _emit_sweep_at(
+            event_log,
+            now - timedelta(days=1),
+            sessions_triggered=10,
+            sessions_with_memory=5,
+        )
+        _emit_sweep_at(
+            event_log,
+            now - timedelta(hours=1),
+            sessions_parsed=0,
+            sessions_triggered=0,
+            sessions_judge_unavailable=0,
+            sessions_with_memory=0,
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is False
+        assert report.state == "measured"
+
+    def test_older_events_without_the_by_reason_key(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        payload = {**_OUTAGE}
+        del payload["sessions_judge_unavailable_by_reason"]
+        _emit_sweep(event_log, **payload)
+        # ``_sweep_payload`` has no default for the key, so it is truly absent.
+        (event,) = event_log.get_events(event_type=EventType.CAPTURE_SWEEP_COMPLETED)
+        assert "sessions_judge_unavailable_by_reason" not in event.payload
+
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause is None
+        assert "cause not recorded" in report.degraded_reason
+
+    def test_a_newer_dry_run_does_not_hide_the_outage(self, tmp_path: Path) -> None:
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        now = datetime.now(tz=UTC)
+        _emit_sweep_at(event_log, now - timedelta(hours=2), **_OUTAGE)
+        _emit_sweep_at(
+            event_log,
+            now - timedelta(hours=1),
+            dry_run=True,
+            sessions_triggered=10,
+            sessions_with_memory=5,
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+
+    def test_the_outage_rule_rejects_a_subject_that_ignores_triggered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Prove the partial-outage test discriminates, per testing.md.
+
+        A defective rule that fires on any unavailable session (ignoring
+        ``sessions_triggered``) must flip the partial-outage fixture to an
+        outage, or ``test_partial_outage_is_not_degraded_but_counted`` would
+        pass against it and guard nothing.
+        """
+        from trellis.ops import capture_coverage
+
+        def _defective(events: list[Any]) -> tuple[str, str | None] | None:
+            newest = max(events, key=lambda e: e.occurred_at)
+            if newest.payload.get("sessions_judge_unavailable"):
+                return "judge outage: defective", None
+            return None
+
+        monkeypatch.setattr(capture_coverage, "_judge_outage", _defective)
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            event_log,
+            sessions_triggered=10,
+            sessions_with_memory=5,
+            sessions_judge_unavailable=3,
+            sessions_judge_unavailable_by_reason={"rate_limited": 3},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True  # the real rule says False

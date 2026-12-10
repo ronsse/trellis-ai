@@ -240,6 +240,110 @@ def capture_system_prompt(env: Mapping[str, str] | None = None) -> str | None:
 #: Per-session distillation timeout (seconds).
 DEFAULT_TIMEOUT_S = 60.0
 
+#: Closed set of reasons a distillation judge call can end ``UNAVAILABLE``.
+#: The sweep counts sessions by these (``sessions_judge_unavailable_by_reason``)
+#: and capture health names the dominant one, so a billing outage, a revoked
+#: key and a malformed request no longer read as one undifferentiated
+#: ``model_error``.
+JUDGE_FAILURE_REASONS: frozenset[str] = frozenset(
+    {
+        "no_client",
+        "prompt_too_large",
+        "billing",
+        "auth",
+        "rate_limited",
+        "overloaded",
+        "bad_request",
+        "server_error",
+        "timeout",
+        "connection",
+        "other",
+    }
+)
+
+#: Lower-cased fragments of a provider error that mark a billing or quota
+#: refusal: Anthropic answers an exhausted credit balance with a 400 whose
+#: message names the credit balance, and OpenAI answers an exhausted quota
+#: with a 429 whose code is ``insufficient_quota``.
+_BILLING_MARKERS = ("credit balance", "billing", "insufficient_quota")
+
+
+def _status_code(exc: BaseException) -> int | None:
+    """The HTTP status a provider SDK error carries, if any.
+
+    Both the anthropic and openai SDKs expose ``status_code`` on their
+    ``APIStatusError`` subclasses, and the adapters in
+    :mod:`trellis.llm.providers` let those propagate unwrapped, so no SDK
+    import is needed to read it.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    return None
+
+
+def _mentions_billing(exc: BaseException) -> bool:
+    """Whether the error names a credit balance, billing or an exhausted quota.
+
+    The message is read only to classify and is never returned, logged or
+    stored: a provider's message can quote the prompt.
+    """
+    try:
+        text = str(exc).lower()
+        code = getattr(exc, "code", None)
+    except Exception:
+        return False
+    if isinstance(code, str) and code.lower() == "insufficient_quota":
+        return True
+    return any(marker in text for marker in _BILLING_MARKERS)
+
+
+#: Status codes with a fixed reason. 402 is ``billing`` whatever it says.
+_REASON_BY_STATUS: dict[int, str] = {
+    401: "auth",
+    402: "billing",
+    403: "auth",
+    429: "rate_limited",
+    503: "overloaded",
+    529: "overloaded",
+}
+#: Statuses whose meaning turns to ``billing`` when the error names one.
+_BILLING_CAPABLE_STATUSES = frozenset({400, 402, 429})
+_CLIENT_ERRORS = range(400, 500)
+_SERVER_ERRORS = range(500, 600)
+
+
+def _classify_status(status: int, exc: BaseException) -> str:
+    if status in _BILLING_CAPABLE_STATUSES and _mentions_billing(exc):
+        return "billing"
+    if status in _REASON_BY_STATUS:
+        return _REASON_BY_STATUS[status]
+    if status in _CLIENT_ERRORS:
+        return "bad_request"
+    if status in _SERVER_ERRORS:
+        return "server_error"
+    return "other"
+
+
+def classify_judge_error(exc: BaseException) -> str:
+    """Map a failed judge call's exception to a :data:`JUDGE_FAILURE_REASONS` value.
+
+    Status first, then the class name for errors that carry no status (an
+    SDK's timeout or connection error). A 400 or 402 naming a credit balance
+    or billing is ``billing``, and so is a 429 naming an exhausted quota:
+    retrying either does nothing until someone pays. Anything unrecognised
+    is ``other``, never a guess.
+    """
+    status = _status_code(exc)
+    if status is not None:
+        return _classify_status(status, exc)
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return "timeout"
+    if "connection" in name or isinstance(exc, ConnectionError):
+        return "connection"
+    return "other"
+
 
 class DistillOutcome(StrEnum):
     """Session-level outcomes from the distillation judge."""
@@ -258,6 +362,12 @@ class DistillResult:
     candidates: tuple[CandidateMemory, ...] = ()
     parse_error: str | None = None
     unavailable_reason: str | None = None
+    #: Why an ``UNAVAILABLE`` call failed, from the closed set
+    #: :data:`JUDGE_FAILURE_REASONS`; ``None`` for every other outcome.
+    #: Finer than :attr:`unavailable_reason`, which keeps its four original
+    #: values (``no_client``, ``prompt_too_large``, ``timeout``,
+    #: ``model_error``) because the offline judge eval counts on them.
+    failure_reason: str | None = None
     #: Token usage the endpoint reported for the call, when it reported any.
     #: Read by the offline judge eval and summed into the sweep's report.
     usage: TokenUsage | None = None
@@ -718,6 +828,7 @@ def distill_session(
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="no_client",
+            failure_reason="no_client",
         )
     messages = build_distill_messages(
         digest,
@@ -734,6 +845,7 @@ def distill_session(
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="prompt_too_large",
+            failure_reason="prompt_too_large",
         )
     try:
         response = asyncio.run(
@@ -749,17 +861,24 @@ def distill_session(
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="timeout",
+            failure_reason="timeout",
         )
     except Exception as exc:
-        # The class name only: a provider's message can quote the prompt.
+        # The class name, the closed-set reason and the status code only:
+        # a provider's message can quote the prompt, so it is read to
+        # classify (``classify_judge_error``) and never logged.
+        reason = classify_judge_error(exc)
         logger.warning(
             "distill_model_error",
             session_id=digest.session_id,
             error=type(exc).__name__,
+            reason=reason,
+            status_code=_status_code(exc),
         )
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
             unavailable_reason="model_error",
+            failure_reason=reason,
         )
     return replace(
         parse_candidates(response.content, digest.session_id),
