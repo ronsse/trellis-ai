@@ -240,6 +240,10 @@ def capture_system_prompt(env: Mapping[str, str] | None = None) -> str | None:
 #: Per-session distillation timeout (seconds).
 DEFAULT_TIMEOUT_S = 60.0
 
+#: ``unavailable_reason`` when the prompt does not fit the declared context
+#: window (:func:`_prompt_exceeds_window`); nothing is sent.
+UNAVAILABLE_PROMPT_TOO_LARGE = "prompt_too_large"
+
 #: Closed set of reasons a distillation judge call can end ``UNAVAILABLE``.
 #: The sweep counts sessions by these (``sessions_judge_unavailable_by_reason``)
 #: and capture health names the dominant one, so a billing outage, a revoked
@@ -248,7 +252,7 @@ DEFAULT_TIMEOUT_S = 60.0
 JUDGE_FAILURE_REASONS: frozenset[str] = frozenset(
     {
         "no_client",
-        "prompt_too_large",
+        UNAVAILABLE_PROMPT_TOO_LARGE,
         "billing",
         "auth",
         "rate_limited",
@@ -844,8 +848,8 @@ def distill_session(
     ):
         return DistillResult(
             outcome=DistillOutcome.UNAVAILABLE,
-            unavailable_reason="prompt_too_large",
-            failure_reason="prompt_too_large",
+            unavailable_reason=UNAVAILABLE_PROMPT_TOO_LARGE,
+            failure_reason=UNAVAILABLE_PROMPT_TOO_LARGE,
         )
     try:
         response = asyncio.run(

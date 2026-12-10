@@ -73,7 +73,13 @@ The runner never writes to a store and never opens one it does not need.
 - **Client scope:** `per_call` (the default) builds a client for every call.
   Keep it when each call runs its own `asyncio.run`: a pooled connection kept
   from the previous call is bound to a closed event loop. `per_arm` reuses
-  one client per arm.
+  one client per arm; choose it only when the runner drives every call of
+  an arm on one event loop, or the client holds no loop-bound state.
+  `per_call` is not a measurable cost: against a localhost stub endpoint
+  (no paid call, 2026-12), building the judge client took ~0.6 ms and a
+  fresh client on a fresh loop added ~2-3 ms a call over a reused one,
+  against judge calls that take seconds. So no stage needs `per_arm` for
+  speed.
 - **Corpus step:** with `EvalStage.corpus` set, each arm's batches run first,
   through the same loop, into their own calls file (`corpus_calls.jsonl`,
   keyed by `batch_id`), with the same resume, refusals, core columns and
