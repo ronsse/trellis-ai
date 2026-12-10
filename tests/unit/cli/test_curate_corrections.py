@@ -33,7 +33,7 @@ from trellis.mutate import (
     Operation,
     build_correction_executor,
 )
-from trellis.retrieve.lifecycle import declared_successor
+from trellis.retrieve.lifecycle import declared_successor, is_archived
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
@@ -523,6 +523,7 @@ class TestOwnershipComesFromTheEventLog:
         assert text.exit_code == js.exit_code == EXIT_VALIDATION
         body = json.loads(js.output)
         assert body["refusal"] == "successor_archived"
+        assert body["target_id"] == TARGET
         assert body["successor_id"] == successor
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
@@ -790,6 +791,7 @@ class TestOwnershipComesFromTheEventLog:
         assert text.exit_code == js.exit_code == EXIT_VALIDATION
         body = json.loads(js.output)
         assert body["refusal"] == "successor_archived"
+        assert body["target_id"] == TARGET
         assert body["successor_id"] == "doc-new-archived"
         assert body["live_successor_ids"] == ["doc-old-live"]
         for message in (body["message"], plain(text.output)):
@@ -989,6 +991,17 @@ class TestARejectAfterAStartedApply:
             assert f"cannot reject {pid}" in message
             assert f"({type(error).__name__}: {error})" in message
             assert "the proposal stays pending" in message
+            # Waiting clears only a store failure; a refused read needs a fix.
+            refused = (
+                f"The read was refused ({type(error).__name__}): fix the cause "
+                "and re-run reject"
+            )
+            if exit_code == EXIT_STORE:
+                assert "Re-run reject once the store answers" in message
+                assert refused not in message
+            else:
+                assert refused in message
+                assert "once the store answers" not in message
         # ``show`` reads only the event log, so the broken read does not matter.
         assert _status(pid) == "pending"
 
@@ -1054,6 +1067,29 @@ def _write_without_stamping(
         declared_successor(reg.knowledge.document_store.get(TARGET)["metadata"]) is None
     )
     return pid, successor
+
+
+def _follow_the_archive_rule(reg: StoreRegistry, refusal: dict[str, Any]) -> None:
+    """Archive what the docs say to: every live id but a non-null successor_id."""
+    docs = reg.knowledge.document_store
+    archived = Lifecycle(state="archived").model_dump(mode="json")
+    for sid in refusal["live_successor_ids"]:
+        if sid != refusal["successor_id"]:
+            doc = docs.get(sid)
+            docs.put(sid, doc["content"], {**doc["metadata"], LIFECYCLE_KEY: archived})
+
+
+def _live_started(reg: StoreRegistry, pid: str) -> list[str]:
+    """Every successor an apply of ``pid`` declared that is stored and live."""
+    docs = reg.knowledge.document_store
+    live = []
+    for sid in corrections_mod.apply_started_successor_ids(
+        reg.operational.event_log, pid
+    ):
+        doc = docs.get(sid)
+        if doc is not None and not is_archived(doc.get("metadata")):
+            live.append(sid)
+    return live
 
 
 class TestAnApplyAfterAnInterruptedOne:
@@ -1141,6 +1177,95 @@ class TestAnApplyAfterAnInterruptedOne:
         assert result.exit_code == EXIT_OK, result.output
         assert json.loads(result.output)["successor_id"] == "doc-s1"
         assert declared_successor(docs.get(TARGET)["metadata"]) == "doc-s1"
+        _follow_the_archive_rule(registry, body)
+        assert _live_started(registry, pid) == ["doc-s1"]
+
+    def test_with_every_live_successor_edited_finishing_writes_a_new_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        """No own successor: ``successor_id`` is null and every live one goes.
+
+        Following the documented rule (archive every live id but a non-null
+        ``successor_id``) after finishing leaves one successor in the target's
+        place: the new one finishing wrote.
+        """
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        for successor in ("doc-s1", "doc-s2"):
+            corrections_mod._record_apply_started(registry, proposal, successor)
+            docs.put(successor, f"{X_TEXT} ({successor} edited by hand)", {})
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_chunk"
+        assert body["target_id"] == TARGET
+        assert body["successor_id"] is None
+        assert body["successor_archived"] is False
+        assert body["live_successor_ids"] == ["doc-s1", "doc-s2"]
+        for message in (body["message"], plain(text.output)):
+            assert (
+                "remove the cause and re-run apply, which writes a new successor, "
+                "to finish the correction, then archive each of doc-s1, doc-s2 "
+                "directly in the document store, which finishing leaves served "
+                f"beside the superseded {TARGET}"
+            ) in message
+            assert "restore" not in message
+        docs.put(TARGET, T_TEXT, target["metadata"])
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        new = json.loads(result.output)["successor_id"]
+        assert new not in ("doc-s1", "doc-s2")
+        assert declared_successor(docs.get(TARGET)["metadata"]) == new
+        _follow_the_archive_rule(registry, body)
+        assert _live_started(registry, pid) == [new]
+
+    def test_with_every_successor_edited_and_archived_none_is_restored(
+        self, registry: StoreRegistry
+    ) -> None:
+        """No own successor and none live: restoring one would serve two.
+
+        The advice is to finish, which writes a new successor, with nothing to
+        archive; following it leaves exactly that one in the target's place.
+        """
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        for successor in ("doc-s1", "doc-s2"):
+            corrections_mod._record_apply_started(registry, proposal, successor)
+            docs.put(
+                successor,
+                f"{X_TEXT} ({successor} edited by hand)",
+                {LIFECYCLE_KEY: archived},
+            )
+        target = docs.get(TARGET)
+        docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_chunk"
+        assert body["successor_id"] is None
+        assert body["successor_archived"] is False
+        assert body["live_successor_ids"] == []
+        for message in (body["message"], plain(text.output)):
+            assert (
+                "Earlier applies wrote doc-s1, doc-s2, each archived since, so "
+                "none is served. The proposal stays pending: reject it to "
+                "withdraw the correction, or remove the cause and re-run apply, "
+                "which writes a new successor, to finish it"
+            ) in message
+            assert "restore" not in message
+        docs.put(TARGET, T_TEXT, target["metadata"])
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        new = json.loads(result.output)["successor_id"]
+        assert new not in ("doc-s1", "doc-s2")
+        assert declared_successor(docs.get(TARGET)["metadata"]) == new
+        _follow_the_archive_rule(registry, body)
+        assert _live_started(registry, pid) == [new]
 
     def test_names_every_live_successor_and_the_archived_one_finishing_uses(
         self, registry: StoreRegistry

@@ -3041,21 +3041,23 @@ run, but one that follows an earlier, interrupted apply of the same proposal
 still leaves what that run wrote. A refusal
 from a governed write (the exit-3 and exit-5 rows, and a duplicate at exit 4)
 can come after this run's own writes. Wherever a successor already exists,
-`successor_id` names it:
+`successor_id` names it, except after an interrupted apply where no successor
+is the proposal's own (see
+[Recovering a refused resume](#recovering-a-refused-resume)):
 
 | Exit | `refusal` | Meaning |
 |------|-----------|---------|
 | 2 | absent | No such proposal, a blank `--reason` on `reject`, or `list --status` with a value other than `pending`, `applied` or `rejected`. |
 | 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, and no earlier apply of it left a document; nothing was written. |
-| 2 | a `propose_correction` reason, plus `target_id`, `successor_id`, `successor_archived` and `live_successor_ids` | A check now fails and an earlier, interrupted apply left `successor_id`: either a resume (it wrote and stamped the target) or an apply after one that wrote but did not stamp, or whose stamp an archive of the target replaced. `live_successor_ids` lists every successor earlier applies left that is not archived, oldest first; all of them stay served. See [Recovering a refused resume](#recovering-a-refused-resume). |
+| 2 | a `propose_correction` reason, plus `target_id`, `successor_id`, `successor_archived` and `live_successor_ids` | A check now fails and an earlier, interrupted apply left a successor: either a resume (it wrote and stamped the target) or an apply after one that wrote but did not stamp, or whose stamp an archive of the target replaced. `successor_id` is the own successor finishing would stamp, or null when there is none. `live_successor_ids` lists every successor earlier applies left that is not archived, oldest first; all of them stay served. See [Recovering a refused resume](#recovering-a-refused-resume). |
 | 2 | `content_exists` | Another document already holds the corrected text; `existing_id` names it. |
-| 2 | `successor_archived`, plus `successor_id` and `live_successor_ids` | Every re-run check passes, but the successor `apply` would finish with (on a resume, the one the target is stamped superseded by; otherwise this proposal's newest own successor, which a successor whose text or label changed since is not) has been archived; `successor_id` names it. `live_successor_ids` lists every other successor earlier applies left that is not archived, oldest first; each is served beside the target. Reject and archive every id in `live_successor_ids`, or restore `successor_id`, re-run `apply` and then archive them. |
+| 2 | `successor_archived`, plus `target_id`, `successor_id` and `live_successor_ids` | Every re-run check passes, but the successor `apply` would finish with (on a resume, the one the target is stamped superseded by; otherwise this proposal's newest own successor, which a successor whose text or label changed since is not) has been archived; `successor_id` names it. `live_successor_ids` lists every other successor earlier applies left that is not archived, oldest first; each is served beside the target. Reject and archive every id in `live_successor_ids`, or restore `successor_id`, re-run `apply` and then archive them. |
 | 3 | absent | A policy rejected the apply intent, the corrected memory or the verdict. A rejected verdict carries `successor_id`: the successor was written and the target stamped. |
 | 4 | absent | The proposal is already applied or rejected; `proposal_status` says which. |
 | 4 | absent | The executor answered a write as a duplicate. There is no `proposal_status`; a duplicate verdict carries `successor_id`. |
 | 4 | `apply_in_progress` | Another `apply` or `reject` of the same proposal holds its lock. Re-run after it finishes. |
 | 5 | `lock_unavailable` | The lock file under `<stores dir>/locks/` could not be opened. |
-| 5 | `successor_read_failed` | `reject` could not read the successors an earlier apply may have written. Nothing was written and the proposal stays pending; re-run `reject` once the store answers. A `TrellisError` other than a store or config error keeps the exit the CLI gives it everywhere (`ValidationError` 2, `PolicyViolationError` 3, `IdempotencyError` 4, any other 1), with the same `refusal`. |
+| 5 | `successor_read_failed` | `reject` could not read the successors an earlier apply may have written. Nothing was written and the proposal stays pending; re-run `reject` once the store answers. A `TrellisError` other than a store or config error keeps the exit the CLI gives it everywhere (`ValidationError` 2, `PolicyViolationError` 3, `IdempotencyError` 4, any other 1), with the same `refusal`; the message then says the read was refused, naming the error class, and to fix the cause before re-running `reject`. |
 | 5 | absent | A write failed partway, or stamping the target superseded failed for any reason, a policy rejection included; `successor_id` names anything already written, and re-running `apply` finishes it. |
 
 The `apply_in_progress` refusal comes before anything is read:
@@ -3067,12 +3069,14 @@ The `apply_in_progress` refusal comes before anything is read:
 #### Recovering a refused resume
 
 An apply refused by a re-run check after an earlier, interrupted apply of the
-same proposal names the check in `refusal`, and `successor_id` names the
-document a finishing `apply` would use: on a resume, the one the target is
-stamped superseded by; otherwise this proposal's newest own successor (one an
-apply of it named, still holding the reviewed text at a label not below the
-target's, archived or not), or, failing that, the newest one not archived. `live_successor_ids` lists
-every document earlier applies of the proposal wrote that is not archived,
+same proposal names the check in `refusal`. `successor_id` is the own
+successor finishing would stamp, or null when there is none (finishing then
+writes a new one). On a resume it is the one the target is stamped superseded
+by; otherwise it is this proposal's newest own successor: one an apply of it
+named, still holding the reviewed text at a label not below the target's,
+archived or not. A successor whose text or label was changed since is not own.
+With `successor_id` null, `successor_archived` is false. `live_successor_ids`
+lists every document earlier applies of the proposal wrote that is not archived,
 oldest first: more than one when several applies were interrupted. Each of them
 is served, although the proposal reads pending, and the message names them all
 and says how: in the target's place for the one the target is stamped
@@ -3081,11 +3085,13 @@ been archived since. Either finish the correction or withdraw it:
 
 - To finish it, remove the cause the message names (and restore
   `successor_id` if `successor_archived` is true) and run `apply` again, then
-  archive every id in `live_successor_ids` other than `successor_id` directly
-  in the document store: finishing stamps the target superseded by
-  `successor_id` and leaves the others served beside it. A successor whose
-  text or label was changed since is not own, so it is never the one finishing
-  uses. The message names the ids to archive.
+  archive every id in `live_successor_ids` other than a non-null
+  `successor_id` directly in the document store. Finishing stamps the target
+  superseded by `successor_id`, or by a new successor it writes when
+  `successor_id` is null, and leaves every other live successor served beside
+  it. Never restore an archived successor that is not `successor_id`:
+  finishing would not use it, so it would be served beside the one it stamps.
+  The message names the ids to archive and says to restore only the own one.
 - To withdraw it, run `reject`, then archive every id in `live_successor_ids`
   directly in the document store: no governed command archives a single
   document today, and `reject` names them in its `warning`. Archiving only

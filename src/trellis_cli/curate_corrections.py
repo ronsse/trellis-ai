@@ -28,15 +28,17 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   beside its label.
   An apply that a re-run check refuses after an earlier, interrupted apply
   (a resume, or one whose successor was never stamped or lost its stamp)
-  names that successor and the target, since the earlier run's writes stay,
-  and every successor an earlier apply left that is not archived
-  (``live_successor_ids``).
+  names the target, since the earlier run's writes stay, every successor an
+  earlier apply left that is not archived (``live_successor_ids``), and the
+  own successor finishing would stamp (``successor_id``), or ``null`` when
+  there is none and finishing would write a new one.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it. A store
   error while reading those successors is a ``successor_read_failed``
   refusal (``EXIT_STORE``, or the code a ``TrellisError`` maps to) and the
-  proposal stays pending.
+  proposal stays pending; only an ``EXIT_STORE`` one is advised to re-run
+  once the store answers.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 ``--format``.
@@ -291,6 +293,7 @@ def _refuse_archived(
         msg,
         EXIT_VALIDATION,
         refusal="successor_archived",
+        target_id=proposal.target_id,
         successor_id=successor_id,
         live_successor_ids=live,
     )
@@ -400,11 +403,12 @@ def _require_applicable(
     stamping the target, or the target may have lost that stamp since (an
     archive replaces it). Then the refusal cannot say nothing was written: it
     names every live successor (``live_successor_ids``) and says what is
-    served. ``successor_id`` is the one a finishing apply would use: this
-    proposal's newest own successor (:func:`_own_successor`), else the newest
-    live one, else the newest. Only the own one is left out of the advice to
-    archive the rest after finishing: a successor whose text or label was
-    changed since is not own, so finishing would leave it served.
+    served. ``successor_id`` is the own successor a finishing apply would
+    stamp (:func:`_own_successor`), or ``None`` when there is none: finishing
+    then writes a new successor. A successor whose text or label was changed
+    since is not own, so finishing leaves it served; the advice names every
+    live successor but a non-null ``successor_id`` to archive after
+    finishing, and says to restore a successor only when it is the own one.
     """
     refusal, target = _check(registry, proposal)
     if refusal is None and target is not None:
@@ -426,21 +430,20 @@ def _require_applicable(
         if stored_target is not None
         else None
     )
-    own_id = own[0] if own is not None else None
-    if own_id is not None:
-        successor_id = own_id
-    else:
-        successor_id = live[-1] if live else earlier[-1][0]
+    # The own successor finishing would stamp (restored first if archived), or
+    # None: with no own successor, finishing writes a new one.
+    successor_id = own[0] if own is not None else None
     check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
+    if successor_id is None:
+        finish = "remove the cause and re-run apply, which writes a new successor,"
+    elif successor_id in live:
+        finish = "remove the cause and re-run apply"
+    else:
+        finish = f"remove the cause, restore {successor_id} and re-run apply"
     if live:
-        # Finishing uses the own successor (restored first if archived), so
-        # every other live one stays served unless archived too.
-        others = [sid for sid in live if sid != own_id]
-        finish = (
-            f"remove the cause, restore {own_id} and re-run apply"
-            if own_id is not None and own_id not in live
-            else "remove the cause and re-run apply"
-        )
+        # Every live successor but the one finishing stamps stays served
+        # unless archived too.
+        others = [sid for sid in live if sid != successor_id]
         state = (
             f"{_written_and_served(registry, proposal, live)}. The proposal "
             f"stays pending: {finish} to finish the "
@@ -449,11 +452,19 @@ def _require_applicable(
             f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
         )
     else:
+        archived_ids = [sid for sid, _ in earlier]
+        wrote = (
+            f"An earlier apply wrote {archived_ids[0]}, archived since, so it is "
+            "not served"
+            if len(archived_ids) == 1
+            else (
+                f"Earlier applies wrote {', '.join(archived_ids)}, each archived "
+                "since, so none is served"
+            )
+        )
         state = (
-            f"An earlier apply wrote {successor_id}, archived since, so it is not "
-            "served. The proposal stays pending: reject it to withdraw the "
-            f"correction, or remove the cause, restore {successor_id} and re-run "
-            "apply to finish it"
+            f"{wrote}. The proposal stays pending: reject it to withdraw the "
+            f"correction, or {finish} to finish it"
         )
     msg = f"cannot apply {proposal.proposal_id}: {check}. {state}"
     raise _RefusedError(
@@ -462,7 +473,7 @@ def _require_applicable(
         refusal=reason,
         target_id=proposal.target_id,
         successor_id=successor_id,
-        successor_archived=successor_id not in live,
+        successor_archived=successor_id is not None and successor_id not in live,
         live_successor_ids=live,
     )
 
@@ -745,15 +756,24 @@ def _reject_locked(
         ]
         warning = _live_successor_warning(registry, proposal, live) if live else None
     except _store_read_errors() as exc:
-        msg = (
-            f"cannot reject {proposal_id}: reading the successors an earlier "
-            f"apply may have written failed ({_describe_store_error(exc)}); "
-            "nothing was written and the proposal stays pending. Re-run reject "
-            "once the store answers"
-        )
         # A typed error keeps the exit the CLI boundary gives it; a driver's
         # error is a store failure.
         code = exit_code_for(exc) if isinstance(exc, TrellisError) else EXIT_STORE
+        # Only a store failure clears by waiting; a refused read needs its
+        # cause fixed first.
+        retry = (
+            "Re-run reject once the store answers"
+            if code == EXIT_STORE
+            else (
+                f"The read was refused ({type(exc).__name__}): fix the cause and "
+                "re-run reject"
+            )
+        )
+        msg = (
+            f"cannot reject {proposal_id}: reading the successors an earlier "
+            f"apply may have written failed ({_describe_store_error(exc)}); "
+            f"nothing was written and the proposal stays pending. {retry}"
+        )
         raise _RefusedError(msg, code, refusal="successor_read_failed") from exc
     _require_success(
         _resolve(registry, proposal, decision="rejected", reason=reason),
