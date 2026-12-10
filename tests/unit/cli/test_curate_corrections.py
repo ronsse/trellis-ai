@@ -516,6 +516,67 @@ class TestOwnershipComesFromTheEventLog:
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
 
+    def test_a_target_archived_since_refuses_resume(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put(
+            TARGET, T_TEXT, {**docs.get(TARGET)["metadata"], LIFECYCLE_KEY: archived}
+        )
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        assert json.loads(js.output)["refusal"] == "target_archived"
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
+    @pytest.mark.parametrize(
+        ("change", "refusal"),
+        [
+            ("chunked", "target_chunk"),
+            ("secret_scan", "secret_detected"),
+            ("target_text", "content_identical"),
+        ],
+    )
+    def test_resume_reruns_the_first_applys_checks(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        change: str,
+        refusal: str,
+    ) -> None:
+        """A check that would refuse a first apply refuses a resumed one alike.
+
+        Each change keeps the target stamped superseded by this proposal's own
+        successor, so only the re-run checks can refuse it.
+        """
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        target = docs.get(TARGET)
+        successor = declared_successor(target["metadata"])
+        assert successor is not None
+        if change == "chunked":
+            docs.put(TARGET, T_TEXT, {**target["metadata"], "chunk_count": 3})
+        elif change == "target_text":
+            docs.put(TARGET, X_TEXT, target["metadata"])
+        else:
+            import trellis_workers.session_capture.secret_scan as scan_mod
+
+            monkeypatch.setattr(
+                scan_mod,
+                "scan",
+                lambda text: ["invented_rule"] if text == X_TEXT else [],
+            )
+        assert declared_successor(docs.get(TARGET)["metadata"]) == successor
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["refusal"] == refusal
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
     def test_an_intent_with_no_document_starts_afresh(
         self, registry: StoreRegistry
     ) -> None:
@@ -652,6 +713,78 @@ class TestOneApplyAtATime:
         assert result.exit_code == EXIT_OK, result.output
 
 
+def _lock_is_free(path: Path) -> bool:
+    """Whether a fresh open file description can take ``path``'s lock now.
+
+    ``flock`` locks belong to an open file description, so this conflicts with
+    a lock still held anywhere, this process included.
+    """
+    import fcntl
+
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return True
+
+
+class TestTheLockIsHeldOnlyForTheRun:
+    """The lock is released when ``apply`` returns, whether it applied or not."""
+
+    def test_released_after_a_successful_apply(self, registry: StoreRegistry) -> None:
+        pid = _propose(registry)
+        lock = corrections_mod._lock_path(registry, pid)
+        assert _run("apply", pid).exit_code == EXIT_OK
+        assert lock.exists()
+        assert _lock_is_free(lock)
+        # Another process can take it too, and a repeat apply is answered on
+        # the proposal's state, not refused as in progress.
+        with _held_by_another_process(lock):
+            pass
+        again = _run("apply", pid, "--format", "json")
+        assert again.exit_code == EXIT_IDEMPOTENCY
+        assert json.loads(again.output).get("refusal") != "apply_in_progress"
+
+    def test_released_after_a_failed_apply(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import trellis.mcp.supersession as supersession_mod
+
+        pid = _propose(registry)
+        lock = corrections_mod._lock_path(registry, pid)
+        real = supersession_mod.supersede_document
+        monkeypatch.setattr(
+            supersession_mod, "supersede_document", lambda *a, **k: "store down"
+        )
+        assert _run("apply", pid).exit_code == EXIT_STORE
+        assert _lock_is_free(lock)
+        monkeypatch.setattr(supersession_mod, "supersede_document", real)
+        assert _run("apply", pid).exit_code == EXIT_OK
+        assert _lock_is_free(lock)
+
+    def test_released_after_an_exception(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = _propose(registry)
+        lock = corrections_mod._lock_path(registry, pid)
+
+        def boom(*args: Any, **kwargs: Any) -> Any:
+            msg = "event log down"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(corrections_mod, "_resolve", boom)
+        with pytest.raises(RuntimeError):
+            corrections_mod.apply_correction(registry, pid, reason="ok")
+        assert _lock_is_free(lock)
+
+    def test_released_after_a_reject(self, registry: StoreRegistry) -> None:
+        pid = _propose(registry)
+        assert _run("reject", pid, "--reason", "no").exit_code == EXIT_OK
+        assert _lock_is_free(corrections_mod._lock_path(registry, pid))
+
+
 class TestTheSuccessorKeepsTheTargetsShape:
     """Title, uri, domain and content tags carry over; the label rule is unchanged."""
 
@@ -716,3 +849,33 @@ class TestTheSuccessorKeepsTheTargetsShape:
         assert "title" not in meta
         assert "uri" not in meta
         assert "domain" not in meta
+
+    def test_importance_scored_at_is_left_off_while_the_rest_carries(
+        self, registry: StoreRegistry
+    ) -> None:
+        registry.knowledge.document_store.put(
+            TARGET,
+            T_TEXT,
+            {
+                "title": "Calibration",
+                "uri": "https://example.invalid/rig/calibration",
+                "domain": "lab",
+                "content_tags": {
+                    "domain": ["lab"],
+                    "content_type": "procedure",
+                    "importance": 0.9,
+                    "importance_scored_at": "2026-01-02T03:04:05+00:00",
+                },
+            },
+        )
+        meta = self._apply(registry)
+        assert meta["title"] == "Calibration"
+        assert meta["uri"] == "https://example.invalid/rig/calibration"
+        assert meta["domain"] == "lab"
+        tags = meta["content_tags"]
+        assert tags["domain"] == ["lab"]
+        assert tags["content_type"] == "procedure"
+        # The stamp dates a score of the old text; the successor's own
+        # scoring sets it, never the target's.
+        assert "importance_scored_at" not in tags
+        assert "importance_scored_at" not in meta

@@ -15,15 +15,17 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   never decides it. A document already holding the corrected text is reused
   only when it is the own successor; any other is a refusal naming it. An
   ``apply`` that stamped the target but did not record the verdict is resumed
-  by re-running it, unless that successor was archived since. The target is
-  then withheld only by the pairwise supersession rule: while its successor is
-  a candidate in the same pack. One ``apply`` of a proposal runs at a time: it
-  holds an exclusive lock file under the stores directory for its whole run,
-  and a second process that cannot take it is refused (``apply_in_progress``)
-  before reading anything. The lock decides only who may run now, never which
-  document is the successor. The successor carries the target's ``title``,
-  ``uri``, ``domain`` and ``content_tags`` (less its ``signal_quality``
-  verdict on the old text) beside its label.
+  by re-running it, after the same checks a first apply runs (less the
+  superseded stamp it left), unless that successor was archived since. The
+  target is then withheld only by the pairwise supersession rule: while its
+  successor is a candidate in the same pack. One ``apply`` of a proposal runs
+  at a time: it holds an exclusive lock file under the stores directory for
+  its whole run, and a second process that cannot take it is refused
+  (``apply_in_progress``) before reading anything. The lock decides only who
+  may run now, never which document is the successor. The successor carries
+  the target's ``title``, ``uri``, ``domain`` and ``content_tags`` (less its
+  ``signal_quality`` and ``importance_scored_at``, which judged the old text)
+  beside its label.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
@@ -326,6 +328,39 @@ def _apply_lock(registry: StoreRegistry, proposal_id: str) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _require_applicable(
+    registry: StoreRegistry,
+    proposal: CorrectionProposal,
+    *,
+    resuming_successor: str | None = None,
+) -> dict[str, Any]:
+    """Re-run every check ``propose_correction`` ran; return the target or refuse.
+
+    A first apply and a resumed one run the same checks, so a target archived,
+    chunked or changed since, or text the secret scan now matches, is refused
+    alike and the proposal stays pending.
+    """
+    refusal, target = correction_refusal(
+        registry,
+        item_id=proposal.target_id,
+        corrected_content=proposal.corrected_content,
+        reason=proposal.reason,
+        clearance=_CLI_CLEARANCE,
+        pack_id=proposal.pack_id,
+        evidence_uri=proposal.evidence_uri,
+        resuming_successor=resuming_successor,
+    )
+    if refusal is not None or target is None:
+        message = refusal.message if refusal is not None else "target missing"
+        msg = f"cannot apply {proposal.proposal_id}: {message}"
+        raise _RefusedError(
+            msg,
+            EXIT_VALIDATION,
+            refusal=refusal.reason if refusal is not None else "target_missing",
+        )
+    return target
+
+
 def _record_apply_started(
     registry: StoreRegistry, proposal: CorrectionProposal, successor_id: str
 ) -> None:
@@ -415,27 +450,14 @@ def _apply_locked(
             else None
         )
         if resumed is not None:
+            # The same checks a first apply runs, less the superseded stamp
+            # this proposal's own earlier run left.
+            _require_applicable(registry, proposal, resuming_successor=resumed[0])
             _refuse_archived(proposal, *resumed)
             return _record_applied(
                 registry, proposal, reason=reason, successor_id=resumed[0]
             )
-    refusal, target = correction_refusal(
-        registry,
-        item_id=proposal.target_id,
-        corrected_content=proposal.corrected_content,
-        reason=proposal.reason,
-        clearance=_CLI_CLEARANCE,
-        pack_id=proposal.pack_id,
-        evidence_uri=proposal.evidence_uri,
-    )
-    if refusal is not None or target is None:
-        message = refusal.message if refusal is not None else "target missing"
-        msg = f"cannot apply {proposal_id}: {message}"
-        raise _RefusedError(
-            msg,
-            EXIT_VALIDATION,
-            refusal=refusal.reason if refusal is not None else "target_missing",
-        )
+    target = _require_applicable(registry, proposal)
 
     own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
     if own is not None:

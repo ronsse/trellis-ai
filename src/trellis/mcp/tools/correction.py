@@ -35,6 +35,13 @@ _propose_lock = threading.Lock()
 #: The line every accepted or repeated proposal ends with.
 PENDING_LINE = "The correction is pending review; the item is unchanged."
 
+#: Why a resolved proposal cannot be filed again, and what to do instead.
+REPROPOSE_LINE = (
+    "A proposal's id comes from the item and the corrected text alone, so the "
+    "same text for the same item always names that proposal, whatever the "
+    "reason; to propose again, change corrected_content."
+)
+
 
 @mcp.tool(auth=trellis_scope(SCOPE_INGEST))
 def propose_correction(
@@ -57,7 +64,9 @@ def propose_correction(
     chunked document, it is archived or already superseded, the text is
     identical or near-identical to the item, or ``corrected_content``,
     ``reason`` or ``evidence_uri`` matches the secret scan. Proposing the same
-    text for the same item again returns the same proposal id.
+    text for the same item again returns the same proposal id and writes
+    nothing, whatever the ``reason``; once that proposal is rejected, change
+    the text to propose again.
 
     Args:
         item_id: Id of the stored document to correct (the backticked id in a
@@ -121,7 +130,7 @@ def propose_correction(
             return f"Correction `{proposal_id}` was already proposed. {PENDING_LINE}"
         return (
             f"Correction `{proposal_id}` was already proposed and has been "
-            f"{status}; nothing was written."
+            f"{status}; nothing was written. {REPROPOSE_LINE}"
         )
     if result.status is not CommandStatus.SUCCESS:
         logger.warning(
