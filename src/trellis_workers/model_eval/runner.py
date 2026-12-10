@@ -19,17 +19,22 @@ With every arm at ``concurrency: 1`` the loop is serial and writes rows in
 case order. When any arm has a higher limit, every arm gets its own thread
 pool of its own size and calls are handed to the pools without waiting, so
 an arm whose pool is full never holds up another arm. Rows then land in
-completion order, and only the calling thread writes them. Each arm's first
-client is built on the calling thread, so an arm that cannot build one fails
-the run before any of its calls is made; under ``per_call`` the later
-clients are built on the arm's worker thread, one per call.
+completion order, as calls complete (while later cases are still being
+prepared), and only the calling thread writes them. If the run fails or is
+interrupted, queued calls are cancelled, and every call that completed, or
+was in flight and then completed, is written before the error re-raises:
+those calls were paid for. Each arm's first client is built on the calling
+thread, so an arm that cannot build one fails the run before any of its own
+calls is made (another arm's may already have been); under ``per_call`` the
+later clients are built on the arm's worker thread, one per call.
 """
 
 from __future__ import annotations
 
+import queue
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -174,7 +179,7 @@ class _Writer:
     """
 
     def __init__(self, loop: _Loop, out_dir: Path) -> None:
-        self._name = loop.name
+        self.name = loop.name
         self._calls = out_dir / loop.calls_file
         self._rows = None if loop.rows_file is None else out_dir / loop.rows_file
 
@@ -184,7 +189,7 @@ class _Writer:
         append_jsonl(self._calls, [call])
         logger.info(
             "model_eval_call",
-            stage=self._name,
+            stage=self.name,
             arm=call["arm"],
             outcome=call["outcome"],
         )
@@ -212,6 +217,27 @@ def _one_call(
 
 
 _Pending = Iterable[tuple[EvalArm, EvalCase, Any]]
+
+
+def _write_finished(writer: _Writer, unwritten: dict[Future[_Rows], None]) -> None:
+    """On the way out of a failed run, write every call that completed.
+
+    A call that raised, was cancelled or is still running is left. A write
+    that fails is logged and the rest are still tried, so the error that
+    stopped the run is the one that surfaces.
+    """
+    for future in list(unwritten):
+        if not future.done() or future.cancelled() or future.exception() is not None:
+            continue
+        del unwritten[future]
+        try:
+            writer.write(*future.result())
+        except Exception as exc:  # the run's own error re-raises below
+            logger.warning(
+                "model_eval_unwritten_call",
+                stage=writer.name,
+                error=type(exc).__name__,
+            )
 
 
 def _drive(
@@ -253,7 +279,17 @@ def _drive(
         )
         for arm in arms
     }
-    futures: list[Future[_Rows]] = []
+    # Submission order, so a drain writes in a stable order. A future leaves
+    # this map before its rows are written, so a write that fails part-way is
+    # never retried (its detail rows would be appended twice).
+    unwritten: dict[Future[_Rows], None] = {}
+    finished: queue.SimpleQueue[Future[_Rows]] = queue.SimpleQueue()
+
+    def write(future: Future[_Rows]) -> None:
+        if future in unwritten:
+            del unwritten[future]
+            writer.write(*future.result())
+
     try:
         for arm, case, prepared in pending_calls:
             build: Callable[[], Any] | None = None
@@ -266,24 +302,33 @@ def _drive(
                 if needs:
                     built_once.add(arm.name)
             attempt_id = uuid.uuid4().hex
-            futures.append(
-                pools[arm.name].submit(
-                    _one_call,
-                    loop,
-                    arm,
-                    case,
-                    prepared,
-                    client,
-                    attempt_id,
-                    settings,
-                    build,
-                )
+            submitted = pools[arm.name].submit(
+                _one_call,
+                loop,
+                arm,
+                case,
+                prepared,
+                client,
+                attempt_id,
+                settings,
+                build,
             )
-        for future in as_completed(futures):
-            writer.write(*future.result())
+            unwritten[submitted] = None
+            submitted.add_done_callback(finished.put)
+            # Rows stream while later cases are still being prepared.
+            while not finished.empty():
+                write(finished.get())
+        while unwritten:
+            write(finished.get())
     except BaseException:
+        # Queued calls are cancelled; calls that finished, and calls already
+        # in flight once they finish, were paid for, so their rows are kept.
         for pool in pools.values():
-            pool.shutdown(wait=True, cancel_futures=True)
+            pool.shutdown(wait=False, cancel_futures=True)
+        _write_finished(writer, unwritten)
+        for pool in pools.values():
+            pool.shutdown(wait=True)
+        _write_finished(writer, unwritten)
         raise
     for pool in pools.values():
         pool.shutdown(wait=True)

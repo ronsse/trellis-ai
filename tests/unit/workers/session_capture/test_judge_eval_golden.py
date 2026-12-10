@@ -18,6 +18,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import random
 import time
 import uuid
 from pathlib import Path
@@ -289,3 +290,62 @@ def test_concurrent_arms_write_the_same_rows_in_completion_order(
         summary.pop("mean_latency_s")
         summary.pop("failed_calls_mean_latency_s")
     assert report == golden
+
+
+def _summarised(
+    tmp_path: Path,
+    name: str,
+    calls: list[str],
+    candidates: list[str],
+) -> dict[str, str]:
+    """``write_summaries`` over the given rows; every file it wrote, and its report."""
+    transcripts, arms_file, gold_file = _paths(tmp_path)
+    out = tmp_path / name
+    out.mkdir(mode=0o700)
+    (out / judge_eval.CALLS_FILE).write_text("".join(calls), encoding="utf-8")
+    (out / judge_eval.CANDIDATES_FILE).write_text("".join(candidates), encoding="utf-8")
+    report = judge_eval.write_summaries(
+        out,
+        judge_eval.load_arms(arms_file),
+        gold=judge_eval.load_gold(gold_file),
+        transcripts_dir=transcripts,
+    )
+    produced = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted(out.iterdir())
+        if path.name not in {judge_eval.CALLS_FILE, judge_eval.CANDIDATES_FILE}
+    }
+    produced["report"] = json.dumps(report, sort_keys=True).replace(
+        str(out), _OUT_PLACEHOLDER
+    )
+    return produced
+
+
+def test_summaries_do_not_depend_on_the_order_rows_arrived_in(
+    tmp_path: Path,
+) -> None:
+    # Concurrent arms write rows in completion order, so the same rows can
+    # reach disk in any order; every file the scorer writes must not care.
+    _fixture(tmp_path)
+    golden = GOLDEN_DIR / "first_run"
+    calls = (golden / "calls.jsonl").read_text(encoding="utf-8").splitlines(True)
+    candidates = (
+        (golden / "candidates.jsonl").read_text(encoding="utf-8").splitlines(True)
+    )
+    assert len(calls) > 3
+    assert len(candidates) > 3
+    baseline = _summarised(tmp_path, "as-recorded", calls, candidates)
+    assert any(name.startswith("unmatched-") for name in baseline)
+    orders = [(calls[::-1], candidates[::-1])]
+    shuffle = random.Random(1325)  # noqa: S311 - a fixed order, not a secret
+    orders.extend(
+        (
+            shuffle.sample(calls, len(calls)),
+            shuffle.sample(candidates, len(candidates)),
+        )
+        for _ in range(3)
+    )
+    for index, (each_calls, each_candidates) in enumerate(orders):
+        assert each_calls != calls
+        produced = _summarised(tmp_path, f"order-{index}", each_calls, each_candidates)
+        assert produced == baseline
