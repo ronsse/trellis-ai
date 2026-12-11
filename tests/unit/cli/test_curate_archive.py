@@ -160,3 +160,99 @@ class TestMarkupIdsSurvive:
 
         assert result.exit_code == EXIT_VALIDATION, result.output
         assert f"no document {doc_id}" in plain(result.output)
+
+
+def _restore_text(*argv: str) -> Any:
+    return runner.invoke(app, ["curate", "restore", *argv])
+
+
+def _restore_json(*argv: str) -> tuple[int, dict[str, Any]]:
+    result = runner.invoke(app, ["curate", "restore", *argv, "--format", "json"])
+    return result.exit_code, json.loads(result.stdout.strip())
+
+
+class TestRestoreRestamps:
+    """``curate restore`` re-stamps what ``curate archive`` cleared (#1372)."""
+
+    def test_a_restamp_exits_zero_in_both_formats(
+        self, registry: StoreRegistry
+    ) -> None:
+        for successor, target in (("doc-a", "doc-old-a"), ("doc-b", "doc-old-b")):
+            _put(registry, successor)
+            _stamp(registry, target, successor)
+            assert _json(successor, "--reason", "withdrawn")[0] == EXIT_OK
+
+        text = _restore_text("--item-id", "doc-a", "--reason", "undo")
+        code, body = _restore_json("--item-id", "doc-b", "--reason", "undo")
+
+        assert text.exit_code == code == EXIT_OK, text.output
+        assert "re-stamped doc-old-a superseded again" in plain(text.output)
+        assert body["status"] == "success"
+        assert body["restamped"] == [
+            {"target_id": "doc-old-b", "successor_id": "doc-b"}
+        ]
+        assert body["restamp_skipped"] == []
+        assert body["restamp_notes"] == []
+        store = registry.knowledge.document_store
+        assert declared_successor(store.get("doc-old-a")["metadata"]) == "doc-a"
+        assert declared_successor(store.get("doc-old-b")["metadata"]) == "doc-b"
+
+    def test_a_skipped_restamp_still_exits_zero_in_both_formats(
+        self, registry: StoreRegistry
+    ) -> None:
+        for successor, target in (("doc-a", "doc-old-a"), ("doc-b", "doc-old-b")):
+            _put(registry, successor)
+            _stamp(registry, target, successor)
+            assert _json(successor, "--reason", "withdrawn")[0] == EXIT_OK
+            registry.knowledge.document_store.delete(target)
+
+        text = _restore_text("--item-id", "doc-a", "--reason", "undo")
+        code, body = _restore_json("--item-id", "doc-b", "--reason", "undo")
+
+        assert text.exit_code == code == EXIT_OK, text.output
+        assert "did not re-stamp doc-old-a superseded by doc-a (target_missing)" in (
+            plain(text.output)
+        )
+        assert body["restamped"] == []
+        assert body["restamp_skipped"] == [
+            {
+                "target_id": "doc-old-b",
+                "successor_id": "doc-b",
+                "reason": "target_missing",
+            }
+        ]
+        assert body["warnings"] == [
+            (
+                "retention.restore: did not re-stamp doc-old-b superseded by "
+                "doc-b (target_missing)"
+            )
+        ]
+
+    def test_no_archive_event_is_named_in_both_formats(
+        self, registry: StoreRegistry
+    ) -> None:
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        _put(registry, "doc-a", {LIFECYCLE_KEY: archived})
+        _put(registry, "doc-b", {LIFECYCLE_KEY: archived})
+
+        text = _restore_text("--item-id", "doc-a", "--reason", "undo")
+        code, body = _restore_json("--item-id", "doc-b", "--reason", "undo")
+
+        assert text.exit_code == code == EXIT_OK, text.output
+        assert "had no stamps to re-stamp (no_archive_event)" in plain(text.output)
+        assert body["restamp_notes"] == [
+            {"doc_id": "doc-b", "note": "no_archive_event"}
+        ]
+
+    @pytest.mark.parametrize("target", MARKUP_IDS)
+    def test_a_restamped_id_prints_verbatim(
+        self, registry: StoreRegistry, target: str
+    ) -> None:
+        _put(registry, "doc-a")
+        _stamp(registry, target, "doc-a")
+        assert _json("doc-a", "--reason", "withdrawn")[0] == EXIT_OK
+
+        text = _restore_text("--item-id", "doc-a", "--reason", "undo")
+
+        assert text.exit_code == EXIT_OK, text.output
+        assert f"re-stamped {target} superseded again" in plain(text.output)

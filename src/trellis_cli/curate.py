@@ -583,6 +583,14 @@ def restore(
     (named, with its code, in ``warnings``) without aborting the rest of
     the batch; the command itself is rejected only when nothing in the
     batch was actually restored.
+
+    A restored document that ``curate archive`` withdrew as a successor gets
+    back the superseded stamps that archive cleared, so the documents it had
+    replaced are withheld again. A target that was since deleted, archived,
+    re-stamped or given another lifecycle is not re-stamped; each one is
+    named with its reason in ``warnings`` and in the JSON
+    ``restamp_skipped``. ``restamp_notes`` names a restored document with no
+    archive record to rebuild from.
     """
     ids = list(item_id)
     if from_file:
@@ -610,8 +618,9 @@ def restore(
         target_type="retention_restore",
         requested_by=requested_by,
     )
+    registry = _get_registry()
     result = build_curate_executor(
-        _get_registry(),
+        registry,
         clearance="restricted",  # trusted: operator CLI
     ).execute(cmd)
 
@@ -631,16 +640,25 @@ def restore(
         raise typer.Exit(code=refusal_exit_code(result))
 
     if output_format == "json":
+        record = _event_record(
+            registry, EventType.RETENTION_RESTORED, result.command_id
+        )
+        # ``None`` when the audit event could not be read back; the message
+        # then carries the emit failure.
         emit_json(
             {
                 "status": result.status.value,
                 "command_id": result.command_id,
                 "message": result.message,
                 "warnings": list(result.warnings),
+                **{
+                    key: record.get(key) if record else None
+                    for key in ("restamped", "restamp_skipped", "restamp_notes")
+                },
             }
         )
     else:
-        console.print(f"[green]✓[/green] {escape(result.message)}")
+        console.print(f"[green]✓[/green] {escape(result.message)}", soft_wrap=True)
         _print_warnings(result.warnings)
 
 
@@ -661,8 +679,9 @@ def archive(
     prune``, so retrieval stops serving the document and ``curate restore``
     un-archives it. Any document stamped superseded by *this* id has that
     stamp cleared in the same command and is served again; the result names
-    each one. Restore does not put a cleared stamp back: the removed records
-    are in the RETENTION_ARCHIVED event's ``cleared_stamps``. Archiving a
+    each one. The removed records are in the RETENTION_ARCHIVED event's
+    ``cleared_stamps``, and ``curate restore`` of this document puts each one
+    back where the target has not moved since. Archiving a
     document that is already archived changes nothing but such a stamp. A
     missing document is refused.
     """
@@ -680,7 +699,11 @@ def archive(
     ).execute(cmd)
 
     refused = result.status in (CommandStatus.FAILED, CommandStatus.REJECTED)
-    record = None if refused else _archive_record(registry, result.command_id)
+    record = (
+        None
+        if refused
+        else _event_record(registry, EventType.RETENTION_ARCHIVED, result.command_id)
+    )
     if output_format == "json":
         payload: dict[str, Any] = {
             "status": result.status.value,
@@ -707,14 +730,20 @@ def archive(
         raise typer.Exit(code=refusal_exit_code(result))
 
 
-def _archive_record(registry: StoreRegistry, command_id: str) -> dict[str, Any] | None:
-    """The ``RETENTION_ARCHIVED`` payload ``command_id`` emitted, if readable."""
+def _event_record(
+    registry: StoreRegistry, event_type: EventType, command_id: str
+) -> dict[str, Any] | None:
+    """The ``event_type`` payload ``command_id`` emitted, if readable."""
     try:
         events = registry.operational.event_log.get_events(
-            event_type=EventType.RETENTION_ARCHIVED, entity_id=command_id, limit=1
+            event_type=event_type, entity_id=command_id, limit=1
         )
     except Exception:
-        logger.warning("curate_archive_record_read_failed", exc_info=True)
+        logger.warning(
+            "curate_event_record_read_failed",
+            event_type=event_type.value,
+            exc_info=True,
+        )
         return None
     return dict(events[0].payload) if events else None
 
