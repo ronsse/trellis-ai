@@ -609,32 +609,136 @@ def test_skipped_exceeds_context_does_not_count_a_timeout(tmp_path: Path) -> Non
     assert summary["skipped_exceeds_context"] == 1
 
 
+_REASON_NAME = "UNAVAILABLE_PROMPT_TOO_LARGE"
+# Import level kept: ``.distill`` is the sibling module, ``..distill`` is not.
+_DISTILL_MODULES = {"distill", ".distill", "trellis_workers.session_capture.distill"}
+
+
+def _folded_str(node: ast.AST) -> str | None:
+    """The string *node* evaluates to when built only from string constants.
+
+    Covers a plain constant (implicit concatenation is already one), ``+``
+    and ``%`` over constants, f-string pieces made of constants, and ``"".join``
+    of a literal list, so a literal split to dodge the guard still reads as
+    the literal. Anything with a name or call in it is ``None``.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded_str(node.left), _folded_str(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _folded_mod(node)
+    if isinstance(node, ast.JoinedStr):
+        pieces: list[str] = []
+        for value in node.values:
+            piece = _folded_str(
+                value.value if isinstance(value, ast.FormattedValue) else value
+            )
+            if piece is None:
+                return None
+            pieces.append(piece)
+        return "".join(pieces)
+    return _folded_join(node)
+
+
+def _folded_mod(node: ast.BinOp) -> str | None:
+    """``"..." % arg`` or ``% (args, ...)`` over string constants, folded."""
+    fmt = _folded_str(node.left)
+    elts = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+    args = [_folded_str(element) for element in elts]
+    if fmt is None or any(arg is None for arg in args):
+        return None
+    try:
+        return fmt % tuple(args)
+    except (TypeError, ValueError):
+        return None
+
+
+def _folded_join(node: ast.AST) -> str | None:
+    """``sep.join([...])`` over string constants, folded; else ``None``."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "join"
+        and len(node.args) == 1
+        and isinstance(node.args[0], (ast.List, ast.Tuple))
+        and not node.keywords
+    ):
+        sep = _folded_str(node.func.value)
+        items: list[str] = []
+        for element in node.args[0].elts:
+            item = _folded_str(element)
+            if item is None:
+                return None
+            items.append(item)
+        return None if sep is None else sep.join(items)
+    return None
+
+
+def _annotated_reason(node: ast.AnnAssign) -> bool:
+    return (
+        isinstance(node.target, ast.Name)
+        and node.target.id == _REASON_NAME
+        and node.value is not None
+    )
+
+
+def _reason_bindings(tree: ast.Module) -> list[str]:
+    """Each module-level binding of the reason name, as source text."""
+    bound: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == _REASON_NAME for t in node.targets
+        ):
+            bound.append(ast.unparse(node.value))
+        elif isinstance(node, ast.AnnAssign) and _annotated_reason(node):
+            assert node.value is not None
+            bound.append(ast.unparse(node.value))
+        elif isinstance(node, ast.ImportFrom):
+            bound.extend(
+                f"{'.' * node.level}{node.module}.{alias.name}"
+                for alias in node.names
+                if (alias.asname or alias.name) == _REASON_NAME
+            )
+    return bound
+
+
+def _is_distills_own(binding: str) -> bool:
+    """*binding* reads the reason from distill, by attribute or import."""
+    module, _, name = binding.rpartition(".")
+    return name == _REASON_NAME and module in _DISTILL_MODULES
+
+
 def assert_no_literal_copy(source: str) -> None:
     """*source* reads the too-large reason from distill and never spells it.
 
     An identity check (``is``) cannot see a literal copy: CPython interns
     short identifier-like strings, so a re-typed ``"prompt_too_large"`` is
-    the same object as production's (#1356 N6). Read the source instead.
+    the same object as production's (#1356 N6). Read the source instead: no
+    string expression built from constants may evaluate to the reason (a
+    split literal included, #1375), and the name is bound exactly once, from
+    distill, by assignment, annotated assignment or ``from ... import``.
     """
     tree = ast.parse(source)
     literal = distill.UNAVAILABLE_PROMPT_TOO_LARGE
-    copies = [
-        node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and node.value == literal
-    ]
+    copies = sorted(
+        {
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.expr) and _folded_str(node) == literal
+        }
+    )
     assert copies == [], f"a literal copy of {literal!r} on lines {copies}"
-    bound = [
-        node.value
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(t, ast.Name) and t.id == "UNAVAILABLE_PROMPT_TOO_LARGE"
-            for t in node.targets
-        )
-    ]
-    assert len(bound) == 1
-    assert ast.unparse(bound[0]) == "distill.UNAVAILABLE_PROMPT_TOO_LARGE"
+    bound = _reason_bindings(tree)
+    assert len(bound) == 1, (
+        f"{_REASON_NAME} must be bound exactly once at module level, from "
+        f"distill; found {len(bound)} binding(s): {bound}"
+    )
+    assert _is_distills_own(bound[0]), (
+        f"{_REASON_NAME} is bound to {bound[0]!r}, not to distill's own "
+        f"constant; read it from distill rather than re-typing it"
+    )
 
 
 _JUDGE_EVAL_SOURCE = Path(judge_eval.__file__).read_text(encoding="utf-8")
@@ -657,13 +761,73 @@ def test_the_too_large_reason_is_productions_own() -> None:
             'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
             'if c.get("unavailable_reason") == "prompt_too_large"',
         ),
+        # A split literal: no single constant equals the reason (#1375).
+        (
+            'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
+            'if c.get("unavailable_reason") == "prompt_" + "too_large"',
+        ),
+        (
+            'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
+            'if c.get("unavailable_reason") == "".join(["prompt_", "too_large"])',
+        ),
+        (
+            'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
+            'if c.get("unavailable_reason") == f"prompt_{\'too\'}_large"',
+        ),
+        (
+            'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
+            'if c.get("unavailable_reason") == "prompt_%s_large" % "too"',
+        ),
+        # Bound twice, or from somewhere other than distill.
+        (
+            "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+            (
+                "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE\n"
+                "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE"
+            ),
+        ),
+        (
+            "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+            "UNAVAILABLE_PROMPT_TOO_LARGE = incremental.UNAVAILABLE_PROMPT_TOO_LARGE",
+        ),
+        # A relative import from a module two levels up is not the sibling.
+        (
+            "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+            "from ..distill import UNAVAILABLE_PROMPT_TOO_LARGE",
+        ),
     ],
 )
 def test_the_literal_copy_guard_catches_a_retyped_reason(old: str, new: str) -> None:
     assert _JUDGE_EVAL_SOURCE.count(old) == 1
     defective = _JUDGE_EVAL_SOURCE.replace(old, new)
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match=r"\S"):
         assert_no_literal_copy(defective)
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "UNAVAILABLE_PROMPT_TOO_LARGE: str = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+        "UNAVAILABLE_PROMPT_TOO_LARGE: Final = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+        (
+            "from trellis_workers.session_capture.distill import "
+            "UNAVAILABLE_PROMPT_TOO_LARGE"
+        ),
+        "from .distill import UNAVAILABLE_PROMPT_TOO_LARGE",
+    ],
+)
+def test_the_literal_copy_guard_accepts_a_harmless_rebinding(binding: str) -> None:
+    # An annotated binding or a direct import still reads distill's own
+    # constant; the guard rejected both (#1375).
+    old = "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE"
+    assert _JUDGE_EVAL_SOURCE.count(old) == 1
+    assert_no_literal_copy(_JUDGE_EVAL_SOURCE.replace(old, binding))
+
+
+def test_the_literal_copy_guard_names_what_it_found() -> None:
+    old = "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE"
+    with pytest.raises(AssertionError, match="found 0 binding"):
+        assert_no_literal_copy(_JUDGE_EVAL_SOURCE.replace(old, "pass"))
 
 
 # ---------------------------------------------------------------------------
@@ -678,10 +842,12 @@ def _placed(
     records: list[dict[str, Any]],
     *rows: tuple[str, str],
     split: int = 2,
+    full_text: bool = True,
 ) -> tuple[list[GoldMemory], Any]:
     """Place gold *rows* (text, evidence) on ``s1.jsonl`` split at *split*."""
     transcripts = tmp_path / "placed"
     write_transcript(transcripts / "s1.jsonl", records)
+    turns_total = len(parse_session(transcripts / "s1.jsonl").turns)
     gold = {
         "s1.jsonl": [
             GoldMemory(transcript_id="s1.jsonl", text=text, evidence=evidence)
@@ -693,10 +859,12 @@ def _placed(
             "case_kind": CASE_KIND_INCREMENTAL,
             "source_transcript_id": "s1.jsonl",
             "split_turn": split,
-            "turns_total": len(records),
+            "turns_total": turns_total,
         }
     ]
-    derived, placement = judge_eval.incremental_gold(gold, calls, transcripts)
+    derived, placement = judge_eval.incremental_gold(
+        gold, calls, transcripts, full_text=full_text
+    )
     return derived[_INC_ID], placement
 
 
@@ -951,22 +1119,33 @@ def _tool_output_gold(transcript_id: str = "s1.jsonl") -> GoldMemory:
     )
 
 
+def _nowhere_gold(transcript_id: str = "s1.jsonl") -> GoldMemory:
+    """The new candidate's wording, evidence quoted nowhere in the transcript
+    (not even in tool I/O), so placement cannot locate it."""
+    return GoldMemory(
+        transcript_id=transcript_id,
+        text=f"{_NEW_CANDIDATE['title']} {_NEW_CANDIDATE['memory']}",
+        evidence="a quote that this transcript never contains anywhere",
+    )
+
+
 def test_a_candidate_paired_with_an_unlocated_row_leaves_precision(
     tmp_path: Path,
 ) -> None:
     # The reproduction from #1356: the same candidate on the same transcript
     # is a perfect score as a full case, and was precision 0.0 as an
     # incremental one, because its gold row was excluded and it was not.
+    # #1356 used evidence quoting tool output; since #1375 placement finds
+    # that, so the unlocated row here quotes nothing in the transcript.
     transcripts, out = _dirs(tmp_path)
     write_transcript(transcripts / "s1.jsonl", _two_part_with_tool_output("s-1356"))
-    assert _TOOL_OUTPUT not in parse_session(transcripts / "s1.jsonl").salient_text
     report = run_eval(
         transcripts,
         [_arm("a")],
         out,
         client_factory=_factory(UsageClient([candidates_json(_NEW_CANDIDATE)])),
         local_of=_remote,
-        gold={"s1.jsonl": [_tool_output_gold()]},
+        gold={"s1.jsonl": [_nowhere_gold()]},
         case_kinds=(CASE_KIND_FULL, CASE_KIND_INCREMENTAL),
     )
     full = report["arms"]["a"]["gold"]
@@ -979,12 +1158,17 @@ def test_a_candidate_paired_with_an_unlocated_row_leaves_precision(
     assert gold["placement"]["gold_rows_unlocated_excluded"] == 1
     assert gold["gold_rows"] == 0
     assert gold["candidates_paired_with_unlocated_excluded"] == 1
+    assert gold["greedy_candidates_paired_with_unlocated_excluded"] == 1
     assert gold["matched"] == 0
     # Neither denominator has anything left: unscored, not a miss.
     assert gold["precision"] is None
     assert gold["recall"] is None
     assert (out / "unmatched-candidates-a-incremental.jsonl").read_text() == ""
     assert (out / "unmatched-gold-a-incremental.jsonl").read_text() == ""
+    excluded = (out / "excluded-candidates-a-incremental.jsonl").read_text()
+    assert [json.loads(line)["title"] for line in excluded.splitlines()] == [
+        _NEW_CANDIDATE["title"]
+    ]
     inter = report["incremental_intersection"]["arms"]["a"]
     assert inter["candidates_paired_with_unlocated_excluded"] == 1
     assert inter["precision"] is None
@@ -1002,10 +1186,11 @@ def _match(
 
 
 def test_two_candidates_and_one_unlocated_row_pair_one_to_one() -> None:
-    # Decision: one-to-one, as the full case scores it. The first candidate
-    # takes the unlocated row and leaves both denominators; the second has
-    # nothing left to pair with and is a precision miss, exactly as the
-    # second of two restatements of one gold row is in a full case.
+    # Decision: one-to-one, as the full case scores it. One candidate takes
+    # the unlocated row and leaves both denominators; the other has nothing
+    # left to pair with and is a precision miss, exactly as the second of
+    # two restatements of one gold row is in a full case. Which one is
+    # decided by content (#1375), here the reworded one is left.
     reworded = {**_NEW_CANDIDATE, "title": "Quuxbar signing certificate rotation due"}
     found = _match([_NEW_CANDIDATE, reworded], [], [_tool_output_gold(_INC_ID)])
     assert found.paired_with_excluded == 1
@@ -1017,8 +1202,9 @@ def test_two_candidates_and_one_unlocated_row_pair_one_to_one() -> None:
 
 
 def test_a_tie_between_a_kept_and_an_unlocated_row_goes_to_the_kept_row() -> None:
-    # Decision: the kept rows come first in the one greedy pass, so on an
-    # equal score the candidate is a hit on the located row, not dropped.
+    # Decision: after pairs and score, the assignment maximises pairs with
+    # located rows, so on an equal score the candidate is a hit on the
+    # located row, not dropped.
     located = GoldMemory(
         transcript_id=_INC_ID, text=_NEW_CANDIDATE["memory"], evidence=_NEW_QUOTE
     )
@@ -1030,6 +1216,27 @@ def test_a_tie_between_a_kept_and_an_unlocated_row_goes_to_the_kept_row() -> Non
     assert (found.matched, found.accepted, found.gold_rows) == (1, 1, 1)
     # The unlocated row it left unpaired is excluded, never a recall miss.
     assert found.unmatched_gold == []
+
+
+def test_the_kept_row_wins_a_tie_whatever_else_is_in_the_case() -> None:
+    # The tie goes to the located row because the assignment ranks located
+    # pairs, not because of where the rows sit: with an unpaired candidate
+    # sorted ahead of the tied one, column order alone hands it the
+    # unlocated row (#1375).
+    located = GoldMemory(
+        transcript_id=_INC_ID, text=_NEW_CANDIDATE["memory"], evidence=_NEW_QUOTE
+    )
+    unlocated = _tool_output_gold(_INC_ID)
+    # Same keys as the tied candidate, and evidence that sorts first.
+    stray = good_candidate(
+        title="zz", memory="zz", evidence="aaa a quote no gold row contains"
+    )
+    assert judge_eval._match_score(stray, located) is None
+    assert judge_eval._match_score(stray, unlocated) is None
+    for order in ([stray, _NEW_CANDIDATE], [_NEW_CANDIDATE, stray]):
+        found = _match(order, [located], [unlocated])
+        assert found.paired_with_excluded == 0
+        assert (found.matched, found.accepted, found.gold_rows) == (1, 2, 1)
 
 
 def test_a_better_score_on_the_unlocated_row_takes_the_candidate() -> None:
@@ -1149,3 +1356,230 @@ def test_an_empty_transcript_is_skipped_as_empty_not_as_too_short(
     assert client.calls == []
     (call,) = _rows(out / judge_eval.CALLS_FILE)
     assert call["outcome"] == judge_eval.OUTCOME_SKIPPED_EMPTY
+
+
+# ---------------------------------------------------------------------------
+# Placement against the full text, tool I/O included (#1375)
+# ---------------------------------------------------------------------------
+
+_COMMAND = "openssl x509 -enddate -noout -in quuxbar-signing.pem"
+
+
+def _tool_call(
+    session_id: str, use_id: str, command: str, output: str
+) -> list[dict[str, Any]]:
+    """A tool call with *command*, then its *output*: two records, no turn.
+
+    The call carries no text block, so it adds no turn and the I/O falls
+    between the turns around it.
+    """
+    call = assistant_turn("", "Bash", session_id=session_id, use_id=use_id)
+    call["message"]["content"] = [
+        {**call["message"]["content"][1], "input": {"command": command}}
+    ]
+    result = {
+        "type": "user",
+        "uuid": f"u-fake-tool-output-{use_id}",
+        "sessionId": session_id,
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": use_id,
+                    "content": [{"type": "text", "text": output}],
+                    "is_error": False,
+                }
+            ],
+        },
+    }
+    return [call, result]
+
+
+def test_a_row_quoting_new_part_tool_output_is_located_and_kept(
+    tmp_path: Path,
+) -> None:
+    records = _two_part_with_tool_output("s-full-new")
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert [row.evidence for row in kept] == [_TOOL_OUTPUT]
+    assert placement.unlocated_excluded == 0
+    assert placement.full_text_kept == 1
+    assert placement.as_dict()["gold_rows_kept_by_full_text"] == 1
+
+
+def test_without_the_full_text_the_same_row_is_unlocated(tmp_path: Path) -> None:
+    # The measurement arm, and the behaviour before #1375.
+    records = _two_part_with_tool_output("s-full-off")
+    kept, placement = _placed(
+        tmp_path, records, ("t", _TOOL_OUTPUT), split=2, full_text=False
+    )
+    assert kept == []
+    assert placement.unlocated_excluded == 1
+    assert placement.full_text_kept == 0
+
+
+def test_a_row_quoting_a_tool_input_is_located(tmp_path: Path) -> None:
+    records = _two_part("s-full-input")
+    records[3:3] = _tool_call("s-full-input", "t-in", _COMMAND, "notAfter=never")
+    kept, placement = _placed(tmp_path, records, ("t", _COMMAND), split=2)
+    assert [row.evidence for row in kept] == [_COMMAND]
+    assert placement.full_text_kept == 1
+
+
+def test_a_row_quoting_prior_part_tool_output_is_the_prior_parts(
+    tmp_path: Path,
+) -> None:
+    # The repeat blind spot: such a row was unlocated, so a candidate
+    # repeating it left precision instead of being scored as a repeat.
+    records = _two_part("s-full-prior")
+    records[1:1] = _tool_call("s-full-prior", "t-prior", "ls", _TOOL_OUTPUT)
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert kept == []
+    assert placement.prior_only_excluded == 1
+    assert placement.full_text_prior_only == 1
+    assert placement.unlocated_excluded == 0
+
+
+def test_tool_io_between_the_parts_belongs_to_the_prior_part(tmp_path: Path) -> None:
+    # Output read after the last prior turn and before the first new one was
+    # seen before the split.
+    records = _two_part("s-full-edge")
+    records[2:2] = _tool_call("s-full-edge", "t-edge", "ls", _TOOL_OUTPUT)
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert kept == []
+    assert placement.full_text_prior_only == 1
+
+
+def test_a_row_salient_text_places_never_moves(tmp_path: Path) -> None:
+    # Salient text first: a new-part quote also in prior tool output stays
+    # kept, and a prior-part quote also in new tool output stays excluded.
+    records = _two_part("s-full-stay")
+    records[1:1] = _tool_call("s-full-stay", "t-a", "cat a", _NEW_QUOTE)
+    records[5:5] = _tool_call("s-full-stay", "t-b", "cat b", _PRIOR_QUOTE)
+    kept, placement = _placed(
+        tmp_path, records, ("t", _NEW_QUOTE), ("u", _PRIOR_QUOTE), split=2
+    )
+    assert [row.evidence for row in kept] == [_NEW_QUOTE]
+    assert placement.prior_only_excluded == 1
+    assert (placement.full_text_kept, placement.full_text_prior_only) == (0, 0)
+
+
+def test_sidechain_tool_output_is_dropped_as_its_turns_are(tmp_path: Path) -> None:
+    records = _two_part("s-full-side")
+    side = _tool_call("s-full-side", "t-side", "ls", _TOOL_OUTPUT)
+    for record in side:
+        record["isSidechain"] = True
+    records[3:3] = side
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert kept == []
+    assert placement.unlocated_excluded == 1
+
+
+def test_an_all_sidechain_file_keeps_its_tool_output(tmp_path: Path) -> None:
+    # With no main thread parse_session keeps sidechain turns, so the full
+    # read must keep sidechain tool I/O too rather than drop it always.
+    records = _two_part("s-full-allside")
+    records[3:3] = _tool_call("s-full-allside", "t-all", "ls", _TOOL_OUTPUT)
+    for record in records:
+        record["isSidechain"] = True
+    assert len(_parse_turns(records, tmp_path)) == 4
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert [row.evidence for row in kept] == [_TOOL_OUTPUT]
+    assert placement.full_text_kept == 1
+
+
+def test_a_bare_string_tool_result_is_read(tmp_path: Path) -> None:
+    records = _two_part("s-full-bare")
+    call = _tool_call("s-full-bare", "t-bare", "ls", _TOOL_OUTPUT)
+    call[1]["message"]["content"][0]["content"] = _TOOL_OUTPUT
+    records[3:3] = call
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert [row.evidence for row in kept] == [_TOOL_OUTPUT]
+    assert placement.full_text_kept == 1
+
+
+def test_a_tool_input_nested_past_the_recursion_limit_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    # A tool input that parses as JSON but is nested deeper than the
+    # interpreter will recurse must not crash placement: the transcript is
+    # counted as unavailable to the full read (#1375 review N2).
+    depth = next((d for d in (600, 1200, 2000) if _parses_but_overflows(d)), None)
+    assert depth is not None, "no depth both parses and overflows here"
+    records = _two_part_with_tool_output("s-full-deep")
+    deep = _tool_call("s-full-deep", "t-deep", "ls", "notAfter=never")[0]
+    deep["message"]["content"][0]["input"] = {"command": "@@DEEP@@"}
+    records[3:3] = [deep]
+    path = tmp_path / "placed" / "s1.jsonl"
+    write_transcript(path, records)
+    nested = "[" * depth + '"x"' + "]" * depth
+    path.write_text(
+        path.read_text(encoding="utf-8").replace('"@@DEEP@@"', nested),
+        encoding="utf-8",
+    )
+    digest = parse_session(path)
+    assert judge_eval._full_parts_at(path, 2, digest) is None
+    kept, placement = judge_eval.incremental_gold(
+        {
+            "s1.jsonl": [
+                GoldMemory(transcript_id="s1.jsonl", text="t", evidence=_TOOL_OUTPUT)
+            ]
+        },
+        [
+            {
+                "case_kind": CASE_KIND_INCREMENTAL,
+                "source_transcript_id": "s1.jsonl",
+                "split_turn": 2,
+                "turns_total": len(digest.turns),
+            }
+        ],
+        path.parent,
+    )
+    assert kept[_INC_ID] == []
+    assert placement.unlocated_excluded == 1
+    assert placement.as_dict()["transcripts_full_text_unavailable"] == 1
+
+
+def _parses_but_overflows(depth: int) -> bool:
+    nested = "[" * depth + '"x"' + "]" * depth
+    try:
+        value = json.loads(nested)
+    except RecursionError:
+        return False
+    try:
+        judge_eval._tool_input_text(value)
+    except RecursionError:
+        return True
+    return False
+
+
+def _parse_turns(records: list[dict[str, Any]], tmp_path: Path) -> list[Any]:
+    path = tmp_path / "probe" / "s1.jsonl"
+    write_transcript(path, records)
+    return list(parse_session(path).turns)
+
+
+def test_the_full_text_refuses_a_transcript_whose_turns_disagree(
+    tmp_path: Path,
+) -> None:
+    # The guard that keeps a row from being placed on the wrong side: the
+    # full read must see exactly the digest's turns, or it reads nothing.
+    path = tmp_path / "s1.jsonl"
+    write_transcript(path, _two_part_with_tool_output("s-full-guard"))
+    digest = parse_session(path)
+    assert judge_eval._full_parts_at(path, 2, digest) is not None
+    other = tmp_path / "s2.jsonl"
+    write_transcript(other, _two_part("s-full-other")[:3])
+    assert judge_eval._full_parts_at(path, 2, parse_session(other)) is None
+    assert judge_eval._full_parts_at(tmp_path / "missing.jsonl", 2, digest) is None
+
+
+def test_a_full_text_mismatch_is_counted_and_leaves_the_row_unlocated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(judge_eval, "_full_parts_at", lambda *a, **k: None)
+    records = _two_part_with_tool_output("s-full-miss")
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert kept == []
+    assert placement.unlocated_excluded == 1
+    assert placement.as_dict()["transcripts_full_text_unavailable"] == 1

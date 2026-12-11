@@ -66,6 +66,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -81,6 +82,7 @@ from trellis.llm.routing import LLMConsumer, LLMRoutingError
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 from trellis_workers.model_eval import files as eval_files
+from trellis_workers.model_eval.assignment import Weight, max_weight_assignment
 from trellis_workers.model_eval.contract import (
     CORE_CALL_COLUMNS,
     CallResult,
@@ -1220,10 +1222,74 @@ def _match_score(candidate: Mapping[str, Any], gold: GoldMemory) -> float | None
     return score if score >= JACCARD_THRESHOLD else None
 
 
+def _canonical(value: Mapping[str, Any]) -> str:
+    """A content key that orders rows independently of where they came from."""
+    return json.dumps(dict(value), sort_keys=True, default=str)
+
+
 def match_gold(
+    candidates: Sequence[Mapping[str, Any]],
+    gold: Sequence[GoldMemory],
+    *,
+    kept: int | None = None,
+) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+    """Optimal one-to-one match of candidates to gold rows (#1375).
+
+    Of every one-to-one pairing over :func:`_match_score`, the one returned
+    has the most pairs, then the highest total score, then the most pairs
+    with the first *kept* gold rows (default: all of them; an incremental
+    case passes its located rows first and its unlocated rows after, so a
+    tie goes to a located row). Ties left after that are broken by content,
+    not by position: candidates and gold rows are put in a canonical order
+    before the assignment, so neither list's order changes the result.
+
+    Returns ``(pairs, unmatched_candidate_indexes, unmatched_gold_indexes)``,
+    each sorted, as :func:`match_gold_greedy` does.
+    """
+    kept_rows = len(gold) if kept is None else kept
+    c_order = sorted(
+        range(len(candidates)), key=lambda i: (_canonical(candidates[i]), i)
+    )
+    g_order = sorted(
+        range(len(gold)),
+        key=lambda j: (j >= kept_rows, _canonical(gold[j].model_dump()), j),
+    )
+    weights: list[list[Weight | None]] = []
+    for c_index in c_order:
+        line: list[Weight | None] = []
+        for g_index in g_order:
+            score = _match_score(candidates[c_index], gold[g_index])
+            line.append(
+                None
+                if score is None
+                else (
+                    Fraction(1),
+                    Fraction(score),
+                    Fraction(1 if g_index < kept_rows else 0),
+                )
+            )
+        weights.append(line)
+    pairs = sorted(
+        (c_order[row], g_order[col]) for row, col in max_weight_assignment(weights)
+    )
+    paired_candidates = {c for c, _ in pairs}
+    paired_gold = {g for _, g in pairs}
+    return (
+        pairs,
+        [i for i in range(len(candidates)) if i not in paired_candidates],
+        [i for i in range(len(gold)) if i not in paired_gold],
+    )
+
+
+def match_gold_greedy(
     candidates: Sequence[Mapping[str, Any]], gold: Sequence[GoldMemory]
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
     """Greedy one-to-one match, candidates in order, each to its best gold row.
+
+    The matcher before #1375, kept for one release so the summaries can show
+    its figures (``greedy_*``) beside :func:`match_gold`'s. It depends on the
+    order of both lists: a tie goes to the earlier gold row, and a candidate
+    can take a row a later candidate needed.
 
     Returns ``(pairs, unmatched_candidate_indexes, unmatched_gold_indexes)``.
     """
@@ -1366,6 +1432,13 @@ class _CasePlacement:
     prior_only_excluded: int = 0
     unplaceable_kept: int = 0
     unavailable: bool = False
+    #: Rows salient text did not place that the full text (tool I/O
+    #: included) placed in the new part (kept) or the prior part (excluded,
+    #: and also counted in ``prior_only_excluded``).
+    full_text_kept: int = 0
+    full_text_prior_only: int = 0
+    #: The full text was needed but did not read back to the digest's turns.
+    full_text_unavailable: bool = False
     #: Rows found in neither part. Left out of the gold, but still offered to
     #: the matcher (:func:`_gold_match`), so a candidate that matches one is
     #: left out of precision rather than scored as a miss.
@@ -1405,11 +1478,26 @@ class _GoldPlacement:
     def transcripts_unavailable(self) -> int:
         return sum(1 for case in self.cases.values() if case.unavailable)
 
+    @property
+    def full_text_kept(self) -> int:
+        return sum(case.full_text_kept for case in self.cases.values())
+
+    @property
+    def full_text_prior_only(self) -> int:
+        return sum(case.full_text_prior_only for case in self.cases.values())
+
+    @property
+    def full_text_unavailable(self) -> int:
+        return sum(1 for case in self.cases.values() if case.full_text_unavailable)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "rule": (
                 "evidence is compared as the gold matcher compares it "
-                "(case-folded, punctuation dropped); a row whose evidence is "
+                "(case-folded, punctuation dropped), in the salient text first "
+                "and, for a row found in neither salient part, in the full text "
+                "with tool input and output (gold_rows_kept_by_full_text, "
+                "gold_rows_prior_only_by_full_text); a row whose evidence is "
                 "found in the whole prior part and not in the new part is the "
                 "prior part's and is left out; a row whose evidence is found in "
                 "neither part cannot be located and is left out, and a "
@@ -1426,15 +1514,21 @@ class _GoldPlacement:
             "gold_rows_unlocated_excluded": self.unlocated_excluded,
             "gold_rows_unplaceable_kept": self.unplaceable_kept,
             "transcripts_placement_unavailable": self.transcripts_unavailable,
+            "gold_rows_kept_by_full_text": self.full_text_kept,
+            "gold_rows_prior_only_by_full_text": self.full_text_prior_only,
+            "transcripts_full_text_unavailable": self.full_text_unavailable,
         }
 
 
-def _parts_at(path: Path, split: int, turns_total: int) -> tuple[str, str] | None:
+def _parts_at(
+    path: Path, split: int, turns_total: int
+) -> tuple[str, str, SessionDigest] | None:
     """The salient text before and from turn *split*; ``None`` if it changed.
 
     The prior part here is every turn before the split, not the tail the
     judge was shown (:func:`repeat_check` reads that): placement asks whose
-    gold row it is, and the whole prior part was judged before.
+    gold row it is, and the whole prior part was judged before. The digest
+    rides along for :func:`_full_parts_at`.
     """
     try:
         digest = parse_session(path)
@@ -1447,13 +1541,134 @@ def _parts_at(path: Path, split: int, turns_total: int) -> tuple[str, str] | Non
     return (
         incremental._salient_before(digest, split),
         incremental.slice_digest(digest, split).salient_text,
+        digest,
     )
 
 
-def incremental_gold(
+def _tool_input_text(value: Any) -> list[str]:
+    """Every string leaf of a ``tool_use`` input, in order (keys dropped)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _tool_input_text(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _tool_input_text(item)]
+    return []
+
+
+def _tool_result_text(content: Any) -> list[str]:
+    """A ``tool_result``'s text: a bare string, or its ``text`` blocks."""
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+    return []
+
+
+def _record_events(record: Any) -> list[tuple[bool, bool, str]]:
+    """One transcript record's ``(is_turn, sidechain, text)`` events, in order.
+
+    Turns as :func:`~trellis_workers.session_capture.transcripts.parse_session`
+    reads them (non-empty ``text`` blocks, or a non-empty string content, of
+    user and assistant records); tool I/O as every string of a ``tool_use``
+    input and the text of a ``tool_result``.
+    """
+    if not isinstance(record, dict) or record.get("type") not in ("user", "assistant"):
+        return []
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return []
+    sidechain = bool(record.get("isSidechain"))
+    content = message.get("content")
+    if isinstance(content, str):
+        return [(True, sidechain, content.strip())] if content.strip() else []
+    events: list[tuple[bool, bool, str]] = []
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text.strip():
+                events.append((True, sidechain, text.strip()))
+        elif kind == "tool_use":
+            events.extend(
+                (False, sidechain, text)
+                for text in _tool_input_text(block.get("input"))
+            )
+        elif kind == "tool_result":
+            events.extend(
+                (False, sidechain, text)
+                for text in _tool_result_text(block.get("content"))
+            )
+    return events
+
+
+def _full_parts_at(
+    path: Path, split: int, digest: SessionDigest
+) -> tuple[str, str] | None:
+    """The full text before and from turn *split*, tool I/O included.
+
+    Salient text drops every ``tool_use`` input and ``tool_result`` output,
+    so a gold row quoting a command or its output is never found there
+    (#1375). This reads the transcript again and keeps them, each placed
+    where it falls between the natural-language turns: tool I/O before turn
+    *split* is the prior part's, from it on the new part's. Turns are read
+    as :func:`~trellis_workers.session_capture.transcripts.parse_session`
+    reads them (``text`` blocks of user and assistant records, sidechain
+    records dropped when the file has a main thread), and the result is
+    ``None`` unless those turns are exactly *digest*'s, so a disagreement
+    leaves a row unlocated rather than placed on the wrong side.
+
+    Offline and eval-only: the text is only searched for gold evidence, and
+    nothing read here is written, logged or sent.
+    """
+    # (is_turn, sidechain, text) in transcript order.
+    events: list[tuple[bool, bool, str]] = []
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line) if line.strip() else None
+                except (ValueError, RecursionError):
+                    continue
+                events.extend(_record_events(record))
+    except (OSError, UnicodeDecodeError, RecursionError):
+        # RecursionError: a tool input nested past the interpreter's limit.
+        # Unreadable as a whole rather than read without that record, so
+        # the transcript is counted as unavailable.
+        return None
+    if any(is_turn and not side for is_turn, side, _ in events):
+        events = [event for event in events if not event[1]]
+    if [text for is_turn, _, text in events if is_turn] != [
+        turn.text for turn in digest.turns
+    ]:
+        return None
+    prior: list[str] = []
+    new: list[str] = []
+    turns_seen = 0
+    for is_turn, _, text in events:
+        if is_turn:
+            turns_seen += 1
+        # A turn's index is turns_seen - 1, and tool I/O goes with the last
+        # turn before it: I/O between turn split - 1 and turn split (or
+        # before the first turn) is the prior part's.
+        (prior if turns_seen - 1 < split else new).append(text)
+    return "\n".join(prior), "\n".join(new)
+
+
+def incremental_gold(  # noqa: PLR0912 - one placement rule, read top to bottom
     gold: Mapping[str, list[GoldMemory]],
     calls: Iterable[Mapping[str, Any]],
     transcripts_dir: Path | None,
+    *,
+    full_text: bool = True,
 ) -> tuple[dict[str, list[GoldMemory]], _GoldPlacement]:
     """Gold for incremental cases, keyed by incremental case id.
 
@@ -1470,6 +1685,12 @@ def incremental_gold(
     recorded call row; without *transcripts_dir*, or when the transcript no
     longer parses to the recorded turn count, every row is kept and the
     transcript counted.
+
+    Salient text is searched first. A row found in neither salient part is
+    then looked for in the full text, tool input and output included
+    (:func:`_full_parts_at`), and placed by the same rule; a row salient text
+    places never moves (#1375). *full_text* ``False`` skips that step, to
+    measure what it changes.
     """
     splits: dict[str, tuple[int, int]] = {}
     for call in calls:
@@ -1487,26 +1708,48 @@ def incremental_gold(
         recorded = splits.get(transcript_id)
         if recorded is not None:
             case = placement.cases[case_id] = _CasePlacement()
-            parts = (
-                None
-                if transcripts_dir is None
-                else _parts_at(transcripts_dir / transcript_id, *recorded)
-            )
-            if parts is None:
+            path = None if transcripts_dir is None else transcripts_dir / transcript_id
+            parts = None if path is None else _parts_at(path, *recorded)
+            if path is None or parts is None:
                 case.unavailable = True
             else:
-                prior, new = (normalise_text(part) for part in parts)
+                prior, new = (normalise_text(part) for part in parts[:2])
+                # Read only when a row needs it: (prior, new) or None.
+                full: tuple[str, str] | None = None
+                full_read = False
                 kept = []
                 for row in rows:
                     needle = normalise_text(row.evidence)
                     if len(needle) < MIN_EVIDENCE_CHARS:
                         case.unplaceable_kept += 1
-                    elif needle not in new:
-                        if needle in prior:
+                    elif needle in new:
+                        pass
+                    elif needle in prior:
+                        case.prior_only_excluded += 1
+                        continue
+                    else:
+                        # Salient text first, so a row it places never moves;
+                        # only a row it cannot place is looked for in the
+                        # full text, tool I/O included (#1375).
+                        if full_text and not full_read:
+                            full_read = True
+                            found = _full_parts_at(path, recorded[0], parts[2])
+                            if found is None:
+                                case.full_text_unavailable = True
+                            else:
+                                full = (
+                                    normalise_text(found[0]),
+                                    normalise_text(found[1]),
+                                )
+                        if full is not None and needle in full[1]:
+                            case.full_text_kept += 1
+                        elif full is not None and needle in full[0]:
                             case.prior_only_excluded += 1
+                            case.full_text_prior_only += 1
+                            continue
                         else:
                             case.unlocated.append(row)
-                        continue
+                            continue
                     kept.append(row)
         derived[case_id] = kept
     return derived, placement
@@ -1523,6 +1766,13 @@ class _GoldMatch(NamedTuple):
     #: Accepted candidates paired with an excluded (unlocated) row: in
     #: neither denominator, and not in ``accepted``.
     paired_with_excluded: int
+    #: Those candidates themselves, for ``excluded-candidates-*.jsonl``.
+    excluded_candidates: list[Mapping[str, Any]]
+    #: The same three counts under :func:`match_gold_greedy`, the matcher
+    #: before #1375, reported as ``greedy_*`` for one release.
+    greedy_matched: int
+    greedy_accepted: int
+    greedy_paired_with_excluded: int
 
 
 def _gold_match(
@@ -1535,13 +1785,16 @@ def _gold_match(
 
     *excluded* holds rows left out of the gold that the matcher still pairs
     with (an incremental case's unlocated rows, :func:`incremental_gold`).
-    They are matched in the same greedy pass, after the kept rows, so a tie
-    goes to a kept row. A candidate paired with one leaves the precision
-    denominator and is counted; an excluded row is never a recall miss.
+    They are matched in the same assignment as the kept rows, a tie going to
+    a kept row (:func:`match_gold`). A candidate paired with one leaves the
+    precision denominator and is counted; an excluded row is never a recall
+    miss. The greedy figures are computed beside, over the same rows.
     """
     unmatched_candidates: list[Mapping[str, Any]] = []
     unmatched_gold: list[dict[str, Any]] = []
+    excluded_candidates: list[Mapping[str, Any]] = []
     matched = accepted_total = gold_total = paired_excluded = 0
+    greedy_matched = greedy_accepted = greedy_excluded = 0
     for transcript_id in sorted(transcript_ids):
         rows = [
             c
@@ -1550,14 +1803,22 @@ def _gold_match(
         ]
         refs = list(gold.get(transcript_id, []))
         extra = list((excluded or {}).get(transcript_id, []))
-        pairs, lone_candidates, lone_gold = match_gold(rows, refs + extra)
-        dropped = sum(1 for _, g_index in pairs if g_index >= len(refs))
-        paired_excluded += dropped
-        matched += len(pairs) - dropped
-        accepted_total += len(rows) - dropped
+        pairs, lone_candidates, lone_gold = match_gold(
+            rows, refs + extra, kept=len(refs)
+        )
+        dropped = [c_index for c_index, g_index in pairs if g_index >= len(refs)]
+        paired_excluded += len(dropped)
+        excluded_candidates.extend(rows[i] for i in dropped)
+        matched += len(pairs) - len(dropped)
+        accepted_total += len(rows) - len(dropped)
         gold_total += len(refs)
         unmatched_candidates.extend(rows[i] for i in lone_candidates)
         unmatched_gold.extend(refs[i].model_dump() for i in lone_gold if i < len(refs))
+        greedy_pairs, _, _ = match_gold_greedy(rows, refs + extra)
+        greedy_dropped = sum(1 for _, g in greedy_pairs if g >= len(refs))
+        greedy_excluded += greedy_dropped
+        greedy_matched += len(greedy_pairs) - greedy_dropped
+        greedy_accepted += len(rows) - greedy_dropped
     return _GoldMatch(
         matched,
         accepted_total,
@@ -1565,7 +1826,40 @@ def _gold_match(
         unmatched_candidates,
         unmatched_gold,
         paired_excluded,
+        excluded_candidates,
+        greedy_matched,
+        greedy_accepted,
+        greedy_excluded,
     )
+
+
+#: How the ``greedy_*`` figures beside each gold block were matched.
+GREEDY_FIGURES_NOTE = (
+    "greedy_* figures: the matcher before #1375 (candidates in order, each to "
+    "its best remaining gold row, a tie to the earlier row), over the same "
+    "rows, kept for one release so the shift to the optimal assignment is "
+    "visible; the unprefixed figures are primary"
+)
+
+
+def _figures(found: _GoldMatch, *, incremental: bool) -> dict[str, Any]:
+    """The scored figures of one :func:`_gold_match`, optimal and greedy."""
+    figures: dict[str, Any] = {
+        "matched": found.matched,
+        "precision": _rate(found.matched, found.accepted),
+        "recall": _rate(found.matched, found.gold_rows),
+        "greedy_matched": found.greedy_matched,
+        "greedy_precision": _rate(found.greedy_matched, found.greedy_accepted),
+        "greedy_recall": _rate(found.greedy_matched, found.gold_rows),
+    }
+    if incremental:
+        figures["candidates_paired_with_unlocated_excluded"] = (
+            found.paired_with_excluded
+        )
+        figures["greedy_candidates_paired_with_unlocated_excluded"] = (
+            found.greedy_paired_with_excluded
+        )
+    return figures
 
 
 def _gold_block(
@@ -1597,34 +1891,44 @@ def _gold_block(
         completed,
         None if placement is None else placement.unlocated_rows(),
     )
-    matched, accepted_total, gold_total = found.matched, found.accepted, found.gold_rows
-    for name, payload in (
+    outputs: list[tuple[str, Sequence[Mapping[str, Any]]]] = [
         (
             f"unmatched-candidates-{arm.name}{file_suffix}.jsonl",
             found.unmatched_candidates,
         ),
         (f"unmatched-gold-{arm.name}{file_suffix}.jsonl", found.unmatched_gold),
-    ):
+    ]
+    if placement is not None:
+        # The candidates that left precision by pairing with an unlocated
+        # row, so candidates_paired_with_unlocated_excluded can be audited.
+        outputs.append(
+            (
+                f"excluded-candidates-{arm.name}{file_suffix}.jsonl",
+                found.excluded_candidates,
+            )
+        )
+    for name, payload in outputs:
         write_private(
             out_dir / name,
             "".join(json.dumps(row, sort_keys=True) + "\n" for row in payload),
         )
     block: dict[str, Any] = {
         "matcher": (
-            "greedy one-to-one over accepted candidates: evidence-quote "
-            f"containment (contained side >= {MIN_EVIDENCE_CHARS} chars), else "
-            f"normalised token Jaccard >= {JACCARD_THRESHOLD}"
+            "optimal one-to-one assignment over accepted candidates (most "
+            "pairs, then highest total score"
+            + (", then most located rows" if placement is not None else "")
+            + ", remaining ties by content, not order): evidence-quote "
+            f"containment (contained side >= {MIN_EVIDENCE_CHARS} chars) scores "
+            f"1.0, else normalised token Jaccard >= {JACCARD_THRESHOLD}; "
+            + GREEDY_FIGURES_NOTE
         ),
-        "gold_rows": gold_total,
+        "gold_rows": found.gold_rows,
         "gold_transcripts_not_judged": len(set(gold) - recorded),
         "transcripts_not_judged_by_outcome": dict(sorted(not_judged.items())),
         "gold_rows_excluded_not_judged": not_judged_gold_rows,
-        "matched": matched,
-        "precision": _rate(matched, accepted_total),
-        "recall": _rate(matched, gold_total),
+        **_figures(found, incremental=placement is not None),
     }
     if placement is not None:
-        block["candidates_paired_with_unlocated_excluded"] = found.paired_with_excluded
         block["placement"] = placement.over(completed).as_dict()
     return block
 
@@ -1659,15 +1963,9 @@ def _intersection_block(
             None if placement is None else placement.unlocated_rows(),
         )
         per_arm[arm.name] = {
-            "matched": found.matched,
             "gold_rows": found.gold_rows,
-            "precision": _rate(found.matched, found.accepted),
-            "recall": _rate(found.matched, found.gold_rows),
+            **_figures(found, incremental=placement is not None),
         }
-        if placement is not None:
-            per_arm[arm.name]["candidates_paired_with_unlocated_excluded"] = (
-                found.paired_with_excluded
-            )
     block: dict[str, Any] = {"transcripts": len(common), "arms": per_arm}
     if not common:
         block["reason"] = (
