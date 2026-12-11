@@ -130,3 +130,26 @@ def test_unmatched_indexes_are_sorted_and_complete() -> None:
     assert pairs == [(1, 1)]
     assert lone_c == [0, 2]
     assert lone_g == [0]
+
+
+def test_the_matcher_alone_can_lower_an_incremental_figure() -> None:
+    # Total score ranks above located rows (#1373: best score wins), so the
+    # assignment can trade a located hit for higher-scoring pairs with
+    # unlocated rows, lowering recall below greedy with placement unchanged.
+    # c0 scores U1 0.5 and U2 0.667; c1 scores L0 0.667 and U2 1.0.
+    u2_quote = "the zorblat cache is flushed nightly at the quiet hour"
+    none = "a quote that nothing else in this case contains anywhere"
+    l0 = _gold("alpha beta gamma", none + " l0")
+    u1 = _gold("delta epsilon zeta eta theta iota", none + " u1")
+    u2 = _gold("delta epsilon", u2_quote)
+    c0 = _cand("delta epsilon zeta", "an unrelated quote about something else")
+    c1 = _cand("alpha beta", u2_quote)
+    scores = [[judge_eval._match_score(c, g) for g in (l0, u1, u2)] for c in (c0, c1)]
+    assert scores == [[None, 0.5, 2 / 3], [2 / 3, None, 1.0]]
+    found = judge_eval._gold_match([c0, c1], {_ID: [l0]}, [_ID], {_ID: [u1, u2]})
+    # Optimal: c0 -> U1, c1 -> U2 (total 1.5 over 1.33): both excluded.
+    assert (found.matched, found.accepted, found.gold_rows) == (0, 0, 1)
+    assert judge_eval._rate(found.matched, found.gold_rows) == 0.0
+    # Greedy: c0 -> U2, c1 -> L0, a hit: recall 1.0.
+    assert (found.greedy_matched, found.greedy_accepted) == (1, 1)
+    assert judge_eval._rate(found.greedy_matched, found.gold_rows) == 1.0

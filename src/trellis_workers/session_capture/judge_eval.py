@@ -1639,7 +1639,10 @@ def _full_parts_at(
                 except (ValueError, RecursionError):
                     continue
                 events.extend(_record_events(record))
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError, RecursionError):
+        # RecursionError: a tool input nested past the interpreter's limit.
+        # Unreadable as a whole rather than read without that record, so
+        # the transcript is counted as unavailable.
         return None
     if any(is_turn and not side for is_turn, side, _ in events):
         events = [event for event in events if not event[1]]

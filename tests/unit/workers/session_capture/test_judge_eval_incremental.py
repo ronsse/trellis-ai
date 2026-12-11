@@ -610,14 +610,15 @@ def test_skipped_exceeds_context_does_not_count_a_timeout(tmp_path: Path) -> Non
 
 
 _REASON_NAME = "UNAVAILABLE_PROMPT_TOO_LARGE"
-_DISTILL_MODULES = {"distill", "trellis_workers.session_capture.distill"}
+# Import level kept: ``.distill`` is the sibling module, ``..distill`` is not.
+_DISTILL_MODULES = {"distill", ".distill", "trellis_workers.session_capture.distill"}
 
 
 def _folded_str(node: ast.AST) -> str | None:
     """The string *node* evaluates to when built only from string constants.
 
     Covers a plain constant (implicit concatenation is already one), ``+``
-    over constants, ``%``/f-string pieces made of constants, and ``"".join``
+    and ``%`` over constants, f-string pieces made of constants, and ``"".join``
     of a literal list, so a literal split to dodge the guard still reads as
     the literal. Anything with a name or call in it is ``None``.
     """
@@ -626,6 +627,8 @@ def _folded_str(node: ast.AST) -> str | None:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, right = _folded_str(node.left), _folded_str(node.right)
         return None if left is None or right is None else left + right
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _folded_mod(node)
     if isinstance(node, ast.JoinedStr):
         pieces: list[str] = []
         for value in node.values:
@@ -637,6 +640,19 @@ def _folded_str(node: ast.AST) -> str | None:
             pieces.append(piece)
         return "".join(pieces)
     return _folded_join(node)
+
+
+def _folded_mod(node: ast.BinOp) -> str | None:
+    """``"..." % arg`` or ``% (args, ...)`` over string constants, folded."""
+    fmt = _folded_str(node.left)
+    elts = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+    args = [_folded_str(element) for element in elts]
+    if fmt is None or any(arg is None for arg in args):
+        return None
+    try:
+        return fmt % tuple(args)
+    except (TypeError, ValueError):
+        return None
 
 
 def _folded_join(node: ast.AST) -> str | None:
@@ -690,7 +706,7 @@ def _reason_bindings(tree: ast.Module) -> list[str]:
 
 def _is_distills_own(binding: str) -> bool:
     """*binding* reads the reason from distill, by attribute or import."""
-    module, _, name = binding.lstrip(".").rpartition(".")
+    module, _, name = binding.rpartition(".")
     return name == _REASON_NAME and module in _DISTILL_MODULES
 
 
@@ -758,6 +774,10 @@ def test_the_too_large_reason_is_productions_own() -> None:
             'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
             'if c.get("unavailable_reason") == f"prompt_{\'too\'}_large"',
         ),
+        (
+            'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
+            'if c.get("unavailable_reason") == "prompt_%s_large" % "too"',
+        ),
         # Bound twice, or from somewhere other than distill.
         (
             "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
@@ -769,6 +789,11 @@ def test_the_too_large_reason_is_productions_own() -> None:
         (
             "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
             "UNAVAILABLE_PROMPT_TOO_LARGE = incremental.UNAVAILABLE_PROMPT_TOO_LARGE",
+        ),
+        # A relative import from a module two levels up is not the sibling.
+        (
+            "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+            "from ..distill import UNAVAILABLE_PROMPT_TOO_LARGE",
         ),
     ],
 )
@@ -1133,6 +1158,7 @@ def test_a_candidate_paired_with_an_unlocated_row_leaves_precision(
     assert gold["placement"]["gold_rows_unlocated_excluded"] == 1
     assert gold["gold_rows"] == 0
     assert gold["candidates_paired_with_unlocated_excluded"] == 1
+    assert gold["greedy_candidates_paired_with_unlocated_excluded"] == 1
     assert gold["matched"] == 0
     # Neither denominator has anything left: unscored, not a miss.
     assert gold["precision"] is None
@@ -1447,6 +1473,90 @@ def test_sidechain_tool_output_is_dropped_as_its_turns_are(tmp_path: Path) -> No
     kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
     assert kept == []
     assert placement.unlocated_excluded == 1
+
+
+def test_an_all_sidechain_file_keeps_its_tool_output(tmp_path: Path) -> None:
+    # With no main thread parse_session keeps sidechain turns, so the full
+    # read must keep sidechain tool I/O too rather than drop it always.
+    records = _two_part("s-full-allside")
+    records[3:3] = _tool_call("s-full-allside", "t-all", "ls", _TOOL_OUTPUT)
+    for record in records:
+        record["isSidechain"] = True
+    assert len(_parse_turns(records, tmp_path)) == 4
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert [row.evidence for row in kept] == [_TOOL_OUTPUT]
+    assert placement.full_text_kept == 1
+
+
+def test_a_bare_string_tool_result_is_read(tmp_path: Path) -> None:
+    records = _two_part("s-full-bare")
+    call = _tool_call("s-full-bare", "t-bare", "ls", _TOOL_OUTPUT)
+    call[1]["message"]["content"][0]["content"] = _TOOL_OUTPUT
+    records[3:3] = call
+    kept, placement = _placed(tmp_path, records, ("t", _TOOL_OUTPUT), split=2)
+    assert [row.evidence for row in kept] == [_TOOL_OUTPUT]
+    assert placement.full_text_kept == 1
+
+
+def test_a_tool_input_nested_past_the_recursion_limit_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    # A tool input that parses as JSON but is nested deeper than the
+    # interpreter will recurse must not crash placement: the transcript is
+    # counted as unavailable to the full read (#1375 review N2).
+    depth = next((d for d in (600, 1200, 2000) if _parses_but_overflows(d)), None)
+    assert depth is not None, "no depth both parses and overflows here"
+    records = _two_part_with_tool_output("s-full-deep")
+    deep = _tool_call("s-full-deep", "t-deep", "ls", "notAfter=never")[0]
+    deep["message"]["content"][0]["input"] = {"command": "@@DEEP@@"}
+    records[3:3] = [deep]
+    path = tmp_path / "placed" / "s1.jsonl"
+    write_transcript(path, records)
+    nested = "[" * depth + '"x"' + "]" * depth
+    path.write_text(
+        path.read_text(encoding="utf-8").replace('"@@DEEP@@"', nested),
+        encoding="utf-8",
+    )
+    digest = parse_session(path)
+    assert judge_eval._full_parts_at(path, 2, digest) is None
+    kept, placement = judge_eval.incremental_gold(
+        {
+            "s1.jsonl": [
+                GoldMemory(transcript_id="s1.jsonl", text="t", evidence=_TOOL_OUTPUT)
+            ]
+        },
+        [
+            {
+                "case_kind": CASE_KIND_INCREMENTAL,
+                "source_transcript_id": "s1.jsonl",
+                "split_turn": 2,
+                "turns_total": len(digest.turns),
+            }
+        ],
+        path.parent,
+    )
+    assert kept[_INC_ID] == []
+    assert placement.unlocated_excluded == 1
+    assert placement.as_dict()["transcripts_full_text_unavailable"] == 1
+
+
+def _parses_but_overflows(depth: int) -> bool:
+    nested = "[" * depth + '"x"' + "]" * depth
+    try:
+        value = json.loads(nested)
+    except RecursionError:
+        return False
+    try:
+        judge_eval._tool_input_text(value)
+    except RecursionError:
+        return True
+    return False
+
+
+def _parse_turns(records: list[dict[str, Any]], tmp_path: Path) -> list[Any]:
+    path = tmp_path / "probe" / "s1.jsonl"
+    write_transcript(path, records)
+    return list(parse_session(path).turns)
 
 
 def test_the_full_text_refuses_a_transcript_whose_turns_disagree(
