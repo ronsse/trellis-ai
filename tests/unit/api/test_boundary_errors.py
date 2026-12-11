@@ -371,17 +371,23 @@ class TestHandlerRegistration:
         assert Exception in handlers
 
 
-class TestAStoreDriverErrorIsAConflictWithoutDriverText:
-    """A Postgres store's wrapped driver error answers 409 (#1364).
+class TestAStoreDriverErrorAnswersByWhetherRetryingHelps:
+    """A Postgres store's wrapped driver error answers 503 or 409 (#1364).
 
-    The driver's message quotes an obviously fake DSN; the body carries the
-    class name and whether retrying can help, never that text. Every other
-    ``StoreError`` keeps 500 (the case above).
+    ``retryable`` picks the status class, because that is what an HTTP
+    client retries on: the SDK raises ``TrellisServerError`` (retry) for a
+    5xx and ``TrellisClientError`` (do not retry) for a 4xx. The driver's
+    message quotes an obviously fake DSN; the body carries the class name
+    and ``retryable``, never that text. Every other ``StoreError`` keeps 500
+    (the case above).
     """
 
     @pytest.mark.parametrize(
-        ("driver_class", "retryable"),
-        [("OperationalError", True), ("ProgrammingError", False)],
+        ("driver_class", "retryable", "status", "sdk_error"),
+        [
+            ("OperationalError", True, 503, "TrellisServerError"),
+            ("ProgrammingError", False, 409, "TrellisClientError"),
+        ],
     )
     def test_a_document_read(
         self,
@@ -390,12 +396,19 @@ class TestAStoreDriverErrorIsAConflictWithoutDriverText:
         monkeypatch: pytest.MonkeyPatch,
         driver_class: str,
         retryable: bool,
+        status: int,
+        sdk_error: str,
     ) -> None:
         psycopg = pytest.importorskip("psycopg")
         pytest.importorskip("psycopg_pool")
         from tests.armed_pg_pool import LEAKS, ArmedPool, driver_error
         from trellis.stores.postgres.document import PostgresDocumentStore
-        from trellis_api.middleware import STORE_DRIVER_ERROR_STATUS
+        from trellis_api.middleware import (
+            STORE_DRIVER_ERROR_STATUS,
+            STORE_DRIVER_RETRYABLE_STATUS,
+        )
+        from trellis_sdk import exceptions as sdk_exceptions
+        from trellis_sdk._http import raise_for_status
 
         pool = ArmedPool()
         pg = PostgresDocumentStore("postgresql://unused", pool=pool)
@@ -404,10 +417,12 @@ class TestAStoreDriverErrorIsAConflictWithoutDriverText:
         docs.put("doc-syn-1", "synthetic text", {})
         monkeypatch.setattr(docs, "get", pg.get)
 
-        resp = client.get("/api/v1/documents/doc-syn-1")
+        path = "/api/v1/documents/doc-syn-1"
+        resp = client.get(path)
         body = resp.json()
 
-        assert resp.status_code == STORE_DRIVER_ERROR_STATUS == 409
+        assert (STORE_DRIVER_RETRYABLE_STATUS, STORE_DRIVER_ERROR_STATUS) == (503, 409)
+        assert resp.status_code == status
         assert body["code"] == "store_error"
         assert body["message"] == f"Document store get failed: {driver_class}"
         assert body["store"] == "document"
@@ -415,3 +430,9 @@ class TestAStoreDriverErrorIsAConflictWithoutDriverText:
         assert body["retryable"] is retryable
         for leak in LEAKS:
             assert leak not in resp.text
+        # The SDK reads the status class the same way ``retryable`` reads.
+        with pytest.raises(sdk_exceptions.TrellisHttpError) as caught:
+            raise_for_status(resp, request_path=path)
+        assert type(caught.value) is getattr(sdk_exceptions, sdk_error)
+        assert isinstance(caught.value.body, dict)
+        assert caught.value.body["retryable"] is retryable

@@ -139,7 +139,8 @@ class StoreDriverError(StoreError):
     ``DataError``, ``NotSupportedError``), ``True`` for every other driver
     error, such as a lost connection or a pool timeout. It keeps
     ``code="STORE_ERROR"``, so a caller branching on that code is unchanged;
-    the CLI exits ``EXIT_STORE`` and REST answers 409 for it.
+    the CLI exits ``EXIT_STORE`` and REST answers 503 when ``retryable``,
+    else 409.
     """
 
     def __init__(

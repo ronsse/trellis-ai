@@ -1169,6 +1169,80 @@ class TestARejectAfterAStartedApply:
         assert _status(pid) == "pending"
 
 
+class TestAKnowledgeStoreThatCannotOpen:
+    """The document store fails as the registry builds it, on first use.
+
+    On #1362 the refusal caught the raw ``PoolTimeout``; once construction
+    raised it unwrapped, ``reject`` exited 1 with a traceback. It is a
+    ``StoreDriverError`` now and the refusal keeps its keys (#1364).
+    """
+
+    #: The keys the refusal carried on #1362, when it caught the raw error.
+    KEYS_BEFORE = frozenset({"status", "message", "refusal"})
+
+    @pytest.mark.parametrize("stage", ["open", "wait", "schema"])
+    def test_reject_refuses_with_exit_store_in_both_formats(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-first")
+        _document_store_cannot_open(registry, monkeypatch, stage)
+
+        text, js = _both("reject", pid, "--reason", "wrong")
+
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        for result in (text, js):
+            assert isinstance(result.exception, SystemExit), result.exception
+        body = json.loads(js.output)
+        assert set(body) == self.KEYS_BEFORE | {"error_class", "retryable"}
+        assert body["status"] == "error"
+        assert body["refusal"] == "successor_read_failed"
+        assert body["error_class"] == "PoolTimeout"
+        assert body["retryable"] is True
+        for output in (body["message"], plain(text.output)):
+            assert f"cannot reject {pid}" in output
+            assert "Document store open failed: PoolTimeout" in output
+            assert "nothing was written" in output
+            assert "Re-run reject once the store answers" in output
+        _assert_no_driver_text(js.output, text.output)
+        assert _status(pid) == "pending"
+
+
+def _document_store_cannot_open(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Make the registry's next document store a Postgres one that cannot open.
+
+    The store is built for real, over a stand-in ``ConnectionPool`` that
+    raises a ``PoolTimeout`` quoting a fake DSN at ``stage``.
+    """
+    pytest.importorskip("psycopg")
+    psycopg_pool = pytest.importorskip("psycopg_pool")
+    from tests.armed_pg_pool import (
+        FAKE_DSN,
+        FailingConnectionPool,
+        driver_error,
+        patch_connection_pool,
+    )
+    from trellis.stores.postgres.document import PostgresDocumentStore
+
+    patch_connection_pool(
+        monkeypatch,
+        PostgresDocumentStore,
+        FailingConnectionPool.arm(stage, driver_error(psycopg_pool.PoolTimeout)),
+    )
+    real_instantiate = registry._instantiate
+
+    def instantiate(store_type: str, **kwargs: Any) -> Any:
+        if store_type == "document":
+            return PostgresDocumentStore(FAKE_DSN)
+        return real_instantiate(store_type, **kwargs)
+
+    monkeypatch.setattr(registry, "_instantiate", instantiate)
+    monkeypatch.delitem(registry._cache, "document")
+
+
 def _failing_pg_read(driver_class: str, method: str) -> Any:
     """A Postgres store's ``method`` that raises ``driver_class`` with a fake DSN.
 
@@ -1665,6 +1739,71 @@ class TestAnApplyAfterAnInterruptedOne:
         assert rerun.exit_code == EXIT_OK, rerun.output
         assert json.loads(rerun.output)["successor_id"] == successor
         assert _status(pid) == "applied"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(sqlite3.OperationalError("database is locked"), id="sqlite"),
+            pytest.param(
+                StoreError("store unavailable", store="document"), id="store-error"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("output_format", ["text", "json"])
+    def test_a_non_driver_error_before_the_verdict_refuses_too(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception,
+        output_format: str,
+    ) -> None:
+        """A raw ``sqlite3`` error or a plain ``StoreError`` refuses too.
+
+        Not only a ``StoreDriverError``: the default SQLite store still
+        raises its driver's error unmapped, and the refusal must catch it.
+        """
+        pid = _propose(registry)
+        docs = registry.knowledge.document_store
+        real_get = docs.get
+
+        def get_after_the_stamp(doc_id: str) -> Any:
+            target = real_get(TARGET)
+            if (
+                doc_id != TARGET
+                and target is not None
+                and declared_successor(target["metadata"]) == doc_id
+            ):
+                raise error
+            return real_get(doc_id)
+
+        monkeypatch.setattr(docs, "get", get_after_the_stamp)
+        result = _run("apply", pid, "--format", output_format)
+
+        assert result.exit_code == EXIT_STORE, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        successor = declared_successor(real_get(TARGET)["metadata"])
+        if output_format == "json":
+            body = json.loads(result.output)
+            assert body["refusal"] == "successor_read_failed"
+            assert body["successor_id"] == successor
+            assert "error_class" not in body
+            message = body["message"]
+        else:
+            message = plain(result.output)
+        assert (
+            f"cannot apply {pid}: reading this proposal's successors before "
+            "recording the verdict failed"
+        ) in message
+        assert f"{type(error).__name__}: {error}" in message
+        assert f"{successor} was written" in message
+        assert "no verdict was recorded" in message
+        assert (
+            "Re-run apply once the store answers; it resumes with "
+            f"{successor} and records the verdict"
+        ) in message
+        assert "an earlier apply may have written" not in message
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
 
     def test_a_relabelled_target_names_the_label_mismatch_after_the_check(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch

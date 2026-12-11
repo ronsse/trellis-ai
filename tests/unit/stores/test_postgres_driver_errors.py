@@ -19,7 +19,13 @@ import pytest
 psycopg = pytest.importorskip("psycopg")
 pytest.importorskip("psycopg_pool")
 
-from tests.armed_pg_pool import LEAKS, ArmedPool, driver_error  # noqa: E402
+from tests.armed_pg_pool import (  # noqa: E402
+    LEAKS,
+    ArmedPool,
+    FailingConnectionPool,
+    driver_error,
+    patch_connection_pool,
+)
 from trellis.errors import StoreDriverError, StoreError  # noqa: E402
 from trellis.schemas.trace import Trace, TraceContext  # noqa: E402
 from trellis.stores.base.event_log import Event, EventType  # noqa: E402
@@ -179,6 +185,80 @@ def test_failing_to_get_a_connection_is_wrapped_too(store_name: str) -> None:
     assert caught.value.error_class == "PoolTimeout"
     assert caught.value.retryable is True
     _assert_type_only(caught.value)
+
+
+_CONSTRUCTION_ERRORS = [
+    pytest.param("PoolTimeout", True, id="PoolTimeout"),
+    pytest.param("OperationalError", True, id="OperationalError"),
+    pytest.param("UndefinedTable", False, id="UndefinedTable"),
+]
+
+
+def _driver_class(name: str) -> type[Exception]:
+    if name == "PoolTimeout":
+        from psycopg_pool import PoolTimeout
+
+        return PoolTimeout
+    found = getattr(psycopg, name, None) or getattr(psycopg.errors, name)
+    assert isinstance(found, type)
+    return found
+
+
+@pytest.mark.parametrize(("error_name", "retryable"), _CONSTRUCTION_ERRORS)
+@pytest.mark.parametrize("stage", ["open", "wait", "schema"])
+@pytest.mark.parametrize("store_name", list(CALLS))
+def test_construction_raises_a_type_only_store_driver_error(
+    monkeypatch: pytest.MonkeyPatch,
+    store_name: str,
+    stage: str,
+    error_name: str,
+    retryable: bool,
+) -> None:
+    """Opening the pool, waiting for it and creating the schema are wrapped.
+
+    The registry builds a store on first use, so a database that is down
+    fails here, inside whichever command first touched the store; a raw
+    ``PoolTimeout`` would leave the CLI as a traceback with exit 1.
+    """
+    cls, label, _ = CALLS[store_name]
+    cause = driver_error(_driver_class(error_name))
+    fake_pool = FailingConnectionPool.arm(stage, cause)
+    patch_connection_pool(monkeypatch, cls, fake_pool)
+
+    with pytest.raises(StoreDriverError) as caught:
+        cls("postgresql://unused")
+
+    err = caught.value
+    assert str(err) == f"{label} open failed: {error_name}"
+    assert err.store == store_name
+    assert err.error_class == error_name
+    assert err.retryable is retryable
+    assert err.__cause__ is cause
+    _assert_type_only(err)
+    # A pool opened before the failure is closed rather than leaked.
+    assert [p.closed for p in fake_pool.instances] == (
+        [] if stage == "open" else [True]
+    )
+
+
+@pytest.mark.parametrize("store_name", list(CALLS))
+def test_schema_setup_on_a_supplied_pool_is_wrapped_and_the_pool_kept(
+    store_name: str,
+) -> None:
+    """A caller's pool is the caller's to close, even when construction fails."""
+    cls, label, _ = CALLS[store_name]
+    pool = ArmedPool()
+    pool.error = driver_error(psycopg.OperationalError)
+    closed: list[bool] = []
+    pool.close = lambda: closed.append(True)  # type: ignore[method-assign]
+
+    with pytest.raises(StoreDriverError) as caught:
+        cls("postgresql://unused", pool=pool)
+
+    assert str(caught.value) == f"{label} open failed: OperationalError"
+    assert caught.value.retryable is True
+    _assert_type_only(caught.value)
+    assert closed == []
 
 
 def test_a_duplicate_trace_is_still_already_exists() -> None:

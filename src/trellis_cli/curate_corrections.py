@@ -1124,16 +1124,24 @@ def _successor_read_refusal(
         retry = "That error is unexpected: file a bug naming its class"
     else:
         retry = f"The read was refused: fix the cause and re-run {verb}"
-    written = (
-        f"{successor_id} was written and the target stamped superseded by it, "
-        "but no verdict was recorded"
-        if successor_id is not None
-        else "nothing was written"
-    )
+    if successor_id is None:
+        read = "reading the successors an earlier apply may have written"
+        written = "nothing was written"
+    else:
+        # ``apply`` has written its successor and stamped the target; the
+        # read checks whether any other successor of the proposal is left
+        # served, and the verdict waits on it.
+        read = "reading this proposal's successors before recording the verdict"
+        written = (
+            f"{successor_id} was written and the target stamped superseded by "
+            "it, but no verdict was recorded"
+        )
+        if code != EXIT_INTERNAL:
+            retry += f"; it resumes with {successor_id} and records the verdict"
     msg = (
-        f"cannot {verb} {proposal_id}: reading the successors an earlier "
-        f"apply may have written failed ({_describe_store_error(exc)}); "
-        f"{written} and the proposal stays pending. {retry}"
+        f"cannot {verb} {proposal_id}: {read} failed "
+        f"({_describe_store_error(exc)}); {written} and the proposal stays "
+        f"pending. {retry}"
     )
     extra: dict[str, Any] = {"refusal": "successor_read_failed"}
     if successor_id is not None:

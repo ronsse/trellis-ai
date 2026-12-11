@@ -672,8 +672,9 @@ def metrics_timeseries(
 #: for a degraded store and what #483 set ``CONFIG_ERROR_STATUS`` to at
 #: this boundary — a third answer would give one condition three statuses
 #: across three surfaces. Not derived from ``middleware._error_status``:
-#: that maps a ``StoreError`` to 500 (409 for a wrapped driver error), so
-#: leaning on the global typed handler here would produce a *differently* wrong status.
+#: that maps a ``StoreError`` to 500 (503 or 409 for a wrapped driver
+#: error), so leaning on the global typed handler here would produce a
+#: *differently* wrong status.
 _ADVISORY_REFUSED_STATUS = 409
 
 

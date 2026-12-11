@@ -315,10 +315,15 @@ CONFIG_ERROR_STATUS = 409
 HOLDOUT_SEALED_STATUS = 409
 
 #: A database driver's error raised by a store as
-#: :class:`~trellis.errors.StoreDriverError` (#1364). 409, the status
-#: ``ConfigError`` answers, as the CLI gives both the same exit
-#: (``EXIT_STORE``). The body's ``retryable`` says whether sending the same
-#: request again can succeed. Any other ``StoreError`` keeps 500.
+#: :class:`~trellis.errors.StoreDriverError` (#1364), split on its
+#: ``retryable``. The status class is what an HTTP client retries on: the
+#: SDK raises ``TrellisServerError`` ("transient, retry") for a 5xx and
+#: ``TrellisClientError`` ("do not retry") for a 4xx, so a transient outage
+#: (a lost connection, a pool timeout) answers 503 and a fault the same
+#: request cannot get past (a statement, schema or data error) answers 409,
+#: the status ``ConfigError`` answers. The body's ``retryable`` carries the
+#: same answer. Any other ``StoreError`` keeps 500.
+STORE_DRIVER_RETRYABLE_STATUS = 503
 STORE_DRIVER_ERROR_STATUS = 409
 
 #: A public-only read (an ``external`` key) refused at the process's limit on
@@ -345,8 +350,9 @@ def _error_status(exc: TrellisError) -> int:
     """HTTP status for a typed Trellis error reaching the boundary.
 
     Deliberately narrow. Only :class:`~trellis.errors.ConfigError`, a
-    wrapped driver error (:class:`~trellis.errors.StoreDriverError`, #1364)
-    and the two refusals below them are remapped; everything else keeps the
+    wrapped driver error (:class:`~trellis.errors.StoreDriverError`, #1364:
+    503 when ``retryable``, else 409) and the two refusals below them are
+    remapped; everything else keeps the
     500 it returned before, because widening the *status* map is a
     separate decision from making the *body* legible. Any other
     ``StoreError`` keeps 500.
@@ -354,6 +360,8 @@ def _error_status(exc: TrellisError) -> int:
     if isinstance(exc, ConfigError):
         return CONFIG_ERROR_STATUS
     if isinstance(exc, StoreDriverError):
+        if exc.retryable:
+            return STORE_DRIVER_RETRYABLE_STATUS
         return STORE_DRIVER_ERROR_STATUS
     if isinstance(exc, PublicReadBusyError):
         return PUBLIC_READ_BUSY_STATUS
