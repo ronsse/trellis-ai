@@ -18,7 +18,9 @@ The regex classes are the ones named in the #255 implementation guide:
   value: not code, a template, a placeholder, a reference, a number or words
   (see :func:`_has_widened_key_value`); the original shapes exempt nothing.
   The keyword matches in any case, so ``apiKey: ...`` or ``authToken: ...``
-  is a hit, but not after a lowerCamel prefix (``githubToken: ...``).
+  is a hit, and (#1370) so is a camelCase name ending in the Capitalised
+  keyword (``accessToken: ...``, ``githubToken: ...``) and an escaped-JSON
+  pair (``{\"access_token\":\"...\"}``).
 * ``bearer_token`` — ``Authorization: Bearer <token>`` headers.
 * ``op_ref`` — secrets-manager URI references (the ``op`` URI scheme).
 * ``pem_private_key`` — ``-----BEGIN ... PRIVATE KEY-----`` blocks.
@@ -88,6 +90,14 @@ _KEY_VALUE_KEYWORDS = (
     r"auth[_-]?token|token|password|passwd|pwd|client[_-]?secret"
 )
 
+#: The same names as a camelCase hump (#1370): each keyword Capitalised, so
+#: the widened shapes can match it after a lowercase letter or a digit
+#: (``accessToken``, ``githubToken``, ``myApiKey``, ``jwtSecret``).
+_KEY_VALUE_CAMEL_KEYWORDS = (
+    r"Api[_-]?Key|Secret(?:[_-]?Key)?|Access[_-]?Key|"
+    r"Auth[_-]?Token|Token|Password|Passwd|Pwd|Client[_-]?Secret"
+)
+
 #: The class name of the ``name = value`` pattern, kept as a constant because
 #: :func:`scan` also reports it for the widened shapes below.
 KEY_VALUE_CLASS = "key_value_secret"
@@ -132,23 +142,41 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
 #: do not match. The lookbehind alone admits a prefix: ``_`` and ``-`` are not
 #: in ``[A-Za-z0-9]``, so the keyword may start right after either. The match
 #: ignores case, so ``apiKey``, ``authToken``, ``clientSecret`` and
-#: ``secretKey`` match; a keyword after a lowerCamel prefix (``githubToken``,
-#: ``myApiKey``) does not, since a letter precedes it. This pattern also matches every
+#: ``secretKey`` match. A keyword after a camelCase prefix matches as a
+#: Capitalised hump after a lowercase letter or a digit (#1370,
+#: :data:`_KEY_VALUE_CAMEL_KEYWORDS`): ``accessToken``, ``AccessToken``,
+#: ``githubToken``, ``myApiKey``. One after an uppercase letter
+#: (``GITHUBTOKEN``, ``myAPIKey``) or in another case (``githubtoken``,
+#: ``githubTOKEN``) still does not. This pattern also matches every
 #: original shape; :func:`scan` only consults it when the original pattern did
 #: not match, so those keep their unexempted verdict.
 #:
+#: A quote around the name or the value may be escaped with up to three
+#: backslashes (#1370), so a serialized payload in a log line or a transcript
+#: (``{\"access_token\":\"...\"}``, and once more escaped) is matched like
+#: the plain JSON form.
+#:
 #: No repeated group may sit in front of the keyword: an earlier
 #: ``(?:[A-Za-z0-9]+[_-])*`` prefix backtracked quadratically, so one long
-#: line of ``snake_case_`` text took minutes to scan.
+#: line of ``snake_case_`` text took minutes to scan. Every repeat here is
+#: bounded or is followed by a character it cannot take.
 _KEY_VALUE_WIDENED_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    rf"(?P<keyword>{_KEY_VALUE_KEYWORDS})\b['\"]?\s*[:=]\s*['\"]?"
+    r"(?i)(?:(?<![A-Za-z0-9])"
+    rf"(?P<keyword>{_KEY_VALUE_KEYWORDS})"
+    rf"|(?-i:(?<=[a-z0-9])(?P<camel>{_KEY_VALUE_CAMEL_KEYWORDS})))"
+    r"\b\\{0,3}['\"]?\s*[:=]\s*\\{0,3}['\"]?"
     r"(?P<value>[^\s'\"]{6,})"
 )
 
 #: Punctuation a value picks up from the sentence or structure around it,
-#: including the backtick that closes a Markdown code span.
-_VALUE_TRIM = ".,;:)]}>`"
+#: including the backtick that closes a Markdown code span and the backslash
+#: that escapes a closing quote (``\"``).
+_VALUE_TRIM = ".,;:)]}>`\\"
+
+#: Characters a UUID value may be wrapped in: ``{uuid}`` (the registry and
+#: .NET form), ``{{uuid}}`` and ``({uuid})`` (#1363, #1370). The trim above
+#: already took the closing ones.
+_UUID_WRAPPERS = "{("
 
 #: The shape a credential value has: the entropy heuristic's token alphabet,
 #: plus ``$`` and the symbols a password adds (``!@#%^&~``). Code and template
@@ -178,10 +206,38 @@ _VALUE_REFERENCE_RE = re.compile(
 #: Name prefixes under which ``token`` is a text token or a page cursor, not
 #: a credential: ``next_token``, ``continuation_token``, ``eos_token``,
 #: ``pad_token``, ``cost_per_token``. Checked only for the keyword ``token``.
-_NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:next|prev|previous|page|continuation|cursor|sync|"
-    r"resume|eos|bos|pad|mask|unk|sep|cls|per)[_-]$"
+#: A camelCase name (``nextToken``, ``nextPageToken``, ``NextToken``) is
+#: judged by its last hump (:data:`_LAST_CAMEL_HUMP_RE`) against the same
+#: words.
+_NON_CREDENTIAL_TOKEN_PREFIXES: frozenset[str] = frozenset(
+    (
+        "next",
+        "prev",
+        "previous",
+        "page",
+        "continuation",
+        "cursor",
+        "sync",
+        "resume",
+        "eos",
+        "bos",
+        "pad",
+        "mask",
+        "unk",
+        "sep",
+        "cls",
+        "per",
+    )
 )
+_NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:"
+    + "|".join(sorted(_NON_CREDENTIAL_TOKEN_PREFIXES))
+    + r")[_-]$"
+)
+
+#: The last hump of a camelCase name, read in the bounded look back before a
+#: camelCase ``Token``: ``Page`` in ``nextPage``, ``next`` in ``next``.
+_LAST_CAMEL_HUMP_RE = re.compile(r"(?:[A-Z]|(?<![A-Za-z0-9]))[a-z0-9]+$")
 
 #: Values that name something rather than hold a secret. A generated secret
 #: mixes case or interleaves digits, so none of these shapes admits one:
@@ -219,10 +275,20 @@ _NON_CREDENTIAL_TOKEN_UUID_RE = re.compile(
 )
 
 #: The text just before ``token`` when the name ends in ``access_token`` or
-#: ``refresh_token`` (``oauth_refresh_token``, ``ACCESS-TOKEN``), whatever
-#: precedes it. Searched in the same bounded look back as
-#: :data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`.
-_OAUTH_TOKEN_PREFIX_RE = re.compile(r"(?i)(?:access|refresh)[_-]$")
+#: ``refresh_token`` (``oauth_refresh_token``, ``ACCESS-TOKEN``). Searched in
+#: the same bounded look back as :data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`. The
+#: separator may also be ``.``, a space or ``__`` (``access.token``,
+#: ``"access token"``, ``ACCESS__TOKEN``), or nothing, for a camelCase name
+#: (``accessToken``, ``oauthRefreshToken``) (#1370); nothing is possible only
+#: there, since the snake form's keyword follows a non-alphanumeric
+#: character.
+#:
+#: There is no left boundary on ``access`` or ``refresh``, by choice (#1370):
+#: ``preaccess_token`` and ``has_access_token`` count as access tokens too.
+#: The only effect is to keep a UUID value in scope, the safe direction for a
+#: gate that drops content, and it matches "a name ending in
+#: ``access_token``".
+_OAUTH_TOKEN_PREFIX_RE = re.compile(r"(?i)(?:access|refresh)(?:[_\-. ]|__)?$")
 
 #: A run of letters long enough to be a word, for a value: four letters, one
 #: fewer than :data:`_REAL_WORD_RE`, so ``test-api-key`` reads as words.
@@ -296,23 +362,24 @@ def _has_widened_key_value(text: str) -> bool:
       in ``access_token`` or ``refresh_token``, nor ``token`` under a cursor
       or tokenizer prefix (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
 
-    A UUID after an opening brace (``{uuid}``, the registry and .NET form) is
-    judged as the bare UUID (#1363): the brace is outside the credential shape,
-    so these shapes skipped it under every keyword. Other braced values are
-    still code or templates, not values.
+    A UUID after opening braces or parentheses (``{uuid}``, the registry and
+    .NET form, ``{{uuid}}``, ``({uuid})``) is judged as the bare UUID (#1363,
+    #1370): the wrapper is outside the credential shape, so these shapes
+    skipped it under every keyword. Other wrapped values are still code or
+    templates, not values.
 
     These only narrow what these shapes add: before #1329 such a line reached
     the entropy heuristic alone, and that heuristic still sees it and still
-    refuses its exemption to a credential-named ``NAME=value`` token. A name
-    whose keyword follows a lowerCamel prefix (``githubToken``,
-    ``myApiKey``) is not matched; a keyword alone in any case (``apiKey``,
-    ``authToken``, ``clientSecret``) is.
+    refuses its exemption to a credential-named ``NAME=value`` token. A
+    keyword alone in any case (``apiKey``, ``authToken``, ``clientSecret``)
+    is matched, and so is a Capitalised keyword after a camelCase prefix
+    (``accessToken``, ``githubToken``, ``myApiKey``, #1370); a camelCase
+    ``...Token`` name gets the same cursor and UUID rules as its snake form,
+    judged by its last hump (``nextPageToken`` is a cursor, ``clientToken``
+    keeps a UUID exempt, ``accessToken`` does not).
     """
     for match in _KEY_VALUE_WIDENED_RE.finditer(text):
-        value = match.group("value").rstrip(_VALUE_TRIM)
-        # The trim took the closing brace, if any; drop the opening one.
-        if value[:1] == "{" and _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(value, 1):
-            value = value[1:]
+        value = _unwrap_uuid(match.group("value").rstrip(_VALUE_TRIM))
         if not _VALUE_SHAPE_RE.fullmatch(value):
             continue
         if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
@@ -321,17 +388,35 @@ def _has_widened_key_value(text: str) -> bool:
             continue
         if any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES):
             continue
-        if match.group("keyword").lower() == "token":
+        camel = match.group("camel")
+        keyword = camel if camel is not None else match.group("keyword")
+        if keyword.lower() == "token":
             # A bounded look back, so a long line costs no more than a short one.
             before = text[max(0, match.start() - 16) : match.start()]
             if _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(
                 value
             ) and not _OAUTH_TOKEN_PREFIX_RE.search(before):
                 continue
-            if _NON_CREDENTIAL_TOKEN_PREFIX_RE.search(before):
+            if _is_cursor_token_name(before, camel=camel is not None):
                 continue
         return True
     return False
+
+
+def _unwrap_uuid(value: str) -> str:
+    """Return the UUID inside *value*'s opening wrappers, else *value* as is."""
+    inner = value.lstrip(_UUID_WRAPPERS)
+    if inner != value and _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(inner):
+        return inner
+    return value
+
+
+def _is_cursor_token_name(before: str, *, camel: bool) -> bool:
+    """``True`` iff the name ending at *before* + ``token`` is a cursor name."""
+    if not camel:
+        return bool(_NON_CREDENTIAL_TOKEN_PREFIX_RE.search(before))
+    hump = _LAST_CAMEL_HUMP_RE.search(before)
+    return hump is not None and hump.group(0).lower() in _NON_CREDENTIAL_TOKEN_PREFIXES
 
 
 #: The high-entropy class name, kept as a constant so callers can special-case.
