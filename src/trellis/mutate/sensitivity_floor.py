@@ -5,7 +5,8 @@ clearance from every read. This module is the same boundary for writes: a
 mutation whose target is a document the caller may not read is refused, so a
 key that cannot see a labelled document cannot overwrite, restore, redact or
 relabel it either. (``retention.restore`` makes the check in its handler, which
-skips such a document as it skips a missing one.)
+skips such a document, and a graph node the caller may not read
+(:func:`visible_node`), as it skips a missing one.)
 
 Two layers, one predicate (:class:`~trellis.retrieve.sensitivity.DocumentClearance`):
 
@@ -39,18 +40,24 @@ from typing import TYPE_CHECKING, Any
 
 from trellis.core.precedent_document import is_promoted_precedent_document
 from trellis.mutate.commands import Command, Operation
+from trellis.retrieve.precedents import PrecedentClearance
 from trellis.retrieve.sensitivity import (
     DocumentClearance,
     OverwriteRefusedError,
+    is_public_only,
     permits,
 )
-from trellis.schemas.classification import DATA_CLASSIFICATION_KEY, sensitivity_of
+from trellis.schemas.classification import (
+    DATA_CLASSIFICATION_KEY,
+    sensitivity_of,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from trellis.schemas.classification import Sensitivity
     from trellis.stores.base.document import DocumentStore
+    from trellis.stores.base.graph import GraphStore
 
 #: ``PolicyViolationError.policy_id`` a handler-level refusal carries, so the
 #: rejection names this floor rather than a policy file entry.
@@ -112,6 +119,35 @@ def visible_document(
 ) -> dict[str, Any] | None:
     """The stored row for ``doc_id``, or ``None`` when absent or above ``clearance``."""
     return visible_row(document_store, document_store.get(doc_id), clearance=clearance)
+
+
+def visible_node(
+    document_store: DocumentStore,
+    graph_store: GraphStore,
+    node: dict[str, Any] | None,
+    *,
+    clearance: Sensitivity,
+) -> dict[str, Any] | None:
+    """``node`` itself, or ``None`` when absent *or* not readable at ``clearance``.
+
+    The node twin of :func:`visible_row`, with the rule ``get_graph`` applies to
+    the entity it is asked for:
+    :meth:`~trellis.retrieve.precedents.PrecedentClearance.verdict_of`. It
+    withholds a node whose ``data_classification`` property is above the
+    clearance (read by :func:`~trellis.schemas.classification.sensitivity_of`,
+    so a malformed record reads ``restricted``), a node whose ``properties`` is
+    not a mapping, and a promoted precedent whose own row or source the caller
+    may not read. A public-only caller reads no node at all, as ``get_graph``
+    refuses it outright and no pack serves it one, whatever the node's label.
+    """
+    if node is None or clearance == "restricted":
+        return node
+    if is_public_only(clearance):
+        return None
+    gate = PrecedentClearance(document_store, clearance, graph_store)
+    if gate.verdict_of(str(node["node_id"]), node) is not None:
+        return None
+    return node
 
 
 def refuse_written_label(
@@ -235,5 +271,6 @@ __all__ = [
     "refuse_written_node_label",
     "targeted_document_ids",
     "visible_document",
+    "visible_node",
     "visible_row",
 ]
