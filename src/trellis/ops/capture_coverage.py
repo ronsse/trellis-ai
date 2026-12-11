@@ -155,17 +155,25 @@ class CaptureFunnel(TrellisModel):
     #: ``sessions_judge_unavailable``.
     sessions_judge_unavailable_by_reason: dict[str, int] = Field(default_factory=dict)
     sessions_judge_malformed: int = 0
-    #: The part of ``sessions_judge_malformed`` from sessions judged before
-    #: (an incremental or reset re-judgement): left un-watermarked and asked
-    #: again by the next sweep, until the retry limit moves the cursor. The
-    #: rest of a sweep's malformed replies were first judgements, judged empty
-    #: and watermarked. Sweeps that predate the counter add nothing here; their
-    #: malformed replies are counted in ``sessions_judge_malformed_unsplit``.
+    #: The part of ``sessions_judge_malformed`` from sessions with recorded
+    #: progress (an incremental or reset re-judgement): not watermarked, so the
+    #: next sweep asks again, until the retry limit moves the cursor. The rest
+    #: of a sweep's malformed replies came from full judgements (no recorded
+    #: progress), judged empty and watermarked unless the sweep errored the
+    #: session. Summed per sweep as ``min(on_rejudge, malformed)``, so a corrupt
+    #: payload cannot split more than it counted. Sweeps that predate the
+    #: counter add nothing here; their malformed replies are counted in
+    #: ``sessions_judge_malformed_unsplit``.
     sessions_judge_malformed_on_rejudge: int = 0
     #: The part of ``sessions_judge_malformed`` from sweeps whose payload
-    #: carries no ``sessions_judge_malformed_on_rejudge``, so whether they were
-    #: first judgements or re-judgements is not recorded.
+    #: carries no integer ``sessions_judge_malformed_on_rejudge``, so whether
+    #: they were full judgements or re-judgements is not recorded.
     sessions_judge_malformed_unsplit: int = 0
+    #: Malformed re-judgements that hit the retry limit, so the sweep moved
+    #: their cursor and they are not asked again until their file changes.
+    #: Clamped per sweep to that sweep's re-judge count (or, for a sweep
+    #: without one, its malformed count). Reads 0 for sweeps that predate it.
+    sessions_judge_malformed_gave_up: int = 0
     #: Sessions that raised mid-sweep and were left un-watermarked for
     #: retry. Reads 0 for sweeps that predate the counter.
     sessions_errored: int = 0
@@ -230,10 +238,10 @@ class CaptureCoverageReport(TrellisModel):
     suppressed_reason: str = ""
     #: Which funnel stage consumed everything, when ``state="degraded"``.
     degraded_reason: str = ""
-    #: The most recent non-dry-run sweep shows a judge outage: every session
-    #: it sent to the judge came back judge-unavailable (none judged, none
-    #: malformed; for a single session only when the cause is ``billing`` or
-    #: ``auth``), or some were judged but the dominant failure cause is
+    #: The most recent non-dry-run sweep shows a judge outage: it could not
+    #: judge at least one session and judged none (none triggered, none
+    #: malformed; for a single unjudged session only when the cause is
+    #: ``billing`` or ``auth``), or some were judged but the dominant failure cause is
     #: ``billing`` or ``auth``, which retrying does not fix. Sets
     #: ``state="degraded"``. Any other failure does not; it is reported in
     #: ``notes`` and the funnel.
@@ -272,6 +280,8 @@ def _funnel_from_events(events: list[Any]) -> tuple[CaptureFunnel, int]:
         "memories_label_inherited_by_level",
         "sessions_judge_unavailable_by_reason",
         "sessions_judge_malformed_unsplit",
+        "sessions_judge_malformed_on_rejudge",
+        "sessions_judge_malformed_gave_up",
     }
     for event in events:
         payload = event.payload or {}
@@ -303,12 +313,26 @@ def _funnel_from_events(events: list[Any]) -> tuple[CaptureFunnel, int]:
             funnel.sessions_judge_unavailable_by_reason,
             payload.get("sessions_judge_unavailable_by_reason"),
         )
-        rejudge = payload.get("sessions_judge_malformed_on_rejudge")
-        if not isinstance(rejudge, int) or isinstance(rejudge, bool):
-            funnel.sessions_judge_malformed_unsplit += _payload_int(
-                payload, "sessions_judge_malformed"
-            )
+        _add_malformed_split(funnel, payload)
     return funnel, dry_runs
+
+
+def _add_malformed_split(funnel: CaptureFunnel, payload: Mapping[str, Any]) -> None:
+    """Add one sweep's malformed replies to the funnel's per-path parts.
+
+    Each part is clamped to the sweep's own malformed count, so a corrupt
+    payload cannot make the note's parts add up to more than its total.
+    """
+    malformed = max(_payload_int(payload, "sessions_judge_malformed"), 0)
+    rejudge = payload.get("sessions_judge_malformed_on_rejudge")
+    if isinstance(rejudge, int) and not isinstance(rejudge, bool):
+        bound = min(max(rejudge, 0), malformed)
+        funnel.sessions_judge_malformed_on_rejudge += bound
+    else:
+        bound = malformed
+        funnel.sessions_judge_malformed_unsplit += malformed
+    gave_up = max(_payload_int(payload, "sessions_judge_malformed_gave_up"), 0)
+    funnel.sessions_judge_malformed_gave_up += min(gave_up, bound)
 
 
 def _add_counts(totals: dict[str, int], counts: object) -> None:
@@ -395,19 +419,22 @@ def _judge_outage(events: list[Any]) -> tuple[str, str | None] | None:
 
     Two shapes count, both read from the newest live sweep alone:
 
-    * **Total**: at least one session reached the judge and came back
-      unavailable, and none was judged (``sessions_triggered``) or answered
-      malformed. When exactly one session reached the judge, it counts only
-      when its cause is persistent (``billing`` / ``auth``): a single timeout
-      clears on the next sweep's retry, and the failed session stays
-      un-watermarked, so a cause that does persist meets a second session
-      as soon as one more arrives.
+    * **Total**: the sweep could not judge at least one session
+      (``sessions_judge_unavailable``, which includes ``no_client`` and
+      ``prompt_too_large`` sessions that never reached the judge) and judged
+      none (no session triggered or answered malformed). When it could not
+      judge exactly one session and judged none, that counts only when the
+      cause is persistent (``billing`` / ``auth``): a single timeout clears
+      on the next sweep's retry, and the unjudged session stays
+      un-watermarked, so a cause that does persist meets a second session as
+      soon as one more arrives.
     * **Partial**: some sessions were judged, but the dominant failure cause
       is persistent. Neither fixes itself, so waiting a sweep for the total
       outage only reports it late.
 
     ``None`` otherwise: a partial outage with a transient dominant cause, a
-    sweep that sent nothing to the judge, and no live sweep in ``events``.
+    sweep with no unjudged session (``sessions_judge_unavailable == 0``), and
+    no live sweep in ``events``.
     """
     live = [e for e in events if not (e.payload or {}).get("dry_run")]
     if not live:
@@ -586,27 +613,36 @@ def _record_judge_outage(
 def _malformed_note(funnel: CaptureFunnel) -> str:
     """Say what became of the window's malformed judge replies, per path.
 
-    A first judgement's malformed reply is judged empty and watermarked; a
-    re-judgement's is left un-watermarked and asked again by the next sweep.
-    A sweep from before ``sessions_judge_malformed_on_rejudge`` did not record
-    which path its replies took, so for those nothing is said about the
-    watermark.
+    A full judgement's malformed reply (no recorded progress) is judged empty
+    and watermarked at the sweep's checkpoint, unless the sweep errored the
+    session (``sessions_errored``); a re-judgement's is not watermarked, and
+    the next sweep asks again until the retry limit moves the cursor. A sweep
+    from before ``sessions_judge_malformed_on_rejudge`` did not record which
+    path its replies took, so for those nothing is said about the watermark.
+    The parts read full, re-judge, unsplit, then the retry-limit subset.
     """
     rejudge = funnel.sessions_judge_malformed_on_rejudge
     unsplit = funnel.sessions_judge_malformed_unsplit
-    first = max(funnel.sessions_judge_malformed - rejudge - unsplit, 0)
+    full = max(funnel.sessions_judge_malformed - rejudge - unsplit, 0)
     parts: list[str] = []
-    if first > 0:
-        parts.append(f"{first} on a first judgement were judged empty and watermarked")
+    if full > 0:
+        parts.append(
+            f"{full} on a full judgement (no recorded progress) were judged "
+            "empty and watermarked, unless the sweep errored the session"
+        )
     if rejudge > 0:
         parts.append(
-            f"{rejudge} on a re-judgement were left un-watermarked and are "
-            "asked again at the next sweep, until the retry limit moves the "
-            "cursor (sessions_judge_malformed_gave_up)"
+            f"{rejudge} on a re-judgement (recorded progress) were not "
+            "watermarked, so the next sweep asks again"
         )
     if unsplit > 0:
         parts.append(
-            f"{unsplit} came from sweeps that predate the first/re-judgement split"
+            f"{unsplit} came from sweeps that predate the full/re-judgement split"
+        )
+    if funnel.sessions_judge_malformed_gave_up > 0:
+        parts.append(
+            f"{funnel.sessions_judge_malformed_gave_up} of these hit the retry "
+            "limit and are not asked again until their file changes"
         )
     return (
         f"{funnel.sessions_judge_malformed} malformed distillation "

@@ -356,17 +356,29 @@ class TestMalformedDistillObservability:
         assert len(notes) == 1
         return notes[0]
 
-    def test_first_judgements_only_are_watermarked(self, tmp_path: Path) -> None:
+    _FULL = (
+        "on a full judgement (no recorded progress) were judged empty and "
+        "watermarked, unless the sweep errored the session"
+    )
+    _REJUDGE = (
+        "on a re-judgement (recorded progress) were not watermarked, so the "
+        "next sweep asks again"
+    )
+    _UNSPLIT = "came from sweeps that predate the full/re-judgement split"
+    _GAVE_UP = (
+        "of these hit the retry limit and are not asked again until their file changes"
+    )
+
+    def test_full_judgements_only_are_watermarked(self, tmp_path: Path) -> None:
         log = SQLiteEventLog(tmp_path / "events.db")
         _emit_sweep(
             log, sessions_judge_malformed=2, sessions_judge_malformed_on_rejudge=0
         )
         report = summarize_capture_coverage(log, days=7)
-        note = self._malformed_note(report)
-        assert note.startswith("2 malformed distillation response(s): ")
-        assert "2 on a first judgement were judged empty and watermarked" in note
-        assert "re-judgement" not in note
-        assert "predate" not in note
+        assert self._malformed_note(report) == (
+            f"2 malformed distillation response(s): 2 {self._FULL}; "
+            "inspect distill_response_malformed warnings"
+        )
         assert report.funnel.sessions_judge_malformed_on_rejudge == 0
         assert report.funnel.sessions_judge_malformed_unsplit == 0
 
@@ -378,59 +390,113 @@ class TestMalformedDistillObservability:
             log, sessions_judge_malformed=3, sessions_judge_malformed_on_rejudge=3
         )
         report = summarize_capture_coverage(log, days=7)
-        note = self._malformed_note(report)
-        assert (
-            "3 on a re-judgement were left un-watermarked and are asked again "
-            "at the next sweep"
-        ) in note
-        assert "first judgement" not in note
-        assert "judged empty and watermarked" not in note
+        assert self._malformed_note(report) == (
+            f"3 malformed distillation response(s): 3 {self._REJUDGE}; "
+            "inspect distill_response_malformed warnings"
+        )
         assert report.funnel.sessions_judge_malformed_on_rejudge == 3
 
-    def test_mixed_sweeps_split_the_count(self, tmp_path: Path) -> None:
+    def test_mixed_sweeps_split_the_count_in_order(self, tmp_path: Path) -> None:
+        """Full, then re-judge, then unsplit, then the retry-limit subset."""
         log = SQLiteEventLog(tmp_path / "events.db")
         _emit_sweep(
-            log, sessions_judge_malformed=3, sessions_judge_malformed_on_rejudge=1
+            log,
+            sessions_judge_malformed=3,
+            sessions_judge_malformed_on_rejudge=1,
+            sessions_judge_malformed_gave_up=1,
         )
         _emit_sweep(
             log, sessions_judge_malformed=2, sessions_judge_malformed_on_rejudge=2
         )
+        _emit_sweep(log, sessions_judge_malformed=4)
         report = summarize_capture_coverage(log, days=7)
-        note = self._malformed_note(report)
-        assert note.startswith("5 malformed distillation response(s): ")
-        assert "2 on a first judgement were judged empty and watermarked" in note
-        assert "3 on a re-judgement were left un-watermarked" in note
-        assert "predate" not in note
+        assert self._malformed_note(report) == (
+            f"9 malformed distillation response(s): 2 {self._FULL}; "
+            f"3 {self._REJUDGE}; 4 {self._UNSPLIT}; 1 {self._GAVE_UP}; "
+            "inspect distill_response_malformed warnings"
+        )
 
-    @pytest.mark.parametrize("legacy", ["absent", "none"])
+    @pytest.mark.parametrize("legacy", ["absent", "none", "bool"])
     def test_a_legacy_sweep_says_nothing_about_the_watermark(
         self, tmp_path: Path, legacy: str
     ) -> None:
-        """A sweep without the rejudge count did not record which path it took."""
+        """A sweep without an integer rejudge count did not record the path."""
         log = SQLiteEventLog(tmp_path / "events.db")
         overrides: dict[str, Any] = {"sessions_judge_malformed": 2}
         if legacy == "none":
             overrides["sessions_judge_malformed_on_rejudge"] = None
+        elif legacy == "bool":
+            overrides["sessions_judge_malformed_on_rejudge"] = True
         _emit_sweep(log, **overrides)
         report = summarize_capture_coverage(log, days=7)
-        note = self._malformed_note(report)
-        assert (
-            "2 malformed distillation response(s): 2 came from sweeps that "
-            "predate the first/re-judgement split; inspect"
-        ) in note
-        assert "watermarked" not in note
+        assert self._malformed_note(report) == (
+            f"2 malformed distillation response(s): 2 {self._UNSPLIT}; "
+            "inspect distill_response_malformed warnings"
+        )
         assert report.funnel.sessions_judge_malformed_unsplit == 2
+        assert report.funnel.sessions_judge_malformed_on_rejudge == 0
 
-    def test_a_legacy_sweep_beside_a_split_one(self, tmp_path: Path) -> None:
+    def test_a_legacy_sweep_beside_a_split_one_keeps_the_order(
+        self, tmp_path: Path
+    ) -> None:
         log = SQLiteEventLog(tmp_path / "events.db")
         _emit_sweep(log, sessions_judge_malformed=4)
         _emit_sweep(
             log, sessions_judge_malformed=1, sessions_judge_malformed_on_rejudge=0
         )
         note = self._malformed_note(summarize_capture_coverage(log, days=7))
-        assert "1 on a first judgement were judged empty and watermarked" in note
-        assert "4 came from sweeps that predate" in note
-        assert "re-judgement were" not in note
+        assert note == (
+            f"5 malformed distillation response(s): 1 {self._FULL}; "
+            f"4 {self._UNSPLIT}; inspect distill_response_malformed warnings"
+        )
+
+    def test_gave_up_is_summed_and_named(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log,
+            sessions_judge_malformed=3,
+            sessions_judge_malformed_on_rejudge=3,
+            sessions_judge_malformed_gave_up=2,
+        )
+        # A sweep from before the rejudge count can still carry gave-up.
+        _emit_sweep(log, sessions_judge_malformed=1, sessions_judge_malformed_gave_up=1)
+        report = summarize_capture_coverage(log, days=7)
+        assert report.funnel.sessions_judge_malformed_gave_up == 3
+        assert f"; 3 {self._GAVE_UP}; inspect" in self._malformed_note(report)
+
+    def test_a_summary_without_gave_up_names_no_retry_limit(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log, sessions_judge_malformed=2, sessions_judge_malformed_on_rejudge=2
+        )
+        report = summarize_capture_coverage(log, days=7)
+        assert report.funnel.sessions_judge_malformed_gave_up == 0
+        assert "retry limit" not in self._malformed_note(report)
+
+    def test_a_corrupt_split_is_clamped_to_the_sweep_total(
+        self, tmp_path: Path
+    ) -> None:
+        """No part may exceed what its sweep counted as malformed."""
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log,
+            sessions_judge_malformed=2,
+            sessions_judge_malformed_on_rejudge=5,
+            sessions_judge_malformed_gave_up=9,
+        )
+        _emit_sweep(
+            log, sessions_judge_malformed=1, sessions_judge_malformed_on_rejudge=0
+        )
+        report = summarize_capture_coverage(log, days=7)
+        assert report.funnel.sessions_judge_malformed_on_rejudge == 2
+        assert report.funnel.sessions_judge_malformed_gave_up == 2
+        assert self._malformed_note(report) == (
+            f"3 malformed distillation response(s): 1 {self._FULL}; "
+            f"2 {self._REJUDGE}; 2 {self._GAVE_UP}; "
+            "inspect distill_response_malformed warnings"
+        )
 
 
 class TestErroredSessionObservability:
@@ -1275,6 +1341,23 @@ class TestJudgeOutageCounts:
         assert "could not judge any of its 4 session(s)" in reason
         assert "sent" not in reason
         assert "call" not in reason
+
+    def test_two_no_client_sessions_are_a_total_outage(self, tmp_path: Path) -> None:
+        """Neither session reached the judge, and that is still an outage."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=2,
+            sessions_triggered=0,
+            sessions_judge_unavailable=2,
+            sessions_judge_unavailable_by_reason={"no_client": 2},
+        )
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.judge_outage is True
+        assert report.judge_outage_cause == "no_client"
+        assert report.state == "degraded"
+        reason = report.degraded_reason or ""
+        assert "could not judge any of its 2 session(s)" in reason
+        assert "no distillation judge is configured" in reason
 
     def test_unsent_sessions_are_not_called_sent_in_a_partial_outage(
         self, tmp_path: Path

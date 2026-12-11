@@ -463,10 +463,11 @@ class CaptureReport:
     #: when a sweep loses every session to the judge.
     sessions_judge_unavailable_by_reason: dict[str, int] = field(default_factory=dict)
     #: Sessions whose judge responded but did not return a candidate array,
-    #: distinct from a valid empty judgment. A first judgement's is judged
-    #: empty and watermarked; a re-judgement's (also in
-    #: :attr:`sessions_judge_malformed_on_rejudge`) is left un-watermarked and
-    #: asked again at the next sweep, until the retry limit moves the cursor
+    #: distinct from a valid empty judgment. A full judgement's (no recorded
+    #: progress) is judged empty and watermarked at the checkpoint, unless the
+    #: sweep errored the session; a re-judgement's (also in
+    #: :attr:`sessions_judge_malformed_on_rejudge`) is not watermarked, and the
+    #: next sweep asks again until the retry limit moves the cursor
     #: (:attr:`sessions_judge_malformed_gave_up`).
     sessions_judge_malformed: int = 0
     #: The part of :attr:`sessions_judge_malformed` from sessions judged
