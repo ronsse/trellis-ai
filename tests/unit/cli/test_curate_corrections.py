@@ -1525,12 +1525,14 @@ class TestAnApplyAfterAnInterruptedOne:
         assert body["successor_id"] is None
         assert body["live_successor_ids"] == [successor]
         for message in (body["message"], plain(text.output)):
+            # Archived before the re-run, which would otherwise refuse it,
+            # never "after finishing" (#1378 review).
             assert (
-                "re-run apply to finish the correction (it writes a new "
-                "successor unless one of these still holds the corrected text "
-                "under a label below the target's, which it then reports as "
-                "successor_label_mismatch)"
+                f"remove the cause, {_archive_one(successor)} and re-run apply "
+                "to finish the correction (it then writes a new successor), or "
+                "reject the proposal"
             ) in message
+            assert "which finishing leaves served" not in message
         docs.put(TARGET, T_TEXT, relabelled)
         result = _run("apply", pid, "--format", "json")
         assert result.exit_code == EXIT_VALIDATION, result.output
@@ -2048,3 +2050,155 @@ class TestALabelMismatchedSuccessor:
         applied = json.loads(result.output)
         assert applied["successor_id"] == "doc-own"
         assert "doc-low" in applied["warning"]
+
+    def test_a_store_without_exclude_ids_still_applies(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A plugin ``get_by_hash`` that predates ``exclude_ids`` keeps working.
+
+        Apply passes the keyword only when it has a label-mismatched successor
+        to exclude, so a first apply never needs it.
+        """
+        docs = registry.knowledge.document_store
+        real = docs.get_by_hash
+
+        def get_by_hash(content_hash: str) -> dict[str, Any] | None:
+            return real(content_hash)
+
+        monkeypatch.setattr(docs, "get_by_hash", get_by_hash)
+        pid = _propose(registry)
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        applied = json.loads(result.output)
+        stamped_by = declared_successor(docs.get(TARGET)["metadata"])
+        assert stamped_by == applied["successor_id"]
+        assert _status(pid) == "applied"
+
+    def test_live_successor_ids_names_a_live_one_that_is_not_mismatched(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An edited successor is live but not mismatched; the reject route archives it.
+
+        Following the reject route (reject, archive every ``live_successor_ids``
+        entry) leaves only the target served.
+        """
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        corrections_mod._record_apply_started(registry, proposal, "doc-s1")
+        docs.put("doc-s1", f"{X_TEXT} (edited by hand)", _confidential_meta())
+        corrections_mod._record_apply_started(registry, proposal, "doc-s2")
+        docs.put("doc-s2", X_TEXT, {DATA_CLASSIFICATION_KEY: {"sensitivity": "public"}})
+        docs.put(TARGET, T_TEXT, _confidential_meta())
+        body = self._assert_refused(
+            registry, pid, {"doc-s2": "public"}, ["doc-s1", "doc-s2"]
+        )
+        assert _archive_each("doc-s1", "doc-s2") + " to withdraw it" in body["message"]
+        assert _served(registry) == {TARGET, "doc-s1", "doc-s2"}
+        result = _run("reject", pid, "--reason", "withdrawn", "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        _archive_by_cli(monkeypatch, registry, *body["live_successor_ids"])
+        assert _served(registry) == {TARGET}
+
+    def test_a_stamped_and_an_unstamped_lowered_successor_are_both_named(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The stamped case is refused first and still names every mismatched one.
+
+        Following the advice (archive each, re-run apply) leaves exactly one
+        live document holding the corrected text.
+        """
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        stamped = declared_successor(docs.get(TARGET)["metadata"])
+        assert stamped is not None
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-low")
+        docs.put(
+            "doc-low", X_TEXT, {DATA_CLASSIFICATION_KEY: {"sensitivity": "public"}}
+        )
+        _relabel_target_higher(registry)
+        body = self._assert_refused(
+            registry,
+            pid,
+            {stamped: "internal", "doc-low": "public"},
+            [stamped, "doc-low"],
+        )
+        assert (
+            f"{TARGET} is stamped superseded by {stamped}, which is served in its place"
+        ) in body["message"]
+        _archive_by_cli(monkeypatch, registry, *body["mismatched_successor_ids"])
+        assert declared_successor(docs.get(TARGET)["metadata"]) is None
+        self._assert_finishes_with_one(registry, pid, [stamped, "doc-low"])
+
+    def test_with_an_own_successor_the_rerun_finishes_with_it(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stamped lowered successor beside an own one: no new one is promised."""
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        stamped = declared_successor(docs.get(TARGET)["metadata"])
+        assert stamped is not None
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-own")
+        docs.put("doc-own", X_TEXT, _confidential_meta())
+        _relabel_target_higher(registry)
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "successor_label_mismatch"
+        assert body["mismatched_successor_ids"] == [stamped]
+        assert body["live_successor_ids"] == [stamped, "doc-own"]
+        for message in (body["message"], plain(text.output)):
+            assert (
+                f"{_archive_one(stamped)} and re-run apply to finish the "
+                "correction, or reject"
+            ) in message
+            assert "writes a new successor" not in message
+        _archive_by_cli(monkeypatch, registry, stamped)
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        assert json.loads(result.output)["successor_id"] == "doc-own"
+        assert _live_holders(registry) == ["doc-own"]
+        assert _status(pid) == "applied"
+
+    def test_another_proposals_stamp_archives_the_lowered_one_first(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """target_superseded beside a live lowered successor: archive it first.
+
+        The re-run would refuse as successor_label_mismatch while it is live,
+        so the advice never says finishing leaves it served.
+        """
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        corrections_mod._record_apply_started(registry, proposal, "doc-sa")
+        docs.put("doc-sa", X_TEXT, {DATA_CLASSIFICATION_KEY: {"sensitivity": "public"}})
+        stamp = Lifecycle(state="superseded", superseded_by="doc-elsewhere")
+        docs.put(
+            TARGET,
+            T_TEXT,
+            {**_confidential_meta(), LIFECYCLE_KEY: stamp.model_dump(mode="json")},
+        )
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_superseded"
+        assert body["successor_id"] is None
+        assert body["live_successor_ids"] == ["doc-sa"]
+        for message in (body["message"], plain(text.output)):
+            assert (
+                f"remove the cause, {_archive_one('doc-sa')} and re-run apply to "
+                "finish the correction (it then writes a new successor), or "
+                "reject the proposal"
+            ) in message
+            assert "which finishing leaves served" not in message
+        # Follow it: clear the other stamp, archive, re-run.
+        docs.put(TARGET, T_TEXT, _confidential_meta())
+        _archive_by_cli(monkeypatch, registry, "doc-sa")
+        self._assert_finishes_with_one(registry, pid, ["doc-sa"])
+
+
+def _confidential_meta() -> dict[str, Any]:
+    return {DATA_CLASSIFICATION_KEY: _confidential()}

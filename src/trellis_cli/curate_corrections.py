@@ -313,6 +313,15 @@ def _refuse_label_mismatch(
     labels = {sid: sensitivity_of(doc.get("metadata")) for sid, doc in live_mismatched}
     ids = list(labels)
     live = [sid for sid, gone in _started_successors(registry, started_ids) if not gone]
+    # With an own successor beside them (possible when the stamp names a
+    # mismatched one), the re-run finishes with that one, not a new one.
+    own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
+    rerun = (
+        f"re-run apply, which then writes a new successor under "
+        f"{proposal.target_id}'s label"
+        if own is None
+        else "re-run apply to finish the correction"
+    )
     held = ", ".join(f"{sid} ({label})" for sid, label in labels.items())
     verb = "holds" if len(ids) == 1 else "each hold"
     msg = (
@@ -322,8 +331,7 @@ def _refuse_label_mismatch(
         f"{'it' if len(ids) == 1 else 'them'} and will not write the text again "
         f"beside {'it' if len(ids) == 1 else 'them'}. "
         f"{_written_and_served(registry, proposal, live)}. The proposal stays "
-        f"pending: {_archive_advice(ids)} and re-run apply, which then writes a "
-        f"new successor under {proposal.target_id}'s label, or reject the "
+        f"pending: {_archive_advice(ids)} and {rerun}, or reject the "
         f"proposal and {_archive_advice(live)} to withdraw it"
     )
     raise _RefusedError(
@@ -519,7 +527,8 @@ def _require_applicable(
     is no own successor: finishing then writes a new one, unless an earlier
     live successor still holds the corrected text, which with no own
     successor means under a label below the target's
-    (``successor_label_mismatch``). Or the
+    (``successor_label_mismatch``): the finish route then says to archive
+    each such successor before the re-run, not after it. Or the
     target is missing, so ownership, which compares labels with the
     target's, cannot be judged: the advice then says only to restore the
     target and re-run apply, which names any successor left served. A
@@ -553,6 +562,19 @@ def _require_applicable(
     successor_id = own[0] if own is not None else None
     check = check.removesuffix(NOTHING_WRITTEN_SUFFIX)
     note = ""
+    # Live successors the re-run would refuse as label-mismatched (none while
+    # a successor is own, which finishing uses instead).
+    mismatched = (
+        [
+            sid
+            for sid, doc in _label_mismatched(
+                registry, proposal, target=stored_target, started_ids=started_ids
+            )
+            if not is_archived(doc.get("metadata"))
+        ]
+        if stored_target is not None and successor_id is None
+        else []
+    )
     if stored_target is None:
         # Which successor finishing reuses depends on the restored target's
         # label, so the finish route claims nothing and archives nothing.
@@ -561,6 +583,12 @@ def _require_applicable(
             " (which successor finishing uses can be told only once the target "
             "is back, and apply will name any others to archive then)"
         )
+    elif mismatched:
+        # A live successor holding the text under a label below the target's
+        # makes the re-run refuse (successor_label_mismatch), so it is
+        # archived before finishing, not left served after it.
+        finish = f"remove the cause, {_archive_advice(mismatched)} and re-run apply"
+        note = " (it then writes a new successor)"
     elif successor_id is None:
         finish = "remove the cause and re-run apply"
         if live:
@@ -580,7 +608,7 @@ def _require_applicable(
         # Every live successor but the one finishing stamps stays served
         # unless archived too; with no target, apply names them once it is back.
         others = (
-            [sid for sid in live if sid != successor_id]
+            [sid for sid in live if sid != successor_id and sid not in mismatched]
             if stored_target is not None
             else []
         )
@@ -825,8 +853,15 @@ def _apply_locked(
         )
         # An archived label-mismatched successor is one the operator archived
         # to follow that refusal's advice: it does not block a new successor.
-        existing = document_store.get_by_hash(
-            proposal.content_digest, exclude_ids=archived_mismatched
+        # ``exclude_ids`` is passed only when there is something to exclude,
+        # so a plugin store whose ``get_by_hash`` predates it keeps working
+        # until the label-mismatch path needs it.
+        existing = (
+            document_store.get_by_hash(
+                proposal.content_digest, exclude_ids=archived_mismatched
+            )
+            if archived_mismatched
+            else document_store.get_by_hash(proposal.content_digest)
         )
         if existing is not None:
             # Any other document with the same text could be one the target
