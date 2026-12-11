@@ -66,6 +66,8 @@ from trellis.mutate import (
     Operation,
     build_curate_executor,
 )
+from trellis.stores.base.event_log import EventType
+from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
 from trellis_cli.curate_advisory import advisory_app
 from trellis_cli.exit_codes import (
@@ -640,6 +642,79 @@ def restore(
     else:
         console.print(f"[green]✓[/green] {escape(result.message)}")
         _print_warnings(result.warnings)
+
+
+@curate_app.command()
+def archive(
+    doc_id: str = typer.Argument(..., help="Id of the document to archive."),
+    reason: str = typer.Option(
+        ..., "--reason", help="Audit-trail justification (required, non-empty)"
+    ),
+    requested_by: str = typer.Option(
+        "cli:archive", "--by", help="Audit-trail identifier for the caller."
+    ),
+    output_format: str = typer.Option("text", "--format", help="Output format"),
+) -> None:
+    """Archive one document by id via the governed retention pipeline.
+
+    Writes the same ``Lifecycle(state="archived")`` stamp as ``curate
+    prune``, so retrieval stops serving the document and ``curate restore``
+    walks it back. Any document stamped superseded by *this* id has that
+    stamp cleared in the same command and is served again; the result names
+    each one. Archiving a document that is already archived changes nothing
+    but such a stamp. A missing document is refused.
+    """
+    registry = _get_registry()
+    cmd = Command(
+        operation=Operation.RETENTION_ARCHIVE,
+        args={"doc_id": doc_id, "reason": reason},
+        target_id=doc_id,
+        target_type="document",
+        requested_by=requested_by,
+    )
+    result = build_curate_executor(
+        registry,
+        clearance="restricted",  # trusted: operator CLI
+    ).execute(cmd)
+
+    refused = result.status in (CommandStatus.FAILED, CommandStatus.REJECTED)
+    record = None if refused else _archive_record(registry, result.command_id)
+    if output_format == "json":
+        payload: dict[str, Any] = {
+            "status": result.status.value,
+            "command_id": result.command_id,
+            "doc_id": doc_id,
+            "message": result.message,
+            "warnings": list(result.warnings),
+        }
+        if not refused:
+            # ``None`` when the audit event could not be read back; the
+            # message then carries the emit failure.
+            payload["outcome"] = record.get("outcome") if record else None
+            payload["unsuperseded_target_ids"] = (
+                record.get("unsuperseded_target_ids") if record else None
+            )
+        emit_json(payload)
+    elif refused:
+        console.print(f"[red]{escape(result.message)}[/red]", soft_wrap=True)
+        _print_warnings(result.warnings)
+    else:
+        console.print(f"[green]✓[/green] {escape(result.message)}", soft_wrap=True)
+        _print_warnings(result.warnings)
+    if refused:
+        raise typer.Exit(code=refusal_exit_code(result))
+
+
+def _archive_record(registry: StoreRegistry, command_id: str) -> dict[str, Any] | None:
+    """The ``RETENTION_ARCHIVED`` payload ``command_id`` emitted, if readable."""
+    try:
+        events = registry.operational.event_log.get_events(
+            event_type=EventType.RETENTION_ARCHIVED, entity_id=command_id, limit=1
+        )
+    except Exception:
+        logger.warning("curate_archive_record_read_failed", exc_info=True)
+        return None
+    return dict(events[0].payload) if events else None
 
 
 @curate_app.command()

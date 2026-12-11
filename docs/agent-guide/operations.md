@@ -2994,6 +2994,55 @@ each as it was before the restore (a dry run lists the same shape). This command
 has no `warnings` array, unlike the rest of this section, because it submits no
 `Command`.
 
+### `trellis curate archive`
+
+Archive one document by id: the governed `retention.archive` command, which
+writes the same `Lifecycle(state="archived")` stamp as `retention.prune`, so
+retrieval stops serving the document and `trellis curate restore --item-id`
+walks it back.
+
+```bash
+trellis curate archive <doc_id> --reason <text> [--by <caller>] [--format json]
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--reason` | required | Audit-trail justification, non-empty, at most 2,000 characters |
+| `--by` | `cli:archive` | `requested_by` on the command and the audit event |
+
+Any document stamped `state="superseded"` with `superseded_by` naming **this
+exact id** has its lifecycle record removed in the same command, so it is served
+again and a new correction of it is no longer refused as `target_superseded`.
+The record is removed rather than set to `current`, which `retention.prune`
+reads as an explicit "keep". A stamp naming any other successor is left alone,
+and graph-node stamps are not touched. The scan pages up to 20,000 documents;
+past that it says so in `warnings`.
+
+A document already archived is not rewritten: the command succeeds with
+`outcome: "already_archived"` and still clears any stamp naming it, so a re-run
+repairs a stamp an earlier direct archival left behind.
+
+```json
+{"status": "success", "command_id": "...", "doc_id": "doc-a", "message": "retention.archive: archived doc-a; cleared the superseded stamp naming it on doc-old, which is served again", "warnings": [], "outcome": "archived", "unsuperseded_target_ids": ["doc-old"]}
+```
+
+A refusal prints `status` `rejected` or `failed` with the message and no
+`outcome`. Exits are the same in text and JSON output:
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Archived, or already archived |
+| 2 | No such document (or one above the caller's clearance, reported the same way), a blank or over-long `--reason`, a promoted precedent's row (use `curate demote-precedent`), or a `null` event log |
+| 3 | A policy denied the command; nothing was written |
+| 5 | A store write failed; anything already written is named in the `RETENTION_ARCHIVED` event |
+
+Emits `RETENTION_ARCHIVED` (`doc_id`, `reason`, `outcome`,
+`unsuperseded_target_ids`, `documents_scanned`, `scan_truncated`) for every
+command that passes those checks, a no-op included. There is no dedicated REST
+or MCP route, as for `curate prune` and `curate restore`; `retention.archive` is
+destructive, so `POST /commands/batch` and MCP `execute_mutation` accept it
+only from an `admin` caller.
+
 ### `trellis curate corrections`
 
 Review the corrections agents filed with MCP `propose_correction`. A proposal is
@@ -3032,9 +3081,9 @@ trellis curate corrections reject PROPOSAL_ID --reason TEXT --format json
   wrote that exist and are not archived. When that list is not empty it adds a
   `warning` naming them and saying what is served (also printed in text
   output): rejecting does not withdraw a successor, which stays served until it
-  is archived. No governed command archives a single document today
-  (`curate prune` archives by criteria, `curate restore` only un-archives), so
-  that archive is a direct edit of the document store. `reject` reads the
+  is archived with [`trellis curate archive`](#trellis-curate-archive), once
+  per id. Archiving a successor also clears a superseded stamp that names it,
+  so the target it replaced is served again. `reject` reads the
   successors before it writes its verdict, so a failed read leaves the
   proposal pending and is refused as `successor_read_failed` (exit 5 for a
   store error; see the table).
@@ -3102,7 +3151,7 @@ been archived since. Either finish the correction or withdraw it:
 - To finish it, remove the cause the message names (and restore
   `successor_id` if `successor_archived` is true) and run `apply` again, then
   archive every id in `live_successor_ids` other than a non-null
-  `successor_id` directly in the document store; with the target missing,
+  `successor_id` with `trellis curate archive`; with the target missing,
   restore it and archive what the finishing `apply` names in its `warning`
   instead. Finishing stamps the target superseded by `successor_id`, or by a
   new successor it writes when no successor is own (or reports
@@ -3111,12 +3160,12 @@ been archived since. Either finish the correction or withdraw it:
   finishing would not use it, so it would be served beside the one it stamps.
   The message names the ids to archive and says to restore only the own one.
 - To withdraw it, run `reject`, then archive every id in `live_successor_ids`
-  directly in the document store: no governed command archives a single
-  document today, and `reject` names them in its `warning`. Archiving only
-  `successor_id` leaves any other live successor served. Once they are archived
-  the target is served again, but a superseded stamp that still names a
-  successor makes a new correction of the target refused as
-  `target_superseded` until that stamp is cleared.
+  with `trellis curate archive <id> --reason ...`, once per id; `reject` names
+  them in its `warning`. Archiving only `successor_id` leaves any other live
+  successor served. Archiving the successor the target is stamped superseded
+  by also clears that stamp in the same command, so the target is served again
+  and a new correction of it is accepted rather than refused as
+  `target_superseded`.
 
 With `successor_archived: true` the successor is not served: the target is
 served again, beside any id in `live_successor_ids`, unless the refusal is
@@ -4192,6 +4241,7 @@ result = executor.execute(cmd)
 | `redaction.apply` | `target_id`, `reason` | Hard-purge a graph entity: all SCD-2 versions, its edges, aliases, and vector entry. Emits `REDACTION_APPLIED` (counts + id pointers, never content). Also available via `trellis curate redact`. |
 | `retention.prune` | `criteria`, `reason` | Archive low-value derived items. **Phase one is archival, not deletion**: candidates are stamped `Lifecycle.state="archived"` and retrieval stops serving them; content stays in the store, so a wrong prune is walked back by re-stamping. **`dry_run` defaults to `true`** — a run writes nothing unless it is passed `false` (CLI: `--apply`). `criteria` selects `noise_documents` / `unconfirmed_mints` / `lifecycle_states`, with `older_than_days` gating the age-based two only. `lifecycle_states` accepts the whole vocabulary but phase one **cannot select `archived` or `current`** — the first is already archived, the second is an explicit assertion that the item belongs in service — so naming either returns zero by construction. Those states are reported back on `unselectable_lifecycle_states` (in the `RETENTION_PRUNED` payload and the operator message) and skip the scan entirely, so an inert criterion never reads as an empty corpus ([#419](https://github.com/ronsse/trellis-ai/issues/419)). Traces and event-log rows are never candidates (the resolver cannot reach them); confirmed entities are never candidates at any age, and neither is a promoted precedent: a document row or graph node whose id is in the `precedent://learning/` namespace is skipped before any criterion is read and counted in `skipped_precedent` (a node already archived counts in `skipped_already_archived` instead). A candidate that vanishes before it is written, including a node redacted while the run is in progress, is counted in `skipped`, not re-created. The entity scan depends on the criteria. A pass that names `unconfirmed_mints` first makes one store-side read of the unconfirmed mints, at most `MAX_ENTITIES_SCANNED` (20,000); on SQLite and Postgres plain nodes cost that read nothing. A pass that also names a selectable lifecycle state (`draft`, `deprecated`, `superseded`) and still has room under `max_items` then pages the graph (`search_nodes`, newest first, 500 per read) until it has `max_items` candidates or has read 20,000 distinct nodes, because the store cannot filter on lifecycle: archived, too-young and wrong-state rows count against that read budget but no longer shrink the window. A pass naming both criteria therefore keeps the mints' priority and reach, a row both reads reach is selected and counted once, and a pass naming a lifecycle state alone only pages. `current` or `archived` beside `unconfirmed_mints` selects no state, so that pass takes the mint read alone. The newest rows use the paging budget first, so a graph above the cap can stay truncated however often the pass is run. The walk steps back and re-reads after a deletion behind its cursor, so it can take more than the 40 reads a clean walk needs; it stops at a budget of `4 * MAX_ENTITIES_SCANNED // 500` (160) reads. Two narrow windows remain, each needing a concurrent write and each failing safe to the next pass: a deletion behind the cursor paired with an insert ahead of it between two reads, and a deletion between the count and the page select of one `search_nodes` call, which can miss a live row with `scan_truncated` false (reproduced on a fake store only). On the entity plane `scan_truncated: true` means rows may have been left unread (the cap, the read budget, or a store whose total contradicts its pages). A pass that names only `unconfirmed_mints` has read every mint when it is `false`, never the whole graph; a pass that pages and finds fewer candidates than `max_items` has read the whole graph only when it is `false`. The report names the capped plane in `scan_truncated_planes` (`document`, `entity`); the operator message says `scan capped at … documents` for the document plane and `entity scan stopped early` for the entity plane, naming its three causes (the cap, the read budget, store totals that disagreed); the candidate set is then a prefix of the population, newest first. The document plane can also read `true` when the corpus holds exactly `MAX_DOCUMENTS_SCANNED` (20,000) documents. `entities_scanned` is the number of distinct nodes read, once each even when the mint read and the walk both reach a row. On the Bolt backends `query` applies the property filter in Python, re-reading a growing newest-first window until `limit` rows match or it has read every node, so there too a pass naming `unconfirmed_mints` with `scan_truncated` false has read every mint; when fewer than `MAX_ENTITIES_SCANNED + 1` mints exist, the read covers the whole graph to establish that. Emits `RETENTION_PRUNED` in both modes, and also when an applied run fails part-way, counting what it archived before the failure. See [`adr-retention-prune.md`](../design/adr-retention-prune.md) §6. |
 | `retention.restore` | `item_ids`, `reason` | Return archived items to `Lifecycle.state="current"`. The governed inverse of `retention.prune`, and what makes phase-one archival's reversibility real — direct store writes are forbidden and there is no governed document-update verb. Takes **explicit ids** (they ride the `RETENTION_PRUNED` payload), not criteria: re-deriving the set would re-run the selection that was wrong. Ids that are not archived or name no item, including a node redacted while the command runs, are skipped (`skipped_ids`), not errors. A graph-node restore also re-stamps the node's vector row with its restored lifecycle (a document restore gets this for free from `put_document`'s mirror); a sync failure does not undo the restore — it is logged and appended to the result's warnings, the same way a `precedent.demote`/`precedent.reinstate` sync failure is. Emits `RETENTION_RESTORED` unconditionally — also when the command fails part-way (listing what it restored before the failure) and when every id in the batch was refused or skipped — the same audit-completeness posture as `RETENTION_PRUNED`. A precedent is **not** unconditionally restored to `"current"`: it comes back to whatever lifecycle state it held immediately before that archival, read from SCD-2 history, so a precedent that was demoted and then pruned comes back demoted — prune-then-restore is not a second, unaudited way to undo a demotion. Only a precedent outside the `precedent://learning/` namespace, or one archived before promoted precedents were exempted from `retention.prune`, can have been pruned; a promoted precedent in the namespace is never a prune candidate. When that pre-archival state cannot be read from history, that one item is refused individually -- named in `refused_ids` / `refused_items` and a warning -- while the rest of the batch still restores or is skipped; the batch result is SUCCESS, with a partial count in the message, whenever at least one id was restored or the batch has no refusals at all (an all-skipped batch still succeeds). It is REJECTED only when at least one id was refused *and* none was restored, naming every refused id *and* every skipped id in the message; the rejection code is the refusal code when every refused id carries the same one (for example `retention_restore_history_unavailable`), and `retention_restore_nothing_restored` when the codes are mixed. Two more refusals cover a document row that holds nothing servable, each through the same path (named in `refused_items` and the warnings, the rest of the batch still restores). `retention_restore_precedent_node_missing`: a promoted precedent's document row is archived while its graph node no longer exists, so a `current` row would have no node behind it. `retention_restore_redaction_tombstone`: the row is the blank archived row `redaction.apply` leaves (`deprecation_reason` `redacted` *and* empty content, so an ordinary note archived with that free-text reason still restores), in or out of the `precedent://learning/` namespace. This includes a redaction whose purge failed after the row was blanked, where the node is still live; re-run `redaction.apply` on it. The node check runs first, so a redacted precedent reports the missing node. |
+| `retention.archive` | `doc_id`, `reason` | Archive one named document with the stamp `retention.prune` writes (CLI: `trellis curate archive`), and remove the lifecycle record of every visible document stamped superseded by exactly that id, so it is served again; a stamp naming another successor is untouched. An already-archived document is not rewritten (`outcome: already_archived`, result `outcome` `left_alone` when no stamp was cleared either). Refused: a missing or above-clearance document (`retention_archive_not_found`, indistinguishable), a promoted precedent's row (`retention_archive_precedent`), a `null` event log. Emits `RETENTION_ARCHIVED` with `unsuperseded_target_ids`, also when the command fails part-way. Destructive: admin-only on the generic surfaces. |
 
 ### Batch Execution
 

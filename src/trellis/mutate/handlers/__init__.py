@@ -129,6 +129,7 @@ from trellis.mutate.handlers.redaction import (
 )
 from trellis.mutate.handlers.retention_handlers import (
     MAX_RETENTION_REASON_CHARS,
+    RetentionArchiveHandler,
     RetentionPruneHandler,
     RetentionRestoreHandler,
     _pre_archival_lifecycle,
@@ -172,6 +173,7 @@ __all__ = [
     "REDACTION_TOMBSTONE_REASON",
     "RedactionApplyHandler",
     "RedactionTombstoneError",
+    "RetentionArchiveHandler",
     "RetentionPruneHandler",
     "RetentionRestoreHandler",
     "SettingsUpdateHandler",

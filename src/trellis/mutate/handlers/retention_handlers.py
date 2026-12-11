@@ -1,9 +1,9 @@
-"""The ``retention.prune`` and ``retention.restore`` handlers."""
+"""The ``retention.prune``, ``retention.restore`` and ``retention.archive`` handlers."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -11,7 +11,7 @@ from trellis.core.document_write import is_redaction_tombstone, put_document
 from trellis.core.precedent_document import is_promoted_precedent_document
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.errors import ValidationError
-from trellis.mutate.commands import Command
+from trellis.mutate.commands import HANDLER_OUTCOME_KEY, OUTCOME_LEFT_ALONE, Command
 from trellis.mutate.handlers._common import (
     _LINKED_SIGNAL_LIMIT,
     _current_lifecycle_state,
@@ -28,11 +28,16 @@ from trellis.mutate.retention import (
     RetentionCriteria,
     resolve_candidates,
 )
+from trellis.mutate.sensitivity_floor import visible_document, visible_row
+from trellis.retrieve.lifecycle import declared_successor, is_archived
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
 from trellis.stores.base.event_log import EventType
 from trellis.stores.base.graph import GraphStore
 from trellis.stores.null.event_log import NullEventLog
 from trellis.stores.registry import StoreRegistry
+
+if TYPE_CHECKING:
+    from trellis.schemas.classification import Sensitivity
 
 logger = structlog.get_logger(__name__)
 
@@ -117,6 +122,60 @@ def _prune_message(
             "precedent handlers)"
         )
     return message
+
+
+def archived_lifecycle(reason: str) -> dict[str, Any]:
+    """The ``Lifecycle`` record an archival writes, as stored metadata.
+
+    The one definition ``retention.prune`` and ``retention.archive`` share, so
+    an item archived by name carries exactly the stamp a criteria run leaves.
+    """
+    return Lifecycle(
+        state=ARCHIVED_STATE,
+        valid_until=datetime.now(UTC),
+        deprecation_reason=reason,
+    ).model_dump(mode="json")
+
+
+def write_document_lifecycle(
+    registry: StoreRegistry,
+    doc_id: str,
+    doc: dict[str, Any],
+    lifecycle: dict[str, Any] | None,
+) -> None:
+    """Rewrite one document row with ``lifecycle`` as its only change.
+
+    ``None`` removes the lifecycle record rather than writing one, which is
+    how ``retention.archive`` clears a superseded stamp: the row asserts
+    nothing about its state afterwards, as before it was stamped.
+    ``put_document`` mirrors the change onto the vector row, an absent key
+    included.
+
+    Metadata-only: the content written back is the row's own, and only the
+    lifecycle stamp changes.
+
+    Masked on the *pack* surfaces for an archival — ``retrieve.lifecycle``'s
+    ``exclude_archived`` drops the row at the collect seam — and ``_restore``
+    is the operation that hands it back to retrieval still carrying whatever
+    stamp this write left. But that is not the same as latent (#406):
+    ``retrieve.file_context`` reads the column straight off
+    ``list_documents``, with no lifecycle predicate, so an archived
+    document's bump would move the ``newest_item_at`` its path reports to the
+    read hook's staleness gate immediately; hence ``preserve_updated_at``.
+    """
+    metadata = dict(doc.get("metadata") or {})
+    if lifecycle is None:
+        metadata.pop(LIFECYCLE_KEY, None)
+    else:
+        metadata[LIFECYCLE_KEY] = lifecycle
+    put_document(
+        registry.knowledge.document_store,
+        resolve_vector_store(registry),
+        doc_id,
+        doc["content"],
+        metadata,
+        preserve_updated_at=True,
+    )
 
 
 class RetentionPruneHandler:
@@ -327,39 +386,14 @@ class RetentionPruneHandler:
 
     def _archive(self, candidate: RetentionCandidate, reason: str) -> bool:
         """Stamp one candidate archived. Returns False if it vanished."""
-        lifecycle = Lifecycle(
-            state=ARCHIVED_STATE,
-            valid_until=datetime.now(UTC),
-            deprecation_reason=reason,
-        ).model_dump(mode="json")
+        lifecycle = archived_lifecycle(reason)
 
         if candidate.kind == "document":
             store = self._registry.knowledge.document_store
             doc = store.get(candidate.item_id)
             if doc is None:
                 return False
-            metadata = dict(doc.get("metadata") or {})
-            metadata[LIFECYCLE_KEY] = lifecycle
-            # Metadata-only: the content written back is the row's own, and
-            # only the lifecycle stamp changes.
-            #
-            # Masked on the *pack* surfaces — ``retrieve.lifecycle``'s
-            # ``exclude_archived`` drops the row at the collect seam — and
-            # ``_restore`` is the operation that hands it back to retrieval
-            # still carrying whatever stamp this write left. But that is not
-            # the same as latent (#406): ``retrieve.file_context`` reads the
-            # column straight off ``list_documents``, with no lifecycle
-            # predicate, so an archived document's bump moves the
-            # ``newest_item_at`` its path reports to the read hook's staleness
-            # gate immediately.
-            put_document(
-                store,
-                resolve_vector_store(self._registry),
-                candidate.item_id,
-                doc["content"],
-                metadata,
-                preserve_updated_at=True,
-            )
+            write_document_lifecycle(self._registry, candidate.item_id, doc, lifecycle)
             return True
 
         graph = self._registry.knowledge.graph_store
@@ -765,3 +799,221 @@ class RetentionRestoreHandler:
             log_event="retention_restore_vector_lifecycle_sync_failed",
         )
         return True
+
+
+#: Rows read per ``list_documents`` page by the stamp scan.
+_STAMP_SCAN_PAGE = 500
+
+
+def _validate_archive_args(command: Command) -> tuple[str, str]:
+    """``doc_id`` and ``reason``, validated for ``retention.archive``."""
+    doc_id = str(command.args["doc_id"] or "").strip()
+    if not doc_id:
+        msg = "retention.archive requires a non-empty doc_id"
+        raise ValidationError(msg, code="retention_archive_id_required")
+    reason = str(command.args["reason"] or "").strip()
+    if not reason:
+        msg = "retention.archive requires a non-empty reason for the audit trail"
+        raise ValidationError(msg, code="retention_reason_required")
+    if len(reason) > MAX_RETENTION_REASON_CHARS:
+        msg = f"retention.archive reason exceeds {MAX_RETENTION_REASON_CHARS} chars"
+        raise ValidationError(msg, code="retention_reason_too_long")
+    return doc_id, reason
+
+
+class RetentionArchiveHandler:
+    """Archive one named document, and withdraw it as anyone's successor.
+
+    Wires :data:`Operation.RETENTION_ARCHIVE` (``trellis curate archive``).
+    ``retention.prune`` archives a population a predicate selects; this
+    archives the one row an operator names, with the same stamp
+    (:func:`archived_lifecycle`, written by :func:`write_document_lifecycle`),
+    so ``retention.restore`` walks it back exactly as it walks back a prune.
+
+    **A withdrawn successor un-supersedes what it replaced.** A document
+    stamped ``state="superseded"`` with ``superseded_by`` naming this one is
+    withheld only while its successor is a candidate
+    (``retrieve.lifecycle.partition_superseded``), but the stamp itself also
+    refuses a new correction of that document as ``target_superseded``. An
+    archived successor is never a candidate, so leaving the stamp would keep
+    the old document served while blocking the correction that should replace
+    it. The same command therefore clears every stamp that names *this exact
+    id* as successor, by removing the lifecycle record rather than writing
+    ``current`` (which ``retention.prune`` reads as an explicit "keep"), and
+    reports each cleared id. A stamp naming any other successor is left alone.
+
+    The scan pages the document corpus up to
+    :data:`~trellis.mutate.retention.MAX_DOCUMENTS_SCANNED` rows, like prune's
+    resolver, and says so in the message, the warnings and the payload when it
+    stops short. Ids are collected before any write, and each row is re-read
+    and re-checked before its stamp is cleared. Graph-node stamps are not
+    scanned: supersession of a node is out of this command's scope.
+
+    **Idempotent.** A document that is already archived is not rewritten; the
+    command succeeds, reports ``already_archived``, and still clears any stamp
+    that names it, so a re-run repairs a stamp an earlier direct archival left
+    behind. When nothing at all was written the result's ``outcome`` is
+    :data:`~trellis.mutate.commands.OUTCOME_LEFT_ALONE`.
+
+    Refusals: a missing document, or one above the caller's ``clearance``
+    (indistinguishable, so the refusal is not an oracle), is
+    ``retention_archive_not_found``; a promoted precedent's document row is
+    ``retention_archive_precedent`` (its lifecycle belongs to the precedent
+    handlers); a ``null`` event log is ``retention_requires_event_log``,
+    because ``RETENTION_ARCHIVED`` is the only record that the archival
+    happened. Stamped rows above ``clearance`` are skipped without mention.
+
+    ``RETENTION_ARCHIVED`` is emitted for every command that passes those
+    checks, including a no-op, with the discipline ``RETENTION_PRUNED`` uses:
+    an emit failure after the write is logged and appended to the message
+    rather than reported as a failed command.
+    """
+
+    def __init__(
+        self, registry: StoreRegistry, *, clearance: Sensitivity = "restricted"
+    ) -> None:
+        self._registry = registry
+        self._clearance: Sensitivity = clearance
+
+    def handle(self, command: Command) -> tuple[str | None, str]:
+        doc_id, reason = _validate_archive_args(command)
+        event_log = self._registry.operational.event_log
+        if isinstance(event_log, NullEventLog):
+            msg = (
+                "retention.archive requires a persisting event log: the "
+                "RETENTION_ARCHIVED event is the only record that the archival "
+                "happened, and this deployment's event_log backend is 'null'"
+            )
+            raise ValidationError(msg, code="retention_requires_event_log")
+
+        store = self._registry.knowledge.document_store
+        doc = visible_document(store, doc_id, clearance=self._clearance)
+        if doc is None:
+            msg = f"retention.archive: no document {doc_id}"
+            raise ValidationError(msg, code="retention_archive_not_found")
+        if is_promoted_precedent_document(doc_id):
+            msg = (
+                f"retention.archive will not archive {doc_id}: it is a promoted "
+                "precedent's document row, whose lifecycle the precedent "
+                "handlers write; use precedent.demote"
+            )
+            raise ValidationError(msg, code="retention_archive_precedent")
+
+        already = is_archived(doc.get("metadata"))
+        cleared: list[str] = []
+        scanned = 0
+        truncated = False
+        unfinished: Exception | None = None
+        try:
+            if not already:
+                write_document_lifecycle(
+                    self._registry, doc_id, doc, archived_lifecycle(reason)
+                )
+            target_ids, scanned, truncated = self._stamped_targets(doc_id)
+            # A loop, not ``extend``: a failure part-way must leave the ids
+            # already cleared in ``cleared`` for the audit event.
+            for target_id in target_ids:
+                if self._unsupersede(target_id, doc_id):
+                    cleared.append(target_id)  # noqa: PERF401
+        except Exception as exc:
+            # Re-raised after the event: what was written stays written.
+            unfinished = exc
+
+        outcome = "already_archived" if already else "archived"
+        payload: dict[str, Any] = {
+            "doc_id": doc_id,
+            "reason": reason,
+            "command_id": command.command_id,
+            "requested_by": command.requested_by,
+            "outcome": outcome,
+            "unsuperseded_target_ids": cleared,
+            "documents_scanned": scanned,
+            "scan_truncated": truncated,
+        }
+        message = _archive_message(doc_id, already=already, cleared=cleared)
+        if truncated:
+            warning = (
+                f"retention.archive: the superseded-stamp scan stopped at "
+                f"{MAX_DOCUMENTS_SCANNED} documents, so a later document stamped "
+                f"superseded by {doc_id} may still be withheld"
+            )
+            message += f" (WARNING: {warning})"
+            command.metadata.setdefault("handler_warnings", []).append(warning)
+        try:
+            event_log.emit(
+                EventType.RETENTION_ARCHIVED,
+                source="mutation_executor",
+                entity_id=command.command_id,
+                entity_type="retention_archive",
+                payload=payload,
+            )
+        except Exception:
+            logger.warning(
+                "retention_archive_audit_emit_failed",
+                command_id=command.command_id,
+                archive_payload=payload,
+                exc_info=True,
+            )
+            message += " (WARNING: RETENTION_ARCHIVED audit emit failed)"
+        if unfinished is not None:
+            raise unfinished
+        if already and not cleared:
+            command.metadata[HANDLER_OUTCOME_KEY] = OUTCOME_LEFT_ALONE
+        return doc_id, message
+
+    def _stamped_targets(self, successor_id: str) -> tuple[list[str], int, bool]:
+        """Ids of visible rows stamped superseded by exactly ``successor_id``.
+
+        Returns ``(ids, documents_scanned, scan_truncated)``. Collected in full
+        before any write, so clearing a stamp cannot move a row across a page
+        boundary of the walk that found it.
+        """
+        store = self._registry.knowledge.document_store
+        found: list[str] = []
+        scanned = 0
+        offset = 0
+        while scanned < MAX_DOCUMENTS_SCANNED:
+            page = store.list_documents(limit=_STAMP_SCAN_PAGE, offset=offset)
+            if not page:
+                return found, scanned, False
+            offset += len(page)
+            for row in page:
+                scanned += 1
+                row_id = row.get("doc_id") or row.get("id")
+                if (
+                    row_id
+                    and row_id != successor_id
+                    and not is_promoted_precedent_document(row_id)
+                    and declared_successor(row.get("metadata")) == successor_id
+                    and visible_row(store, row, clearance=self._clearance) is not None
+                ):
+                    found.append(row_id)
+            if len(page) < _STAMP_SCAN_PAGE:
+                return found, scanned, False
+        return found, scanned, True
+
+    def _unsupersede(self, target_id: str, successor_id: str) -> bool:
+        """Clear ``target_id``'s stamp if it still names ``successor_id``."""
+        store = self._registry.knowledge.document_store
+        row = visible_document(store, target_id, clearance=self._clearance)
+        if row is None or declared_successor(row.get("metadata")) != successor_id:
+            return False
+        write_document_lifecycle(self._registry, target_id, row, None)
+        return True
+
+
+def _archive_message(doc_id: str, *, already: bool, cleared: list[str]) -> str:
+    """The human summary of one ``retention.archive``."""
+    if already:
+        message = f"retention.archive: {doc_id} was already archived"
+    else:
+        message = f"retention.archive: archived {doc_id}"
+    if cleared:
+        named = ", ".join(cleared)
+        message += (
+            f"; cleared the superseded stamp naming it on {named}, "
+            "which is served again"
+        )
+    elif already:
+        message += "; nothing changed"
+    return message
