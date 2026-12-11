@@ -64,7 +64,7 @@ from typing import Any
 
 import structlog
 
-from trellis.logging import lazy_stderr_stream
+from trellis.logging import lazy_stderr_stream, withhold_store_driver_text
 
 #: Uvicorn loggers we route through structlog. ``uvicorn`` is the
 #: lifecycle/startup logger, ``uvicorn.error`` is general output, and
@@ -93,6 +93,10 @@ def configure_logging() -> None:
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
+        # Before ``format_exc_info``, and in the shared chain so a stdlib
+        # record carrying ``exc_info`` (uvicorn's unhandled-exception line)
+        # is covered too (#1384).
+        withhold_store_driver_text,
         structlog.processors.format_exc_info,
     ]
     renderer: Any = (

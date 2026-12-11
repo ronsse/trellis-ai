@@ -13,6 +13,10 @@ see :class:`_LazyStderr` for why that distinction is load-bearing.
 The Trellis API uses a richer config (``trellis_api.logging``) that
 bridges uvicorn's stdlib loggers and supports JSON output for log
 shippers — this module is intentionally narrower.
+
+Both configurations run :func:`withhold_store_driver_text` before the
+exception renderer, so a logged ``StoreDriverError`` never prints the
+driver text it was built to drop (#1384).
 """
 
 from __future__ import annotations
@@ -20,9 +24,139 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import TextIO, cast
+import traceback
+from typing import TYPE_CHECKING, Any, TextIO, cast
 
 import structlog
+
+from trellis.errors import StoreDriverError
+
+if TYPE_CHECKING:
+    from structlog.typing import EventDict, WrappedLogger
+
+#: What a withheld exception message reads as in a rendered traceback.
+WITHHELD_MESSAGE = "<message withheld: below a StoreDriverError>"
+
+_CAUSE_SEPARATOR = (
+    "\nThe above exception was the direct cause of the following exception:\n\n"
+)
+_CONTEXT_SEPARATOR = (
+    "\nDuring handling of the above exception, another exception occurred:\n\n"
+)
+
+
+def _logged_exception(exc_info: Any) -> BaseException | None:
+    """The exception an event's ``exc_info`` value names, as structlog reads it.
+
+    Mirrors ``structlog.processors._figure_out_exc_info``: an exception
+    instance, an ``exc_info`` tuple, or any other true value meaning "the
+    exception being handled now".
+    """
+    if isinstance(exc_info, BaseException):
+        return exc_info
+    if isinstance(exc_info, tuple):
+        return exc_info[1] if len(exc_info) == 3 else None  # noqa: PLR2004
+    if exc_info:
+        return sys.exc_info()[1]
+    return None
+
+
+def _printed_chain(top: BaseException) -> list[tuple[BaseException, str]]:
+    """The exceptions a traceback prints for *top*, top first.
+
+    Each entry pairs an exception with the separator that links it to the one
+    before it in the list (``""`` for *top*). The walk follows the rule the
+    ``traceback`` module prints by: ``__cause__`` when set, otherwise
+    ``__context__`` unless ``__suppress_context__``.
+    """
+    chain: list[tuple[BaseException, str]] = []
+    seen: set[int] = set()
+    current: BaseException | None = top
+    link = ""
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append((current, link))
+        if current.__cause__ is not None:
+            current, link = current.__cause__, _CAUSE_SEPARATOR
+        elif current.__context__ is not None and not current.__suppress_context__:
+            current, link = current.__context__, _CONTEXT_SEPARATOR
+        else:
+            current = None
+    return chain
+
+
+def _class_name(exc: BaseException) -> str:
+    """The exception's class as the ``traceback`` module names it."""
+    cls = type(exc)
+    module = cls.__module__
+    if module in ("__main__", "builtins"):
+        return cls.__qualname__
+    return f"{module}.{cls.__qualname__}"
+
+
+def _render_withholding(
+    chain: list[tuple[BaseException, str]], first_withheld: int
+) -> str:
+    """Render *chain* as ``traceback`` would, withholding the lower messages.
+
+    Every exception from index *first_withheld* on keeps its frames and its
+    class name; its message and its notes are replaced by
+    :data:`WITHHELD_MESSAGE`. The rest render exactly as
+    ``traceback.format_exception`` renders them. The result drops one trailing
+    newline, as ``structlog.processors.format_exc_info`` does.
+    """
+    parts: list[str] = []
+    # Printed oldest (deepest) first, as the traceback module does.
+    for index in range(len(chain) - 1, -1, -1):
+        exc, _ = chain[index]
+        if exc.__traceback__ is not None:
+            parts.append("Traceback (most recent call last):\n")
+            parts.extend(traceback.format_tb(exc.__traceback__))
+        if index >= first_withheld:
+            parts.append(f"{_class_name(exc)}: {WITHHELD_MESSAGE}\n")
+        else:
+            parts.extend(traceback.format_exception_only(type(exc), exc))
+        if index > 0:
+            parts.append(chain[index][1])
+    rendered = "".join(parts)
+    return rendered.removesuffix("\n")
+
+
+def withhold_store_driver_text(
+    _logger: WrappedLogger, _method_name: str, event_dict: EventDict
+) -> EventDict:
+    """Keep a wrapped driver error's text out of a rendered traceback (#1384).
+
+    A :class:`~trellis.errors.StoreDriverError` carries a type-only message and
+    keeps the driver's own exception, whose text can carry a connection
+    string, as its ``__cause__``. A log call with ``exc_info`` renders that
+    whole chain. When the event's exception, or any exception in the chain a
+    traceback prints for it, is a ``StoreDriverError``, this replaces
+    ``exc_info`` with an ``exception`` string that keeps every frame and class
+    name and withholds the message of each exception printed below the first
+    ``StoreDriverError``. It also adds that error's ``error_class`` and
+    ``retryable`` to the event unless the call set them.
+
+    Must run before the processor that renders ``exc_info``
+    (``format_exc_info``, or ``ConsoleRenderer`` itself). Any other event is
+    returned untouched.
+    """
+    exc = _logged_exception(event_dict.get("exc_info"))
+    if exc is None:
+        return event_dict
+    chain = _printed_chain(exc)
+    first = next(
+        (i for i, (e, _) in enumerate(chain) if isinstance(e, StoreDriverError)),
+        None,
+    )
+    if first is None:
+        return event_dict
+    driver_error = cast("StoreDriverError", chain[first][0])
+    del event_dict["exc_info"]
+    event_dict["exception"] = _render_withholding(chain, first + 1)
+    event_dict.setdefault("error_class", driver_error.error_class)
+    event_dict.setdefault("retryable", driver_error.retryable)
+    return event_dict
 
 
 def _current_stderr() -> TextIO | None:
@@ -149,6 +283,7 @@ def configure_stderr_logging() -> None:
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
             structlog.processors.StackInfoRenderer(),
+            withhold_store_driver_text,
             structlog.processors.format_exc_info,
             structlog.dev.ConsoleRenderer(),
         ],
@@ -175,4 +310,9 @@ def configure_stderr_logging() -> None:
     )
 
 
-__all__ = ["configure_stderr_logging", "lazy_stderr_stream"]
+__all__ = [
+    "WITHHELD_MESSAGE",
+    "configure_stderr_logging",
+    "lazy_stderr_stream",
+    "withhold_store_driver_text",
+]
