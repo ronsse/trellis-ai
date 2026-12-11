@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from typing import Any
 
 import structlog
@@ -416,15 +417,19 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
     # Hash lookup
     # ------------------------------------------------------------------
 
-    def get_by_hash(self, content_hash: str) -> dict[str, Any] | None:
+    def get_by_hash(
+        self, content_hash: str, *, exclude_ids: Collection[str] = ()
+    ) -> dict[str, Any] | None:
+        excluded = list(dict.fromkeys(exclude_ids))
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT doc_id, content, content_hash, metadata,
                        created_at, updated_at
-                FROM documents WHERE content_hash = %s
+                FROM documents
+                WHERE content_hash = %s AND NOT (doc_id = ANY(%s))
                 """,
-                (content_hash,),
+                (content_hash, excluded),
             )
             row = cur.fetchone()
         if row is None:

@@ -32,9 +32,20 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   earlier apply left that is not archived (``live_successor_ids``), and the
   own successor finishing would stamp (``successor_id``). That is ``null``
   when no successor is own, and finishing writes a new one unless a successor
-  still holds the corrected text (``content_exists``), or when the target is
-  missing, so ownership cannot be judged until it is restored. A finishing
-  apply lists the live successors too and warns about any it left served.
+  still holds the corrected text under a label below the target's, or when
+  the target is missing, so ownership cannot be judged until it is restored. A
+  finishing apply lists the live successors too and warns about any it left
+  served.
+  A successor an earlier apply wrote that still holds the corrected text but
+  whose label is now below the target's (lowered, or the target relabelled
+  higher) is not own. With no own successor, apply refuses
+  (``successor_label_mismatch``) while any such successor is live, naming
+  each with its label and the target's, rather than raising its label, which
+  would be an access-policy write. Archiving it with ``trellis curate
+  archive`` and re-running apply finishes the correction with a new
+  successor: an archived label-mismatched successor is ignored when apply
+  asks whether another document holds the corrected text
+  (``content_exists``), which still refuses for any other document.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it, and the
@@ -228,10 +239,103 @@ def _owns(
     """
     if doc is None:
         return False
-    if content_hash(str(doc.get("content") or "")) != proposal.content_digest:
-        return False
+    return _holds_reviewed_text(doc, proposal) and _label_covers(doc, target)
+
+
+def _holds_reviewed_text(doc: dict[str, Any], proposal: CorrectionProposal) -> bool:
+    """Whether ``doc``'s content is the text the reviewer approved."""
+    return content_hash(str(doc.get("content") or "")) == proposal.content_digest
+
+
+def _label_covers(doc: dict[str, Any], target: dict[str, Any]) -> bool:
+    """Whether ``doc``'s label is not below ``target``'s."""
     return sensitivity_rank(sensitivity_of(doc.get("metadata"))) >= sensitivity_rank(
         sensitivity_of(target.get("metadata"))
+    )
+
+
+def _label_mismatched(
+    registry: StoreRegistry,
+    proposal: CorrectionProposal,
+    *,
+    target: dict[str, Any],
+    started_ids: list[str],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Successors this proposal wrote that fail :func:`_owns` only on the label.
+
+    Each sits at an id a ``CORRECTION_APPLY_STARTED`` event for this proposal
+    declared and holds the reviewed text, but its label is below the
+    target's: it was lowered, or the target was relabelled higher, after the
+    apply wrote it. Archived ones are included; oldest first.
+    """
+    document_store = registry.knowledge.document_store
+    found: list[tuple[str, dict[str, Any]]] = []
+    for candidate in started_ids:
+        doc = visible_document(document_store, candidate, clearance=_CLI_CLEARANCE)
+        if (
+            doc is not None
+            and _holds_reviewed_text(doc, proposal)
+            and not _label_covers(doc, target)
+        ):
+            found.append((candidate, doc))
+    return found
+
+
+def _refuse_label_mismatch(
+    registry: StoreRegistry,
+    proposal: CorrectionProposal,
+    *,
+    target: dict[str, Any],
+    started_ids: list[str],
+) -> list[str]:
+    """Refuse while a live successor holds the text under a label below the target's.
+
+    Such a successor is not own (:func:`_owns`), so apply will not finish
+    with it, and it still holds the corrected text, so writing a new one
+    beside it would serve the text twice. Raising its label would be an
+    access-policy write that hides it from lower-clearance readers, which
+    apply does not make implicitly. The way out is to archive it (which also
+    clears a superseded stamp naming it) and re-run apply, or to reject.
+
+    Returns the archived label-mismatched successors, which apply then
+    ignores when asking whether another document holds the corrected text:
+    the operator archived them to follow this advice.
+    """
+    mismatched = _label_mismatched(
+        registry, proposal, target=target, started_ids=started_ids
+    )
+    live_mismatched = [
+        (sid, doc) for sid, doc in mismatched if not is_archived(doc.get("metadata"))
+    ]
+    if not live_mismatched:
+        return [sid for sid, _ in mismatched]
+    target_label = sensitivity_of(target.get("metadata"))
+    labels = {sid: sensitivity_of(doc.get("metadata")) for sid, doc in live_mismatched}
+    ids = list(labels)
+    live = [sid for sid, gone in _started_successors(registry, started_ids) if not gone]
+    held = ", ".join(f"{sid} ({label})" for sid, label in labels.items())
+    verb = "holds" if len(ids) == 1 else "each hold"
+    msg = (
+        f"cannot apply {proposal.proposal_id}: {held} {verb} the corrected text "
+        f"under a label below {proposal.target_id} ({target_label}), so apply "
+        "does not finish with "
+        f"{'it' if len(ids) == 1 else 'them'} and will not write the text again "
+        f"beside {'it' if len(ids) == 1 else 'them'}. "
+        f"{_written_and_served(registry, proposal, live)}. The proposal stays "
+        f"pending: {_archive_advice(ids)} and re-run apply, which then writes a "
+        f"new successor under {proposal.target_id}'s label, or reject the "
+        f"proposal and {_archive_advice(live)} to withdraw it"
+    )
+    raise _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal="successor_label_mismatch",
+        target_id=proposal.target_id,
+        target_classification=target_label,
+        successor_id=None,
+        mismatched_successor_ids=ids,
+        successor_classifications=labels,
+        live_successor_ids=live,
     )
 
 
@@ -413,7 +517,9 @@ def _require_applicable(
     served. ``successor_id`` is the own successor a finishing apply would
     stamp (:func:`_own_successor`), or ``None`` for one of two causes. There
     is no own successor: finishing then writes a new one, unless an earlier
-    successor still holds the corrected text (``content_exists``). Or the
+    live successor still holds the corrected text, which with no own
+    successor means under a label below the target's
+    (``successor_label_mismatch``). Or the
     target is missing, so ownership, which compares labels with the
     target's, cannot be judged: the advice then says only to restore the
     target and re-run apply, which names any successor left served. A
@@ -457,10 +563,15 @@ def _require_applicable(
         )
     elif successor_id is None:
         finish = "remove the cause and re-run apply"
-        note = (
-            " (it writes a new successor unless one of these still holds the "
-            "corrected text, which it then reports as content_exists)"
-        )
+        if live:
+            # An archived successor that is not own never blocks the new one.
+            note = (
+                " (it writes a new successor unless one of these still holds "
+                "the corrected text under a label below the target's, which it "
+                "then reports as successor_label_mismatch)"
+            )
+        else:
+            note = " (it writes a new successor)"
     elif successor_id in live:
         finish = "remove the cause and re-run apply"
     else:
@@ -686,6 +797,20 @@ def _apply_locked(
             return _record_applied(
                 registry, proposal, started_ids, reason=reason, successor_id=resumed[0]
             )
+        if (
+            declared is not None
+            and declared in started_ids
+            and _label_mismatched(
+                registry, proposal, target=stored_target, started_ids=[declared]
+            )
+        ):
+            # The stamp names a successor this proposal wrote that is no longer
+            # own only because of its label. Only archiving it clears that
+            # stamp, so every other check would refuse the target as
+            # superseded until then: name the label mismatch first.
+            _refuse_label_mismatch(
+                registry, proposal, target=stored_target, started_ids=started_ids
+            )
     target = _require_applicable(registry, proposal, started_ids)
 
     own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
@@ -694,7 +819,15 @@ def _apply_locked(
         _refuse_archived(registry, proposal, started_ids, *own)
         successor_id = own[0]
     else:
-        existing = document_store.get_by_hash(proposal.content_digest)
+        # A failed check is named first, as for an archived successor.
+        archived_mismatched = _refuse_label_mismatch(
+            registry, proposal, target=target, started_ids=started_ids
+        )
+        # An archived label-mismatched successor is one the operator archived
+        # to follow that refusal's advice: it does not block a new successor.
+        existing = document_store.get_by_hash(
+            proposal.content_digest, exclude_ids=archived_mismatched
+        )
         if existing is not None:
             # Any other document with the same text could be one the target
             # superseded (a revert, closing a cycle), an archived, chunk or
