@@ -1515,3 +1515,336 @@ class TestRestoreClearance:
 
         assert result.status is CommandStatus.SUCCESS, result.message
         assert not is_archived(_metadata(registry, SUCCESSOR))
+
+
+class TestRestampFailedBelowRestricted:
+    """A failed re-stamp is counted, not named, below ``restricted`` (#1383).
+
+    The fault can fire before the target's visibility is known, so naming the
+    target would echo an id the caller may not be able to read.
+    """
+
+    @staticmethod
+    def _fail_restamp(
+        registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, where: str
+    ) -> None:
+        if where == "target_read":
+            store = registry.knowledge.document_store
+            real_get = store.get
+
+            def get(doc_id: str) -> Any:
+                if doc_id == TARGET:
+                    msg = "store fault"
+                    raise OSError(msg)
+                return real_get(doc_id)
+
+            monkeypatch.setattr(store, "get", get)
+            return
+        import trellis.mutate as mutate_package
+
+        class _Raising:
+            def execute(self, _command: Command) -> Any:
+                msg = "store fault"
+                raise OSError(msg)
+
+        monkeypatch.setattr(
+            mutate_package, "build_curate_executor", lambda *_a, **_k: _Raising()
+        )
+
+    def _run(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        where: str,
+        clearance: str,
+    ) -> Any:
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        outer = build_curate_executor(registry, clearance=clearance)  # type: ignore[arg-type]
+        self._fail_restamp(registry, monkeypatch, where)
+        return outer.execute(
+            Command(
+                operation=Operation.RETENTION_RESTORE,
+                args={"item_ids": [SUCCESSOR], "reason": "undo"},
+                requested_by="test:restore",
+            )
+        )
+
+    @pytest.mark.parametrize("where", ["target_read", "restamp_write"])
+    @pytest.mark.parametrize("clearance", ["internal", "confidential"])
+    def test_below_restricted_a_failed_restamp_is_counted(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        where: str,
+        clearance: str,
+    ) -> None:
+        result = self._run(registry, monkeypatch, where, clearance)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert not is_archived(_metadata(registry, SUCCESSOR))
+        payload = _restored_payload(registry)
+        assert payload["restamp_skipped"] == [
+            {"successor_id": SUCCESSOR, "reason": "restamp_failed", "count": 1}
+        ]
+        assert result.warnings == [
+            (
+                f"retention.restore: 1 cleared stamp(s) naming {SUCCESSOR} were "
+                "not re-stamped: the re-stamp failed (restamp_failed)"
+            )
+        ]
+        assert "1 cleared stamp(s) not re-stamped (restamp_failed)" in result.message
+        assert TARGET not in json.dumps(payload)
+        assert all(TARGET not in w for w in result.warnings)
+        assert TARGET not in result.message
+
+    @pytest.mark.parametrize("where", ["target_read", "restamp_write"])
+    def test_at_restricted_a_failed_restamp_names_the_target(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, where: str
+    ) -> None:
+        result = self._run(registry, monkeypatch, where, "restricted")
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _restored_payload(registry)["restamp_skipped"] == [
+            {"target_id": TARGET, "successor_id": SUCCESSOR, "reason": "restamp_failed"}
+        ]
+        assert any(TARGET in w for w in result.warnings)
+
+
+NODE = "entity-archived"
+PRECEDENT = "precedent://learning/doc-node"
+
+
+def _label(sensitivity: str | None) -> dict[str, Any]:
+    if sensitivity is None:
+        return {}
+    return {DATA_CLASSIFICATION_KEY: {"sensitivity": sensitivity}}
+
+
+def _archived_node(
+    registry: StoreRegistry,
+    node_id: str = NODE,
+    *,
+    node_type: str = "concept",
+    sensitivity: str | None = None,
+    with_history: bool = False,
+    **extra: Any,
+) -> None:
+    """An archived graph node, labelled ``sensitivity`` (none when ``None``)."""
+    graph = registry.knowledge.graph_store
+    props = {"name": node_id, **_label(sensitivity), **extra}
+    if with_history:
+        current = Lifecycle(state="current").model_dump(mode="json")
+        graph.upsert_node(node_id, node_type, {**props, LIFECYCLE_KEY: current})
+    archived = retention_handlers_module.archived_lifecycle("x")
+    graph.upsert_node(node_id, node_type, {**props, LIFECYCLE_KEY: archived})
+
+
+def _node_state(registry: StoreRegistry, node_id: str = NODE) -> str:
+    node = registry.knowledge.graph_store.get_node(node_id)
+    assert node is not None
+    return str(node["properties"][LIFECYCLE_KEY]["state"])
+
+
+class TestRestoreNodeClearance:
+    """A graph node above the caller's clearance reads as a missing id (#1383)."""
+
+    @staticmethod
+    def _restore_shape(
+        registry: StoreRegistry, item_id: str, clearance: str
+    ) -> dict[str, Any]:
+        """The restore's result, payload and emitted events, with the id masked."""
+        log = registry.operational.event_log
+        seen = {e.event_id for e in log.get_events(limit=10_000)}
+        result = _restore(registry, item_id, clearance=clearance)
+        emitted = [e for e in log.get_events(limit=10_000) if e.event_id not in seen]
+        payload = _restored_payload(registry)
+
+        def mask(value: Any) -> Any:
+            return json.loads(json.dumps(value).replace(item_id, "<id>"))
+
+        return {
+            "status": result.status,
+            "message": mask(result.message),
+            "warnings": mask(result.warnings),
+            "payload": mask({k: v for k, v in payload.items() if k != "command_id"}),
+            "events": sorted(str(e.event_type) for e in emitted),
+        }
+
+    def _missing_shape(self, registry: StoreRegistry, clearance: str) -> Any:
+        return self._restore_shape(registry, "entity-nowhere", clearance)
+
+    @pytest.mark.parametrize(
+        ("clearance", "label"),
+        [
+            ("internal", "confidential"),
+            ("internal", "restricted"),
+            ("confidential", "restricted"),
+        ],
+    )
+    def test_a_node_above_clearance_reads_as_missing(
+        self, registry: StoreRegistry, clearance: str, label: str
+    ) -> None:
+        _archived_node(registry, sensitivity=label)
+
+        hidden = self._restore_shape(registry, NODE, clearance)
+        missing = self._missing_shape(registry, clearance)
+
+        assert hidden == missing
+        assert hidden["status"] is CommandStatus.SUCCESS
+        assert hidden["payload"]["skipped_ids"] == ["<id>"]
+        assert _node_state(registry) == ARCHIVED_STATE
+
+    @pytest.mark.parametrize(
+        ("clearance", "label"),
+        [
+            ("internal", None),
+            ("internal", "internal"),
+            ("confidential", "confidential"),
+            ("restricted", "restricted"),
+            ("restricted", None),
+        ],
+    )
+    def test_a_node_within_clearance_restores(
+        self, registry: StoreRegistry, clearance: str, label: str | None
+    ) -> None:
+        _archived_node(registry, sensitivity=label)
+
+        result = _restore(registry, NODE, clearance=clearance)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _restored_payload(registry)["restored_ids"] == [NODE]
+        assert _node_state(registry) == "current"
+
+    def test_a_malformed_node_label_reads_restricted(
+        self, registry: StoreRegistry
+    ) -> None:
+        _archived_node(registry, **{DATA_CLASSIFICATION_KEY: "not-a-record"})
+
+        hidden = _restore(registry, NODE, clearance="confidential")
+        assert hidden.status is CommandStatus.SUCCESS, hidden.message
+        assert _restored_payload(registry)["skipped_ids"] == [NODE]
+        assert _node_state(registry) == ARCHIVED_STATE
+
+        _restore(registry, NODE, clearance="restricted")
+        assert _node_state(registry) == "current"
+
+    def test_a_public_only_caller_restores_only_a_public_labelled_node(
+        self, registry: StoreRegistry
+    ) -> None:
+        """An unlabelled node reads ``internal``, as an unlabelled document does."""
+        from trellis.schemas.classification import public_label_record
+
+        _archived_node(registry)
+        _archived_node(
+            registry,
+            "entity-public",
+            **{DATA_CLASSIFICATION_KEY: public_label_record()},
+        )
+
+        result = _restore(registry, NODE, "entity-public", clearance="public")
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        payload = _restored_payload(registry)
+        assert payload["skipped_ids"] == [NODE]
+        assert payload["restored_ids"] == ["entity-public"]
+        assert _node_state(registry) == ARCHIVED_STATE
+
+    def test_a_hidden_precedent_is_skipped_before_its_history_is_read(
+        self, registry: StoreRegistry
+    ) -> None:
+        """A precedent minted archived has no pre-archival history, which a
+        cleared caller is refused for by id. Below its label the node reads as
+        missing instead, so the refusal does not reveal it."""
+        _archived_node(
+            registry,
+            "precedent-minted",
+            node_type="precedent",
+            sensitivity="restricted",
+        )
+
+        cleared = _restore(registry, "precedent-minted", clearance="restricted")
+        assert cleared.status is CommandStatus.REJECTED
+        assert _restored_payload(registry)["refused_ids"] == ["precedent-minted"]
+
+        hidden = self._restore_shape(registry, "precedent-minted", "internal")
+        missing = self._missing_shape(registry, "internal")
+        assert hidden == missing
+        assert hidden["payload"]["refused_ids"] == []
+
+    @pytest.mark.parametrize(
+        ("clearance", "hidden"),
+        [("internal", True), ("confidential", True), ("restricted", False)],
+    )
+    def test_a_precedent_node_named_directly(
+        self, registry: StoreRegistry, clearance: str, hidden: bool
+    ) -> None:
+        """A promoted precedent's node with no document row reaches the graph
+        branch by its id; its own label decides, as ``get_graph`` decides."""
+        _archived_node(
+            registry,
+            PRECEDENT,
+            node_type="precedent",
+            sensitivity="restricted",
+            with_history=True,
+        )
+        assert registry.knowledge.document_store.get(PRECEDENT) is None
+
+        if hidden:
+            shape = self._restore_shape(registry, PRECEDENT, clearance)
+            assert shape == self._missing_shape(registry, clearance)
+            assert _node_state(registry, PRECEDENT) == ARCHIVED_STATE
+        else:
+            result = _restore(registry, PRECEDENT, clearance=clearance)
+            assert result.status is CommandStatus.SUCCESS, result.message
+            assert _node_state(registry, PRECEDENT) == "current"
+
+    @pytest.mark.parametrize(
+        ("clearance", "hidden"),
+        [("internal", True), ("confidential", True), ("restricted", False)],
+    )
+    def test_a_precedent_row_whose_node_is_above_clearance(
+        self, registry: StoreRegistry, clearance: str, hidden: bool
+    ) -> None:
+        """The row itself is unlabelled, so only its node's label can hide it."""
+        _archived_node(
+            registry,
+            PRECEDENT,
+            node_type="precedent",
+            sensitivity="restricted",
+            with_history=True,
+        )
+        archived = retention_handlers_module.archived_lifecycle("x")
+        registry.knowledge.document_store.put(
+            PRECEDENT, "a precedent body", {LIFECYCLE_KEY: archived}
+        )
+
+        if hidden:
+            shape = self._restore_shape(registry, PRECEDENT, clearance)
+            assert shape == self._missing_shape(registry, clearance)
+            assert is_archived(_metadata(registry, PRECEDENT))
+        else:
+            result = _restore(registry, PRECEDENT, clearance=clearance)
+            assert result.status is CommandStatus.SUCCESS, result.message
+            assert not is_archived(_metadata(registry, PRECEDENT))
+
+    def test_a_precedent_row_whose_node_is_within_clearance_restores(
+        self, registry: StoreRegistry
+    ) -> None:
+        _archived_node(
+            registry,
+            PRECEDENT,
+            node_type="precedent",
+            sensitivity="internal",
+            with_history=True,
+        )
+        archived = retention_handlers_module.archived_lifecycle("x")
+        registry.knowledge.document_store.put(
+            PRECEDENT, "a precedent body", {LIFECYCLE_KEY: archived}
+        )
+
+        result = _restore(registry, PRECEDENT, clearance="internal")
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert not is_archived(_metadata(registry, PRECEDENT))
