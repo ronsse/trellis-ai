@@ -443,8 +443,9 @@ def test_scan_time_is_linear_on_long_unspaced_lines(text: str) -> None:
         # A number or date under a name with no cursor prefix.
         '"session_token": 1733812345',
         "rotated_token: 2026-12-10",
-        # A CamelCase name is not matched (stated limit).
-        f"githubToken: {_FAKE_VALUE}",
+        # A camelCase name with an uppercase letter before the keyword is not
+        # matched (stated limit; ``githubToken`` is matched since #1370).
+        f"githubAPIToken: {_FAKE_VALUE}",
     ],
 )
 def test_code_templates_placeholders_and_numbers_are_not_values(line: str) -> None:
@@ -572,10 +573,16 @@ def test_credential_values_in_every_quote_style_are_caught(line: str) -> None:
     assert _KV in secret_scan.scan(line), line
 
 
-def test_a_lower_camel_prefix_hides_the_keyword() -> None:
-    # Stated limit: the keyword must follow a non-alphanumeric character.
-    assert _KV not in secret_scan.scan(f"githubToken: {_RANDOM_14}")
-    assert _KV not in secret_scan.scan(f"myApiKey: {_RANDOM_14}")
+def test_a_camel_keyword_needs_its_capitalised_form_after_a_lowercase() -> None:
+    # Since #1370 ``githubToken`` and ``myApiKey`` are matched. Stated limit:
+    # the hump must be the Capitalised keyword after a lowercase letter or a
+    # digit, so an uppercase run or another case still hides it.
+    assert _KV in secret_scan.scan(f"githubToken: {_RANDOM_14}")
+    assert _KV in secret_scan.scan(f"myApiKey: {_RANDOM_14}")
+    assert _KV not in secret_scan.scan(f"GITHUBTOKEN: {_RANDOM_14}")
+    assert _KV not in secret_scan.scan(f"myAPIKey: {_RANDOM_14}")
+    assert _KV not in secret_scan.scan(f"githubtoken: {_RANDOM_14}")
+    assert _KV not in secret_scan.scan(f"githubTOKEN: {_RANDOM_14}")
 
 
 def test_connection_string_bounds_keep_real_dsns() -> None:
@@ -798,3 +805,399 @@ def test_scan_time_is_linear_on_repeated_token_shapes(text: str) -> None:
     started = time.perf_counter()
     secret_scan.scan(text)
     assert time.perf_counter() - started < 2.0
+
+
+# -- #1370: escaped JSON, camelCase names, separators and wrapped UUIDs ------
+
+_RNG_1370 = random.Random(1370)  # noqa: S311 - a fixed test value
+_UUID_1370 = str(uuid.UUID(int=_RNG_1370.getrandbits(128)))
+_RANDOM_1370 = "".join(_RNG_1370.choice(_ALNUM) for _ in range(14))
+#: One and two levels of escaping of a double quote: ``\"`` and ``\\\"``.
+_ESC = "\\" + '"'
+_ESC2 = "\\" * 3 + '"'
+
+
+def _escaped_pair(name: str, value: str, quote: str = _ESC) -> str:
+    return "{" + f"{quote}{name}{quote}:{quote}{value}{quote}" + "}"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "api_key",
+        "apiKey",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "secret_key",
+        "access_key",
+        "auth_token",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "db_password",
+        "token",
+    ],
+)
+def test_an_escaped_json_pair_is_caught_for_every_keyword(name: str) -> None:
+    # A serialized payload in a log line or a transcript escapes its quotes;
+    # the backslash before each quote hid every keyword (#1370).
+    assert _KV in secret_scan.scan(_escaped_pair(name, _RANDOM_1370))
+    assert _KV in secret_scan.scan(_escaped_pair(name, _RANDOM_1370, _ESC2))
+    spaced = f"{_ESC}{name}{_ESC}: {_ESC}{_RANDOM_1370}{_ESC}"
+    assert _KV in secret_scan.scan(spaced)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        _escaped_pair("access_token", _UUID_1370),
+        _escaped_pair("refresh_token", "{" + _UUID_1370 + "}"),
+        _escaped_pair("api_key", _UUID_1370, _ESC2),
+    ],
+)
+def test_an_escaped_json_uuid_credential_is_caught(line: str) -> None:
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # The exemptions still apply once the escapes are read through.
+        _escaped_pair("client_token", _UUID_1370),
+        _escaped_pair("next_token", _RANDOM_1370),
+        _escaped_pair("password", "placeholder"),
+        _escaped_pair("api_key", "${MY_API_KEY}"),
+        _escaped_pair("api_key", "test-api-key", _ESC2),
+    ],
+)
+def test_an_escaped_json_pair_keeps_the_value_exemptions(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"accessToken: {_UUID_1370}",
+        f'"refreshToken": "{_UUID_1370}"',
+        f'"AccessToken": "{_UUID_1370}"',
+        f'"oauthRefreshToken": "{_UUID_1370}"',
+        f"githubToken: {_RANDOM_1370}",
+        f'"sessionToken": "{_RANDOM_1370}"',
+        f"jwtSecret={_RANDOM_1370}",
+        f'"dbPassword": "{_RANDOM_1370}"',
+        f"myApiKey: {_RANDOM_1370}",
+        f'"stripeClientSecret": "{_UUID_1370}"',
+        f"oauth2Token: {_RANDOM_1370}",
+        _escaped_pair("accessToken", _UUID_1370),
+    ],
+)
+def test_a_camel_case_credential_name_is_caught(line: str) -> None:
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # A UUID stays exempt under a ``...Token`` name that is not an access
+        # or refresh token, as under its snake form.
+        f'"nextToken": "{_UUID_1370}"',
+        f'"clientToken": "{_UUID_1370}"',
+        f"ClientRequestToken: {_UUID_1370}",
+        # A cursor name is judged by its last hump.
+        f'"nextToken": "{_RANDOM_1370}"',
+        f'"NextToken": "{_RANDOM_1370}"',
+        f'"nextPageToken": "{_RANDOM_1370}"',
+        f"continuationToken: {_RANDOM_1370}",
+        f'"eosToken": "{_RANDOM_1370}"',
+        # The value rules still apply.
+        "githubToken: settings.githubToken",
+        '"dbPassword": "placeholder"',
+        "maxToken: 4096",
+    ],
+)
+def test_a_camel_case_name_keeps_the_token_and_value_exemptions(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"access.token": "{_UUID_1370}"',
+        f'"refresh token": "{_UUID_1370}"',
+        f"access__token: {_UUID_1370}",
+        f'"OAUTH_ACCESS__TOKEN": "{_UUID_1370}"',
+        f'"Access Token": "{_UUID_1370}"',
+    ],
+)
+def test_a_uuid_access_token_with_a_dot_space_or_double_underscore_is_caught(
+    line: str,
+) -> None:
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # The separators widen only the access/refresh rule.
+        f'"client.token": "{_UUID_1370}"',
+        f'"request token": "{_UUID_1370}"',
+        f"client__token: {_UUID_1370}",
+    ],
+)
+def test_other_dotted_or_spaced_token_names_keep_a_uuid_exempt(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+def test_the_access_prefix_has_no_left_boundary() -> None:
+    # Decided in #1370: no boundary, so a UUID stays in scope under a name that
+    # merely ends in ``access_token``; the safe direction for a write gate.
+    assert _KV in secret_scan.scan(f'"preaccess_token": "{_UUID_1370}"')
+    assert _KV in secret_scan.scan(f'"has_access_token": "{_UUID_1370}"')
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"api_key": "{{{{{_UUID_1370}}}}}"',
+        f"DB_PASSWORD=({{{_UUID_1370}}})",
+        f'"client_secret": "({_UUID_1370})"',
+        f'"access_token": "{{{{{_UUID_1370}}}}}"',
+        _escaped_pair("password", "({" + _UUID_1370 + "})"),
+    ],
+)
+def test_a_double_braced_or_parenthesised_uuid_credential_is_caught(
+    line: str,
+) -> None:
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"client_token": "({{{_UUID_1370}}})"',
+        f'"next_token": "{{{{{_UUID_1370}}}}}"',
+        # Only a whole UUID is unwrapped.
+        '"password": "({' + _RANDOM_1370 + '})"',
+        f'"api_key": "(({_UUID_1370}-q7))"',
+    ],
+    ids=[
+        "client_token_paren_brace",
+        "next_token_double_brace",
+        "wrapped_non_uuid",
+        "wrapped_uuid_with_suffix",
+    ],
+)
+def test_wrapped_values_keep_the_uuid_and_shape_rules(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+_N_1370 = 400_000
+
+
+def _fill(unit: str) -> str:
+    return (unit * (_N_1370 // len(unit) + 1))[:_N_1370]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _fill(_ESC + "password" + _ESC),
+        _fill(_ESC + "api_key" + _ESC + ":" + _ESC),
+        '"password": "' + "\\" * _N_1370,
+        "x_password" + "\\" * _N_1370,
+        "a" * _N_1370,
+        _fill("aToken"),
+        "aToken" + " " * _N_1370,
+        _fill("nextPageToken: " + _UUID_1370 + " "),
+        _fill("clientToken: " + _UUID_1370 + " "),
+        _fill("access__token: {" + _UUID_1370 + "} x_"),
+        '"api_key": "' + "{" * _N_1370,
+        _fill('"client_token": "({' + _UUID_1370 + '})" '),
+    ],
+    ids=[
+        "escaped_names",
+        "escaped_open_pairs",
+        "quoted_backslash_value",
+        "prefixed_name_backslashes",
+        "lowercase_run",
+        "camel_token_no_assignment",
+        "camel_token_spaces",
+        "camel_cursor_uuid_repeat",
+        "camel_client_uuid_repeat",
+        "double_underscore_repeat",
+        "open_braces",
+        "wrapped_uuid_repeat",
+    ],
+)
+def test_scan_time_is_linear_on_the_1370_shapes(text: str) -> None:
+    started = time.perf_counter()
+    secret_scan.scan(text)
+    assert time.perf_counter() - started < 2.0
+
+
+# -- #1370 round 2: a pair inside an earlier pair's value ---------------------
+
+
+def _mixed_1370(length: int) -> str:
+    """A random value with a lowercase letter, an uppercase letter and a digit."""
+    while True:
+        value = "".join(_RNG_1370.choice(_ALNUM) for _ in range(length))
+        if (
+            any(c.islower() for c in value)
+            and any(c.isupper() for c in value)
+            and any(c.isdigit() for c in value)
+        ):
+            return value
+
+
+_HEX40_1370 = "".join(_RNG_1370.choice("0123456789abcdef") for _ in range(40))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "?pageToken=" + "window" + "&access_token=" + _mixed_1370(8),
+        "?pageToken=" + "window" + "&db_password=" + _mixed_1370(10),
+        "userToken=" + "window" + ',db_password="' + _mixed_1370(12) + '"',
+        "nextToken=" + "window" + ",github_token='" + _HEX40_1370 + "'",
+        # The snake form was masked the same way before #1370.
+        "?page_token=" + "window" + "&db_password=" + _mixed_1370(10),
+        "?next_token=" + "window" + "&x_api_key=" + _mixed_1370(10),
+    ],
+    ids=[
+        "camel_cursor_then_access_token",
+        "camel_cursor_then_db_password",
+        "camel_word_then_db_password",
+        "camel_cursor_then_github_token",
+        "snake_cursor_then_db_password",
+        "snake_cursor_then_api_key",
+    ],
+)
+def test_a_pair_inside_an_earlier_values_run_is_still_judged(line: str) -> None:
+    # The first name's value runs over ``&`` or ``,`` into the second pair
+    # and is exempt (a cursor, or not credential-shaped); the search resumes
+    # after the first name, so the second pair is judged on its own.
+    assert _KV in secret_scan.scan(line)
+
+
+@pytest.mark.parametrize("pairs", [15, 17, 40, 100])
+@pytest.mark.parametrize("cursor", ["pageToken=window&", "page_token=window&"])
+def test_an_exempt_first_pair_still_hides_nothing_after_many_nested_names(
+    cursor: str, pairs: int
+) -> None:
+    # Every name inside the run is judged, however many exempt pairs come
+    # first; a cap of 16 nested matches once skipped the pair from 17 on.
+    line = "?" + cursor * pairs + "db_password=" + _mixed_1370(10)
+    assert _KV in secret_scan.scan(line)
+
+
+def test_a_dense_run_of_non_hits_hides_nothing() -> None:
+    # Twenty short non-hits (a dot fails the value shape) inside one
+    # 256-character window, then a credential: every name is judged, with no
+    # count of matches after which the rest of a value is skipped.
+    line = "aToken=x." * 20 + "db_password=" + _mixed_1370(10)
+    assert _KV in secret_scan.scan(line)
+
+
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_a_value_over_256_characters_is_judged_on_its_first_256(name: str) -> None:
+    # The value is read up to 256 characters; a 400-character random
+    # credential is a hit on that prefix.
+    value = _mixed_1370(400)
+    assert _KV in secret_scan.scan(f"{name}={value}")
+    assert _KV in secret_scan.scan(f'"{name}": "{value}"')
+
+
+_WORDS_1370 = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+
+
+def _word_slug_1370(length: int, sep: str = "-") -> str:
+    """Lowercase words joined by *sep*, cut to *length* characters."""
+    words = (_WORDS_1370[i % len(_WORDS_1370)] for i in range(length))
+    return sep.join(words)[:length].rstrip(sep)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        _word_slug_1370(260),
+        _word_slug_1370(260, "_"),
+        _word_slug_1370(260, "_").upper(),
+        "/usr/local" * 26,
+        "1" * 260,
+        "$" + "A" * 260,
+    ],
+    ids=["words", "snake_ident", "upper_ident", "path", "digits", "reference"],
+)
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_a_cut_value_is_not_exempted_by_its_prefix(name: str, prefix: str) -> None:
+    # The first 256 characters have an exempt shape, the rest is random: the
+    # whole value is a credential, and a cut value is judged by shape alone.
+    value = prefix + _mixed_1370(8)
+    assert _KV in secret_scan.scan(f"{name}={value}")
+
+
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_a_cut_value_still_needs_the_credential_shape(name: str) -> None:
+    # Code punctuation in the first 256 characters is not a value.
+    assert _KV not in secret_scan.scan(f"{name}=" + "settings.value" * 30)
+
+
+@pytest.mark.parametrize("name", ["next_token", "pageToken"])
+def test_a_cut_value_still_obeys_the_token_name_rules(name: str) -> None:
+    # Cutting skips the value rules, never the name rules: a cursor stays a
+    # cursor however long its value.
+    assert _KV not in secret_scan.scan(f"{name}=" + _mixed_1370(300))
+
+
+def test_a_trimmed_tail_across_the_bound_is_judged_trimmed() -> None:
+    # 255 random characters then ``),``: the read stops at 256 inside the
+    # trailing punctuation, and the shape check runs on the trimmed value.
+    line = "db_password=" + _mixed_1370(255) + "),"
+    assert _KV in secret_scan.scan(line)
+
+
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_an_exempt_value_of_exactly_256_characters_is_not_cut(name: str) -> None:
+    # A value that ends at the bound is whole, so its exemptions still apply.
+    value = "/usr/local" * 25 + "/usr/l"
+    assert len(value) == 256
+    assert _KV not in secret_scan.scan(f"{name}={value} next")
+    assert _KV not in secret_scan.scan(f'"{name}": "{value}"')
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "aToken=",
+        "pageToken=",
+        "page_token=x&",
+        "next_token=",
+        "dbPassword=.",
+        "pageToken=abcdefg&",
+        "aToken=" + "b" * 300 + " ",
+    ],
+    ids=[
+        "camel_token_assign",
+        "camel_cursor_assign",
+        "snake_cursor_pairs",
+        "snake_cursor_assign",
+        "camel_password_dot",
+        "camel_cursor_pairs",
+        "camel_token_300_run",
+    ],
+)
+def test_resuming_after_the_name_stays_linear(unit: str) -> None:
+    # Every match here starts inside an earlier one's value; without the
+    # 256-character bound on a value each would rescan the rest of the line.
+    def timed(length: int) -> float:
+        text = (unit * (length // len(unit) + 1))[:length]
+        started = time.perf_counter()
+        secret_scan.scan(text)
+        return time.perf_counter() - started
+
+    small, large = timed(100_000), timed(400_000)
+    assert large < 2.0
+    assert large < 10 * small + 0.2
