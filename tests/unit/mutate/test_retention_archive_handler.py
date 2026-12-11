@@ -8,13 +8,19 @@ interrupted apply could only be withdrawn by a direct store write.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from trellis.core.document_write import (
+    REDACTION_TOMBSTONE_REASON,
+    is_redaction_tombstone,
+)
 from trellis.errors import ValidationError
+from trellis.ingest_corpus.models import chunk_doc_id
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import (
     HANDLER_OUTCOME_KEY,
@@ -26,6 +32,7 @@ from trellis.mutate.commands import (
 from trellis.mutate.evidence_ingest import build_evidence_ingest_command
 from trellis.mutate.handlers import RetentionArchiveHandler, create_curate_handlers
 from trellis.mutate.handlers import retention_handlers as retention_handlers_module
+from trellis.mutate.overwrite_record import content_digest
 from trellis.mutate.policy_source import POLICY_FILENAME
 from trellis.mutate.retention import ARCHIVED_STATE
 from trellis.retrieve.lifecycle import declared_successor, is_archived
@@ -186,6 +193,30 @@ class TestAuditTrail:
             "documents_scanned": 2,
             "scan_truncated": False,
         }
+
+    def test_the_event_doc_names_every_payload_key(
+        self, registry: StoreRegistry
+    ) -> None:
+        """The ``RETENTION_ARCHIVED`` doc comment is the payload's only
+        schema, so every key a real event carries is named in it (#1372)."""
+        source = Path(inspect.getfile(EventType)).read_text(encoding="utf-8")
+        block = source.split("RETENTION_RESTORED = ")[1].split("RETENTION_ARCHIVED = ")[
+            0
+        ]
+        doc = " ".join(
+            line.strip().removeprefix("#:").strip()
+            for line in block.splitlines()
+            if line.strip().startswith("#:")
+        )
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        (event,) = _events(registry)
+        (entry,) = event.payload["cleared_stamps"]
+
+        keys = [*event.payload, *entry, "cleared_at", "error"]
+        assert [key for key in keys if f"``{key}``" not in doc and key not in doc] == []
+        assert "Digests only, never text" in doc
 
     def test_a_failed_archive_write_still_emits_not_written(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -848,13 +879,66 @@ class TestRestoreRestamps:
         (skip,) = _restored_payload(registry)["restamp_skipped"]
         assert skip["reason"] == "target_rewritten"
 
-    def test_a_target_written_after_the_clear_is_caught_by_its_clock(
-        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    def test_a_whitespace_only_rewrite_is_still_a_rewrite(
+        self, registry: StoreRegistry
     ) -> None:
-        """Same body, later ``updated_at``: the clock alone decides."""
+        """The digest compares the target's body byte for byte: a body that
+        differs only in whitespace is new content nobody judged."""
+        _put(registry, SUCCESSOR)
+        stamp = Lifecycle(state="superseded", superseded_by=SUCCESSOR)
+        registry.knowledge.document_store.put(
+            TARGET, "a", {"title": TARGET, LIFECYCLE_KEY: stamp.model_dump(mode="json")}
+        )
+        _archive(registry)
+        (cleared,) = _events(registry)[0].payload["cleared_stamps"]
+        assert cleared["content_sha256"] == content_digest("a")
+        before = registry.knowledge.document_store.get(TARGET)
+        assert before is not None
+        _ingest(registry, TARGET, "a\n", preserve_updated_at=True)
+        after = registry.knowledge.document_store.get(TARGET)
+        assert after is not None
+        assert after["content"] == "a\n"
+        assert after["updated_at"] == before["updated_at"]
+
+        result = _restore(registry)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        payload = _restored_payload(registry)
+        assert payload["restamped"] == []
+        assert payload["restamp_skipped"] == [
+            {
+                "target_id": TARGET,
+                "successor_id": SUCCESSOR,
+                "reason": "target_rewritten",
+            }
+        ]
+
+    def test_a_same_content_reput_is_restamped(self, registry: StoreRegistry) -> None:
+        """A re-put of the same body moves ``updated_at`` but changes nothing
+        the supersession judged: the digest decides alone (#1372)."""
         _put(registry, SUCCESSOR)
         _stamped(registry, TARGET, SUCCESSOR)
         _archive(registry)
+        before = registry.knowledge.document_store.get(TARGET)
+        assert before is not None
+        _ingest(registry, TARGET, before["content"])
+        after = registry.knowledge.document_store.get(TARGET)
+        assert after is not None
+        assert after["updated_at"] > before["updated_at"]
+
+        result = _restore(registry)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert declared_successor(_metadata(registry, TARGET)) == SUCCESSOR
+        payload = _restored_payload(registry)
+        assert payload["restamped"] == [
+            {"target_id": TARGET, "successor_id": SUCCESSOR}
+        ]
+        assert payload["restamp_skipped"] == []
+
+    @staticmethod
+    def _later_clock(registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
         store = registry.knowledge.document_store
         real_get = store.get
 
@@ -866,11 +950,66 @@ class TestRestoreRestamps:
 
         monkeypatch.setattr(store, "get", later_get)
 
+    def test_a_later_clock_with_the_recorded_digest_is_restamped(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        self._later_clock(registry, monkeypatch)
+
+        _restore(registry)
+
+        assert _restored_payload(registry)["restamped"] == [
+            {"target_id": TARGET, "successor_id": SUCCESSOR}
+        ]
+
+    def test_without_a_digest_a_later_clock_is_rewritten(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An archive event from before the digest falls back to the clock."""
+        _put(registry, SUCCESSOR)
+        _put(registry, TARGET)
+        stamp = Lifecycle(state="superseded", superseded_by=SUCCESSOR)
+        _archive_by_hand(registry)
+        _seed_archive_event(
+            registry,
+            SUCCESSOR,
+            cleared_stamps=[
+                {"target_id": TARGET, "lifecycle": stamp.model_dump(mode="json")}
+            ],
+        )
+        self._later_clock(registry, monkeypatch)
+
         _restore(registry)
 
         assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
         (skip,) = _restored_payload(registry)["restamp_skipped"]
         assert skip["reason"] == "target_rewritten"
+
+    def test_archive_and_overwrite_record_the_same_digest(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Both audit trails use ``content_digest``, so one body has one
+        digest across ``RETENTION_ARCHIVED`` and ``DOCUMENT_OVERWRITTEN``."""
+        body = "caf\u00e9 \u2014 an invented body"
+        _put(registry, SUCCESSOR)
+        stamp = Lifecycle(state="superseded", superseded_by=SUCCESSOR)
+        registry.knowledge.document_store.put(
+            TARGET,
+            body,
+            {"title": TARGET, LIFECYCLE_KEY: stamp.model_dump(mode="json")},
+        )
+        _archive(registry)
+        (cleared,) = _events(registry)[0].payload["cleared_stamps"]
+
+        _ingest(registry, TARGET, "a new invented body")
+        (overwrite,) = registry.operational.event_log.get_events(
+            event_type=EventType.DOCUMENT_OVERWRITTEN, limit=10
+        )
+
+        assert cleared["content_sha256"] == content_digest(body)
+        assert overwrite.payload["old_content_sha256"] == cleared["content_sha256"]
 
     def test_an_event_without_a_digest_still_restamps_an_untouched_target(
         self, registry: StoreRegistry
@@ -1051,6 +1190,79 @@ class TestRestoreRestamps:
         (skip,) = _restored_payload(registry)["restamp_skipped"]
         assert skip["reason"] == "malformed_record"
 
+    def _counted_case(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, reason: str
+    ) -> None:
+        _put(registry, SUCCESSOR)
+        _put(registry, TARGET)
+        _archive_by_hand(registry)
+        successor = "doc-elsewhere" if reason == "malformed_record" else SUCCESSOR
+        stamp = Lifecycle(state="superseded", superseded_by=successor)
+        _seed_archive_event(
+            registry,
+            SUCCESSOR,
+            cleared_stamps=[
+                {"target_id": TARGET, "lifecycle": stamp.model_dump(mode="json")}
+            ],
+        )
+        if reason == "successor_not_live":
+            monkeypatch.setattr(
+                retention_handlers_module.RetentionRestoreHandler,
+                "_successor_live",
+                lambda _self, _doc_id: False,
+            )
+
+    @pytest.mark.parametrize("clearance", ["internal", "confidential"])
+    @pytest.mark.parametrize(
+        ("reason", "why"),
+        [
+            ("successor_not_live", "the restored document did not read back as live"),
+            ("malformed_record", "the archive record does not name it as successor"),
+        ],
+    )
+    def test_below_restricted_these_skips_are_counted(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        reason: str,
+        why: str,
+        clearance: str,
+    ) -> None:
+        """Only a target the caller can read may be named (#1372). The boundary
+        is ``restricted`` itself, so ``confidential`` still counts."""
+        self._counted_case(registry, monkeypatch, reason)
+
+        result = _restore(registry, clearance=clearance)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        payload = _restored_payload(registry)
+        assert payload["restamp_skipped"] == [
+            {"successor_id": SUCCESSOR, "reason": reason, "count": 1}
+        ]
+        assert result.warnings == [
+            (
+                f"retention.restore: 1 cleared stamp(s) naming {SUCCESSOR} were "
+                f"not re-stamped: {why} ({reason})"
+            )
+        ]
+        assert f"1 cleared stamp(s) not re-stamped ({reason})" in result.message
+        assert TARGET not in json.dumps(payload["restamp_skipped"])
+        assert all(TARGET not in w for w in result.warnings)
+        assert TARGET not in result.message
+
+    @pytest.mark.parametrize("reason", ["successor_not_live", "malformed_record"])
+    def test_at_restricted_these_skips_name_the_target(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, reason: str
+    ) -> None:
+        self._counted_case(registry, monkeypatch, reason)
+
+        _restore(registry)
+
+        assert _restored_payload(registry)["restamp_skipped"] == [
+            {"target_id": TARGET, "successor_id": SUCCESSOR, "reason": reason}
+        ]
+
     def test_a_refused_restamp_is_skipped_and_the_restore_stands(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1161,3 +1373,145 @@ class TestRestoreRestamps:
         assert _restored_payload(registry)["restamp_notes"] == [
             {"doc_id": SUCCESSOR, "note": "restamp_check_failed"}
         ]
+
+
+class TestRestoreClearance:
+    """A document above the caller's clearance is skipped as a missing id is,
+    so a restore cannot tell a key that it exists (#1372)."""
+
+    @staticmethod
+    def _shape(result: Any, registry: StoreRegistry, item_id: str) -> dict[str, Any]:
+        payload = _restored_payload(registry)
+        return {
+            "status": result.status,
+            "message": result.message.replace(item_id, "<id>"),
+            "warnings": [w.replace(item_id, "<id>") for w in result.warnings],
+            "skipped_ids": [i.replace(item_id, "<id>") for i in payload["skipped_ids"]],
+            "restored_ids": payload["restored_ids"],
+            "refused_ids": payload["refused_ids"],
+        }
+
+    def test_a_document_above_clearance_reads_as_missing(
+        self, registry: StoreRegistry
+    ) -> None:
+        _put(
+            registry,
+            SUCCESSOR,
+            **{DATA_CLASSIFICATION_KEY: {"sensitivity": "restricted"}},
+        )
+        _archive(registry)
+        assert is_archived(_metadata(registry, SUCCESSOR))
+
+        hidden = _restore(registry, SUCCESSOR, clearance="internal")
+        hidden_shape = self._shape(hidden, registry, SUCCESSOR)
+        missing = _restore(registry, "doc-nowhere", clearance="internal")
+        missing_shape = self._shape(missing, registry, "doc-nowhere")
+
+        assert hidden.status is CommandStatus.SUCCESS, hidden.message
+        assert is_archived(_metadata(registry, SUCCESSOR))
+        assert hidden_shape == missing_shape
+        assert hidden_shape["skipped_ids"] == ["<id>"]
+
+    def test_a_hidden_redaction_tombstone_reads_as_missing(
+        self, registry: StoreRegistry
+    ) -> None:
+        """The clearance check runs before the tombstone refusal, so a caller
+        below clearance is not told a redacted row sits behind the id."""
+        archived = retention_handlers_module.archived_lifecycle(
+            REDACTION_TOMBSTONE_REASON
+        )
+        registry.knowledge.document_store.put(
+            SUCCESSOR,
+            "",
+            {
+                LIFECYCLE_KEY: archived,
+                DATA_CLASSIFICATION_KEY: {"sensitivity": "restricted"},
+            },
+        )
+        before = registry.knowledge.document_store.get(SUCCESSOR)
+        assert before is not None
+        assert is_redaction_tombstone(before)
+
+        hidden = _restore(registry, SUCCESSOR, clearance="internal")
+        hidden_shape = self._shape(hidden, registry, SUCCESSOR)
+        missing = _restore(registry, "doc-nowhere", clearance="internal")
+        missing_shape = self._shape(missing, registry, "doc-nowhere")
+
+        assert hidden.status is CommandStatus.SUCCESS, hidden.message
+        assert hidden_shape == missing_shape
+        assert hidden_shape["skipped_ids"] == ["<id>"]
+        assert hidden_shape["refused_ids"] == []
+        text = " ".join([hidden.message, *hidden.warnings]).lower()
+        assert "redact" not in text
+        assert "tombstone" not in text
+        assert registry.knowledge.document_store.get(SUCCESSOR) == before
+
+    def test_a_hidden_precedent_row_does_not_restore_its_node(
+        self, registry: StoreRegistry
+    ) -> None:
+        """A row above clearance stops the restore: it does not fall through
+        to the graph branch and un-archive the precedent's node."""
+        precedent_id = "precedent://learning/doc-hidden"
+        graph = registry.knowledge.graph_store
+        current = Lifecycle(state="current").model_dump(mode="json")
+        archived = retention_handlers_module.archived_lifecycle("x")
+        graph.upsert_node(
+            precedent_id, "precedent", {"name": "hidden", LIFECYCLE_KEY: current}
+        )
+        graph.upsert_node(
+            precedent_id, "precedent", {"name": "hidden", LIFECYCLE_KEY: archived}
+        )
+        registry.knowledge.document_store.put(
+            precedent_id,
+            "a hidden precedent body",
+            {
+                LIFECYCLE_KEY: archived,
+                DATA_CLASSIFICATION_KEY: {"sensitivity": "restricted"},
+            },
+        )
+
+        hidden = _restore(registry, precedent_id, clearance="internal")
+        hidden_shape = self._shape(hidden, registry, precedent_id)
+        missing = _restore(registry, "doc-nowhere", clearance="internal")
+        missing_shape = self._shape(missing, registry, "doc-nowhere")
+
+        assert hidden.status is CommandStatus.SUCCESS, hidden.message
+        assert hidden_shape == missing_shape
+        assert hidden_shape["skipped_ids"] == ["<id>"]
+        node = graph.get_node(precedent_id)
+        assert node is not None
+        assert node["properties"][LIFECYCLE_KEY]["state"] == ARCHIVED_STATE
+        assert is_archived(_metadata(registry, precedent_id))
+
+    def test_a_chunk_of_a_parent_above_clearance_reads_as_missing(
+        self, registry: StoreRegistry
+    ) -> None:
+        _put(
+            registry,
+            "parent",
+            **{DATA_CLASSIFICATION_KEY: {"sensitivity": "restricted"}},
+        )
+        chunk = chunk_doc_id("parent", 0)
+        archived = retention_handlers_module.archived_lifecycle("x")
+        registry.knowledge.document_store.put(
+            chunk, "chunk body", {LIFECYCLE_KEY: archived}
+        )
+
+        result = _restore(registry, chunk, clearance="internal")
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _restored_payload(registry)["skipped_ids"] == [chunk]
+        assert is_archived(_metadata(registry, chunk))
+
+    def test_a_cleared_caller_still_restores(self, registry: StoreRegistry) -> None:
+        _put(
+            registry,
+            SUCCESSOR,
+            **{DATA_CLASSIFICATION_KEY: {"sensitivity": "confidential"}},
+        )
+        _archive(registry)
+
+        result = _restore(registry, clearance="confidential")
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert not is_archived(_metadata(registry, SUCCESSOR))

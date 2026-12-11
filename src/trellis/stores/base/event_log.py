@@ -247,9 +247,20 @@ class EventType(StrEnum):
     #: when one named document is archived (``trellis curate archive``). A
     #: distinct verb from ``RETENTION_PRUNED``, whose payload describes a
     #: criteria run. Payload carries the operator's ``reason``, the
-    #: ``doc_id``, its ``outcome`` (``archived`` / ``already_archived``) and
-    #: ``unsuperseded_target_ids``: every document whose superseded stamp
-    #: named this one and was cleared by the same command.
+    #: ``command_id`` and ``requested_by``, the ``doc_id``, its ``outcome``
+    #: (``archived`` / ``already_archived``, or ``not_written`` when the
+    #: archive write failed) and ``unsuperseded_target_ids``: every
+    #: document whose superseded stamp named this one and was cleared by the
+    #: same command. ``cleared_stamps``
+    #: holds one entry per cleared stamp, ``{target_id, lifecycle,
+    #: content_sha256}``: the removed ``Lifecycle`` record and the SHA-256 of
+    #: the body it was removed from, which ``retention.restore`` compares
+    #: before putting the stamp back. A restore reading the event adds
+    #: ``cleared_at`` (the event's ``occurred_at``) to each entry; it is not
+    #: stored. ``documents_scanned`` counts the rows the stamp scan read, and
+    #: ``scan_truncated`` says it stopped at its cap. Digests only, never
+    #: text: the body is never in the payload. A command that fails part-way
+    #: adds ``error`` (the exception class name).
     RETENTION_ARCHIVED = "retention.archived"
 
     # Feedback
