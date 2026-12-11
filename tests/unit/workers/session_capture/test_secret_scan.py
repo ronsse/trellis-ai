@@ -701,3 +701,100 @@ def test_the_token_keyword_matches_in_any_case_for_a_uuid() -> None:
 )
 def test_only_a_whole_uuid_under_token_is_exempt(line: str) -> None:
     assert _KV in secret_scan.scan(line), line
+
+
+# -- #1363: UUID access/refresh tokens and braced UUIDs ----------------------
+
+_RNG_1363 = random.Random(1363)  # noqa: S311 - a fixed test value
+_UUID_1363 = str(uuid.UUID(int=_RNG_1363.getrandbits(128)))
+_BRACED_UUID = "{" + _UUID_1363 + "}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"access_token": "{_UUID_1363}"',
+        f"ACCESS_TOKEN={_UUID_1363}",
+        f"oauth_refresh_token: {_UUID_1363}",
+        f'"refresh_token": "{_UUID_1363.upper()}"',
+        f'"Refresh-Token": "{_UUID_1363}"',
+        f'{{"oauth_access_token":"{_UUID_1363}"}}',
+        # A braced UUID is a UUID: still in scope under these names.
+        f'"access_token": "{_BRACED_UUID}"',
+        # An unclosed brace still unwraps: the trim may have taken the close.
+        f'"refresh_token": "{{{_UUID_1363}"',
+    ],
+)
+def test_a_uuid_access_or_refresh_token_is_caught(line: str) -> None:
+    # Some OAuth providers issue UUID access and refresh tokens (#1363).
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"client_token": "{_UUID_1363}"',
+        f"next_token: {_UUID_1363}",
+        f'"csrf_token": "{_UUID_1363}"',
+        f"GITHUB_TOKEN={_UUID_1363}",
+        f'"token": "{_UUID_1363}"',
+        # ``access`` must end the prefix: ``access_level_token`` is a plain token.
+        f'"access_level_token": "{_UUID_1363}"',
+        f'"client_token": "{_BRACED_UUID}"',
+        f"x_request_token: {_BRACED_UUID}",
+    ],
+)
+def test_a_uuid_under_a_plain_token_name_stays_exempt(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'"api_key": "{_BRACED_UUID}"',
+        f"DB_PASSWORD={_BRACED_UUID}",
+        f'"client_secret": "{_BRACED_UUID.upper()}"',
+        f"  stripe_api_key: '{_BRACED_UUID}'",
+    ],
+)
+def test_a_braced_uuid_credential_is_caught(line: str) -> None:
+    # The braces fell outside the value shape, so the value was skipped.
+    assert _KV in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Stated limit: only a UUID is unwrapped; other braced values read as
+        # code or a template.
+        '"password": "{' + "Xk9pQ2" + "mLw" + '}"',
+        # The UUID must be the whole braced value.
+        f'"api_key": "{{{_UUID_1363}-q7}}"',
+    ],
+    ids=["braced_non_uuid", "braced_uuid_with_suffix"],
+)
+def test_only_a_braced_whole_uuid_is_unwrapped(line: str) -> None:
+    assert _KV not in secret_scan.scan(line), line
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "access_token: {" * 20_000,
+        ("refresh_token: {" + _UUID_1363) * 5_000,
+        '"access_token": "' * 20_000,
+        # Every match reaches the look back before ``token`` and is exempt, so
+        # the scan visits all of them: the look back must stay bounded.
+        ("client_token: {" + _UUID_1363 + "} ") * 20_000,
+    ],
+    ids=[
+        "open_brace_80k",
+        "braced_uuid_repeat_210k",
+        "quoted_access_340k",
+        "exempt_uuid_repeat_1m",
+    ],
+)
+def test_scan_time_is_linear_on_repeated_token_shapes(text: str) -> None:
+    started = time.perf_counter()
+    secret_scan.scan(text)
+    assert time.perf_counter() - started < 2.0

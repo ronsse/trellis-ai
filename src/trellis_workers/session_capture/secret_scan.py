@@ -110,7 +110,11 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     # start inside a longer run, so a longer scheme is still caught when a
     # letter falls within its last 32 characters; one whose last 32 are all
     # digits, ``+``, ``.`` or ``-`` (``a`` then 32 digits) is not caught, and
-    # neither is a password longer than 256 characters.
+    # neither is a password longer than 256 characters. Known gap (#1363): a
+    # random password that long is still caught by ``high_entropy_string``,
+    # but a long ``%``-encoded one (``%`` is outside that check's alphabet,
+    # which splits it into short runs) is caught by nothing. It is left open:
+    # no second check is added for it.
     "connection_string": re.compile(
         r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:@'\"]+:[^\s@'\"]{1,256}@"
     ),
@@ -191,7 +195,8 @@ _NON_CREDENTIAL_TOKEN_PREFIX_RE = re.compile(
 #: * a lowercase absolute or relative path of two or more segments
 #:   (``/etc/jwt/k1``, ``~/keys/dev``).
 #:
-#: A UUID is exempt only under the keyword ``token``
+#: A UUID is exempt only under the keyword ``token``, and not when the name
+#: ends in ``access_token`` or ``refresh_token``
 #: (:data:`_NON_CREDENTIAL_TOKEN_UUID_RE`).
 _NON_SECRET_VALUE_SHAPES: tuple[re.Pattern[str], ...] = (
     re.compile(r"[a-z]+[0-9]*(?:[_-][a-z]+[0-9]*)+"),
@@ -206,10 +211,18 @@ _NON_SECRET_VALUE_SHAPES: tuple[re.Pattern[str], ...] = (
 #: heuristic. Checked only for the keyword ``token``, like
 #: :data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`: many vendors issue UUID API keys
 #: and passwords, so a UUID under ``api_key``, ``client_secret`` or
-#: ``password`` is a hit (#1359).
+#: ``password`` is a hit (#1359). Some OAuth providers issue UUID access and
+#: refresh tokens, so a name ending in ``access_token`` or ``refresh_token``
+#: (:data:`_OAUTH_TOKEN_PREFIX_RE`) keeps a UUID in scope too (#1363).
 _NON_CREDENTIAL_TOKEN_UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
+
+#: The text just before ``token`` when the name ends in ``access_token`` or
+#: ``refresh_token`` (``oauth_refresh_token``, ``ACCESS-TOKEN``), whatever
+#: precedes it. Searched in the same bounded look back as
+#: :data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`.
+_OAUTH_TOKEN_PREFIX_RE = re.compile(r"(?i)(?:access|refresh)[_-]$")
 
 #: A run of letters long enough to be a word, for a value: four letters, one
 #: fewer than :data:`_REAL_WORD_RE`, so ``test-api-key`` reads as words.
@@ -279,8 +292,14 @@ def _has_widened_key_value(text: str) -> bool:
       (:data:`_NON_SECRET_VALUE_SHAPES`), so ``{"X-API-Key": api_key}``,
       ``db_password: !vault`` or ``jwt_secret: /etc/jwt/k1`` is not a hit;
     * the keyword is not ``token`` with a UUID value
-      (:data:`_NON_CREDENTIAL_TOKEN_UUID_RE`) or under a cursor or tokenizer
-      prefix (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
+      (:data:`_NON_CREDENTIAL_TOKEN_UUID_RE`) under a name that does not end
+      in ``access_token`` or ``refresh_token``, nor ``token`` under a cursor
+      or tokenizer prefix (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
+
+    A UUID after an opening brace (``{uuid}``, the registry and .NET form) is
+    judged as the bare UUID (#1363): the brace is outside the credential shape,
+    so these shapes skipped it under every keyword. Other braced values are
+    still code or templates, not values.
 
     These only narrow what these shapes add: before #1329 such a line reached
     the entropy heuristic alone, and that heuristic still sees it and still
@@ -291,6 +310,9 @@ def _has_widened_key_value(text: str) -> bool:
     """
     for match in _KEY_VALUE_WIDENED_RE.finditer(text):
         value = match.group("value").rstrip(_VALUE_TRIM)
+        # The trim took the closing brace, if any; drop the opening one.
+        if value[:1] == "{" and _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(value, 1):
+            value = value[1:]
         if not _VALUE_SHAPE_RE.fullmatch(value):
             continue
         if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
@@ -300,10 +322,12 @@ def _has_widened_key_value(text: str) -> bool:
         if any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES):
             continue
         if match.group("keyword").lower() == "token":
-            if _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(value):
-                continue
             # A bounded look back, so a long line costs no more than a short one.
             before = text[max(0, match.start() - 16) : match.start()]
+            if _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(
+                value
+            ) and not _OAUTH_TOKEN_PREFIX_RE.search(before):
+                continue
             if _NON_CREDENTIAL_TOKEN_PREFIX_RE.search(before):
                 continue
         return True
