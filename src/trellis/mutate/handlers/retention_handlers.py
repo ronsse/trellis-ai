@@ -31,7 +31,11 @@ from trellis.mutate.retention import (
     RetentionCriteria,
     resolve_candidates,
 )
-from trellis.mutate.sensitivity_floor import visible_document, visible_row
+from trellis.mutate.sensitivity_floor import (
+    visible_document,
+    visible_node,
+    visible_row,
+)
 from trellis.retrieve.lifecycle import declared_successor, is_archived
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
 from trellis.stores.base.event_log import EventType
@@ -566,12 +570,15 @@ _NOT_A_PROBLEM = "already_stamped"
 
 #: Skip reasons counted rather than named below ``restricted`` clearance, with
 #: what each warning says. ``target_missing`` because a target above the
-#: clearance reads as missing; the other two because they are decided before
-#: the target is read at the caller's clearance at all.
+#: clearance reads as missing; ``successor_not_live`` and ``malformed_record``
+#: because they are decided before the target is read at the caller's
+#: clearance at all; ``restamp_failed`` because a store fault can raise it
+#: before that read answers (#1383).
 _COUNTED_BELOW_RESTRICTED = {
     "target_missing": "the target is missing or above your clearance",
     "successor_not_live": "the restored document did not read back as live",
     "malformed_record": "the archive record does not name it as successor",
+    "restamp_failed": "the re-stamp failed",
 }
 
 
@@ -765,10 +772,11 @@ class RetentionRestoreHandler:
     (:meth:`_restamp_skip_reason`). Each re-stamp lands in the payload's
     ``restamped`` and each skip in ``restamp_skipped``; every skip but
     ``already_stamped`` is also a warning. Below ``restricted`` clearance a
-    ``target_missing``, ``successor_not_live`` or ``malformed_record`` skip
-    is counted per successor and reason instead of named: a target above the
-    clearance reads as missing, and the other two are decided without reading
-    the target at the caller's clearance. A restored
+    ``target_missing``, ``successor_not_live``, ``malformed_record`` or
+    ``restamp_failed`` skip is counted per successor and reason instead of
+    named: a target above the clearance reads as missing, the next two are
+    decided without reading the target at the caller's clearance, and a store
+    fault can fail the re-stamp before that read answers (#1383). A restored
     document with no archival time, no archive event, or an event that
     predates ``cleared_stamps`` lands in ``restamp_notes``. A skipped or
     failed re-stamp never fails the restore.
@@ -931,13 +939,20 @@ class RetentionRestoreHandler:
         cannot read. ``retention.restore`` is therefore not a Stage-2 target
         (:func:`~trellis.mutate.sensitivity_floor.targeted_document_ids`),
         whose refusal would name the document as above clearance.
+
+        A graph node the caller may not read reads as missing the same way
+        (:func:`~trellis.mutate.sensitivity_floor.visible_node`, the rule
+        ``get_graph`` applies), before anything about it is checked or
+        written (#1383). So does a promoted precedent's document row whose
+        node the caller may not read.
         """
         current = Lifecycle(state="current").model_dump(mode="json")
 
         doc_store = self._registry.knowledge.document_store
+        graph = self._registry.knowledge.graph_store
         doc = doc_store.get(item_id)
         if doc is not None:
-            if visible_row(doc_store, doc, clearance=self._clearance) is None:
+            if self._row_hidden(item_id, doc):
                 return False
             metadata = dict(doc.get("metadata") or {})
             record = metadata.get(LIFECYCLE_KEY)
@@ -978,9 +993,9 @@ class RetentionRestoreHandler:
             self._rebuild_cleared_stamps(item_id, record, command, restamps)
             return True
 
-        graph = self._registry.knowledge.graph_store
-
         def restore(node: dict[str, Any]) -> dict[str, Any] | None:
+            if visible_node(doc_store, graph, node, clearance=self._clearance) is None:
+                return None
             props = dict(node["properties"])
             record = props.get(LIFECYCLE_KEY)
             if not isinstance(record, dict) or record.get("state") != ARCHIVED_STATE:
@@ -1016,6 +1031,29 @@ class RetentionRestoreHandler:
             log_event="retention_restore_vector_lifecycle_sync_failed",
         )
         return True
+
+    def _row_hidden(self, item_id: str, doc: dict[str, Any]) -> bool:
+        """Whether the caller may not read the document row ``doc``.
+
+        The row's own label (:func:`visible_row`), and for a promoted
+        precedent's row also its graph node (:func:`visible_node`): a node
+        labelled above the caller is withheld from every read, so its row
+        is not restored behind it. A row whose node is gone is left to
+        :meth:`_refuse_unrestorable_row`.
+        """
+        doc_store = self._registry.knowledge.document_store
+        if visible_row(doc_store, doc, clearance=self._clearance) is None:
+            return True
+        if self._clearance == "restricted" or not is_promoted_precedent_document(
+            item_id
+        ):
+            return False
+        graph = self._registry.knowledge.graph_store
+        node = graph.get_node(item_id)
+        return (
+            node is not None
+            and visible_node(doc_store, graph, node, clearance=self._clearance) is None
+        )
 
     def _rebuild_cleared_stamps(
         self,
