@@ -591,8 +591,8 @@ def restore(
     one is named with its reason in ``warnings`` and in the JSON
     ``restamp_skipped`` (one already carrying the stamp only in the JSON).
     ``restamp_notes`` names a restored document with no archive record to
-    rebuild from. The JSON of a batch that failed part-way carries the same
-    three keys when its audit event does.
+    rebuild from. The JSON always carries those three keys, a failure's
+    included, each ``null`` when no audit event records it.
     """
     ids = list(item_id)
     if from_file:
@@ -629,10 +629,10 @@ def restore(
     if result.status in (CommandStatus.FAILED, CommandStatus.REJECTED):
         if output_format == "json":
             # A batch that failed part-way may already have re-stamped what
-            # it restored before the failure; report it when the event says.
-            failed_record = (
-                _event_record(registry, EventType.RETENTION_RESTORED, result.command_id)
-                or {}
+            # it restored before the failure; report it when the event says,
+            # and ``None`` otherwise, so the keys match a success.
+            failed_record = _event_record(
+                registry, EventType.RETENTION_RESTORED, result.command_id
             )
             emit_json(
                 {
@@ -640,11 +640,7 @@ def restore(
                     "command_id": result.command_id,
                     "message": result.message,
                     "warnings": list(result.warnings),
-                    **{
-                        key: failed_record[key]
-                        for key in _RESTAMP_KEYS
-                        if key in failed_record
-                    },
+                    **_record_keys(failed_record, _RESTAMP_KEYS),
                 }
             )
         else:
@@ -664,7 +660,7 @@ def restore(
                 "command_id": result.command_id,
                 "message": result.message,
                 "warnings": list(result.warnings),
-                **{key: record.get(key) if record else None for key in _RESTAMP_KEYS},
+                **_record_keys(record, _RESTAMP_KEYS),
             }
         )
     else:
@@ -693,7 +689,9 @@ def archive(
     ``cleared_stamps``, and ``curate restore`` of this document puts each one
     back where the target has not moved since. Archiving a
     document that is already archived changes nothing but such a stamp. A
-    missing document is refused.
+    missing document is refused. The JSON carries ``outcome``,
+    ``unsuperseded_target_ids`` and ``cleared_stamps`` on success and
+    failure alike, each ``null`` when no audit event records it.
     """
     registry = _get_registry()
     cmd = Command(
@@ -709,27 +707,24 @@ def archive(
     ).execute(cmd)
 
     refused = result.status in (CommandStatus.FAILED, CommandStatus.REJECTED)
-    record = (
-        None
-        if refused
-        else _event_record(registry, EventType.RETENTION_ARCHIVED, result.command_id)
-    )
     if output_format == "json":
-        payload: dict[str, Any] = {
-            "status": result.status.value,
-            "command_id": result.command_id,
-            "doc_id": doc_id,
-            "message": result.message,
-            "warnings": list(result.warnings),
-        }
-        if not refused:
-            # ``None`` when the audit event could not be read back; the
-            # message then carries the emit failure.
-            payload["outcome"] = record.get("outcome") if record else None
-            payload["unsuperseded_target_ids"] = (
-                record.get("unsuperseded_target_ids") if record else None
-            )
-        emit_json(payload)
+        # The same keys on success and failure: each is ``None`` when no
+        # audit event records it (a rejected command emits none, and one
+        # could not be read back). A command that failed part-way still
+        # emitted its event, so what it cleared before the failure shows.
+        record = _event_record(
+            registry, EventType.RETENTION_ARCHIVED, result.command_id
+        )
+        emit_json(
+            {
+                "status": result.status.value,
+                "command_id": result.command_id,
+                "doc_id": doc_id,
+                "message": result.message,
+                "warnings": list(result.warnings),
+                **_record_keys(record, _ARCHIVE_KEYS),
+            }
+        )
     elif refused:
         console.print(f"[red]{escape(result.message)}[/red]", soft_wrap=True)
         _print_warnings(result.warnings)
@@ -743,6 +738,17 @@ def archive(
 #: The ``RETENTION_RESTORED`` payload keys ``curate restore --format json``
 #: reports.
 _RESTAMP_KEYS = ("restamped", "restamp_skipped", "restamp_notes")
+
+#: The ``RETENTION_ARCHIVED`` payload keys ``curate archive --format json``
+#: reports.
+_ARCHIVE_KEYS = ("outcome", "unsuperseded_target_ids", "cleared_stamps")
+
+
+def _record_keys(
+    record: dict[str, Any] | None, keys: tuple[str, ...]
+) -> dict[str, Any]:
+    """``keys`` from an audit payload, each ``None`` when it does not say."""
+    return {key: record.get(key) if record else None for key in keys}
 
 
 def _event_record(

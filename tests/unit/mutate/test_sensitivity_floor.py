@@ -535,11 +535,6 @@ class TestStageTwoFloor:
         [
             _ingest("doc", None),
             Command(
-                operation=Operation.RETENTION_RESTORE,
-                args={"item_ids": ["doc"], "reason": "r"},
-                requested_by="tester",
-            ),
-            Command(
                 operation=Operation.REDACTION_APPLY,
                 args={"target_id": "doc", "reason": "r"},
                 requested_by="tester",
@@ -590,6 +585,25 @@ class TestStageTwoFloor:
         )
         assert recorder.calls == 1
 
+    def test_retention_restore_is_left_to_its_handler(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Stage 2 would answer ``policy_violation`` for a present document,
+        while a missing id is skipped; the handler reads each id at the
+        caller's clearance and skips both the same way (#1372)."""
+        _put(registry, "doc", "restricted")
+        command = Command(
+            operation=Operation.RETENTION_RESTORE,
+            args={"item_ids": ["doc"], "reason": "r"},
+            requested_by="tester",
+        )
+        assert targeted_document_ids(command) == []
+        executor, recorder = _gate_only(
+            registry, Operation.RETENTION_RESTORE, "confidential"
+        )
+        assert executor.execute(command).status == CommandStatus.SUCCESS
+        assert recorder.calls == 1
+
     def test_a_cleared_caller_reaches_the_handler(
         self, registry: StoreRegistry
     ) -> None:
@@ -621,13 +635,11 @@ class TestStageTwoFloor:
         chunk = chunk_doc_id("parent", 0)
         registry.knowledge.document_store.put(chunk, BODY, {})
         command = Command(
-            operation=Operation.RETENTION_RESTORE,
-            args={"item_ids": [chunk], "reason": "r"},
+            operation=Operation.REDACTION_APPLY,
+            args={"target_id": chunk, "reason": "r"},
             requested_by="tester",
         )
-        executor, recorder = _gate_only(
-            registry, Operation.RETENTION_RESTORE, "internal"
-        )
+        executor, recorder = _gate_only(registry, Operation.REDACTION_APPLY, "internal")
         assert executor.execute(command).status == CommandStatus.REJECTED
         assert recorder.calls == 0
 
