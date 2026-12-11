@@ -124,6 +124,37 @@ class StoreError(TrellisError):
         super().__init__(message, code="STORE_ERROR")
 
 
+class StoreDriverError(StoreError):
+    """A database driver's error, raised by a store without the driver's text.
+
+    Built by :func:`trellis.stores.driver_errors.store_error_from_driver`,
+    chained from the driver's exception. The message names the store, the
+    operation and ``error_class`` (the driver exception's class name) and
+    nothing else, because a driver's message can carry a DSN, a host or row
+    values. The driver's own error stays on ``__cause__``.
+
+    ``retryable`` says whether running the same operation again can succeed:
+    ``False`` for the DB-API classes that name a fault in the statement, the
+    schema or the data (``ProgrammingError``, ``IntegrityError``,
+    ``DataError``, ``NotSupportedError``), ``True`` for every other driver
+    error, such as a lost connection or a pool timeout. It keeps
+    ``code="STORE_ERROR"``, so a caller branching on that code is unchanged;
+    the CLI exits ``EXIT_STORE`` and REST answers 409 for it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        store: str,
+        error_class: str,
+        retryable: bool,
+    ) -> None:
+        self.error_class = error_class
+        self.retryable = retryable
+        super().__init__(message, store=store)
+
+
 class StoreWriteRefusedError(StoreError):
     """A file-backed store refused to rewrite a file it cannot safely replace.
 

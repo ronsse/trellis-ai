@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 import structlog
 from psycopg_pool import ConnectionPool
 
+from trellis.stores.driver_errors import driver_errors_as_store_errors
+
 if TYPE_CHECKING:
     import psycopg
 
@@ -55,6 +57,8 @@ class PostgresStoreBase:
     # Bump per-subclass when a schema migration ships. Read by
     # ``StoreRegistry`` for the substrate-fingerprint check (Logic Gap 4.5).
     SCHEMA_VERSION: str = "1"
+    # The ``store`` a wrapped driver error names (:meth:`_mapped_conn`).
+    STORE_NAME: str = "postgres"
 
     def __init__(
         self,
@@ -120,6 +124,28 @@ class PostgresStoreBase:
                 conn.rollback()
                 raise
             conn.commit()
+
+    @contextmanager
+    def _mapped_conn(self, operation: str) -> Iterator[psycopg.Connection]:
+        """:meth:`_conn`, raising a psycopg error as ``StoreDriverError``.
+
+        The ``try`` sits outside ``_conn``, so failing to get a connection (a
+        ``PoolTimeout``, which is a psycopg ``OperationalError``) and a failed
+        commit are raised the same way as a failed statement. The message
+        names :attr:`STORE_NAME`, ``operation`` and the error's class, never
+        the server's text, which can carry a DSN, query text or values; the
+        psycopg error stays on ``__cause__``
+        (:mod:`trellis.stores.driver_errors`).
+        """
+        import psycopg  # noqa: PLC0415
+
+        with (
+            driver_errors_as_store_errors(
+                psycopg, store=self.STORE_NAME, operation=operation
+            ),
+            self._conn() as conn,
+        ):
+            yield conn
 
     @abstractmethod
     def _init_schema(self) -> None:

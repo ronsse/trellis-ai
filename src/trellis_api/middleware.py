@@ -65,6 +65,7 @@ from trellis.errors import (
     ConfigError,
     HoldoutReadoutSealedError,
     PublicReadBusyError,
+    StoreDriverError,
     TrellisError,
 )
 from trellis.mutate.handlers import _find_unsafe_jsonb_string
@@ -313,6 +314,13 @@ CONFIG_ERROR_STATUS = 409
 #: credential, and the Reports tab reads a 403 as an under-scoped key.
 HOLDOUT_SEALED_STATUS = 409
 
+#: A database driver's error raised by a store as
+#: :class:`~trellis.errors.StoreDriverError` (#1364). 409, the status
+#: ``ConfigError`` answers, as the CLI gives both the same exit
+#: (``EXIT_STORE``). The body's ``retryable`` says whether sending the same
+#: request again can succeed. Any other ``StoreError`` keeps 500.
+STORE_DRIVER_ERROR_STATUS = 409
+
 #: A public-only read (an ``external`` key) refused at the process's limit on
 #: concurrent public reads (:class:`~trellis.errors.PublicReadBusyError`). The
 #: refusal is immediate and carries ``Retry-After``.
@@ -322,30 +330,31 @@ PUBLIC_READ_BUSY_STATUS = 429
 #: the exception, so a subclass that adds one is carried without an edit
 #: here. ``setting`` names the config key or file, ``path`` the file,
 #: ``recovery`` the shell command that clears the state, ``store`` the
-#: backend.
+#: backend, ``error_class`` and ``retryable`` a wrapped driver error's class
+#: name and whether retrying can help.
 #:
 #: They are Trellis-authored *names*, but their values are not: ``path``
 #: and ``recovery`` are built from a resolved filesystem path, so they are
 #: exception content and go through the same #206 guard the message does.
 #: Sanitizing the message and shipping the identical text in a sibling key
 #: is not a leak guard — it is one, defeated, in the same response body.
-_CONTEXT_ATTRS = ("setting", "path", "recovery", "store")
+_CONTEXT_ATTRS = ("setting", "path", "recovery", "store", "error_class", "retryable")
 
 
 def _error_status(exc: TrellisError) -> int:
     """HTTP status for a typed Trellis error reaching the boundary.
 
-    Deliberately narrow. Only :class:`~trellis.errors.ConfigError` and the
-    two refusals below it are remapped; everything else keeps the 500 it
-    returns today, because
-    widening the *status* map is a separate decision from making the
-    *body* legible and this change is only licensed to make the second.
-    A ``StoreError`` from a driver that fell over is a server fault and
-    500 is the honest answer for it — what was wrong was answering
-    ``internal_error`` with no code and no message.
+    Deliberately narrow. Only :class:`~trellis.errors.ConfigError`, a
+    wrapped driver error (:class:`~trellis.errors.StoreDriverError`, #1364)
+    and the two refusals below them are remapped; everything else keeps the
+    500 it returned before, because widening the *status* map is a
+    separate decision from making the *body* legible. Any other
+    ``StoreError`` keeps 500.
     """
     if isinstance(exc, ConfigError):
         return CONFIG_ERROR_STATUS
+    if isinstance(exc, StoreDriverError):
+        return STORE_DRIVER_ERROR_STATUS
     if isinstance(exc, PublicReadBusyError):
         return PUBLIC_READ_BUSY_STATUS
     if isinstance(exc, HoldoutReadoutSealedError):

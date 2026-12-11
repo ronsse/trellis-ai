@@ -4,6 +4,8 @@ Complete CLI and Python API reference for the Trellis.
 
 All CLI commands support `--format json` for machine-readable output. Use `--format json` when calling from scripts or agent tool adapters.
 
+**Database driver errors (#1364).** The Postgres document, trace and event-log stores raise a driver (psycopg) error as `StoreDriverError`, a `StoreError` whose message is `<Store> <operation> failed: <class>`, for example `Document store get failed: OperationalError`. It never carries the driver's text, which can quote a DSN, a host or row values; the driver's error stays on `__cause__` for logs. Every command exits 5 (`EXIT_STORE`) for it under both formats, and REST answers 409 with `code: "store_error"`. The JSON (CLI and REST) adds `store`, `error_class` (the driver class name) and `retryable`: `false` for `ProgrammingError`, `IntegrityError`, `DataError` and `NotSupportedError` and their subclasses, where the same call cannot succeed until the cause is fixed, and `true` otherwise (a lost connection, a pool timeout). Text output says whether retrying can help. Any other `StoreError` keeps HTTP 500. The SQLite stores still raise `sqlite3` errors unmapped, and the graph and vector stores are not covered.
+
 ---
 
 ## Admin Commands
@@ -3144,7 +3146,8 @@ trellis curate corrections reject PROPOSAL_ID --reason TEXT --format json
   so the target it replaced is served again. `reject` reads the
   successors before it writes its verdict, so a failed read leaves the
   proposal pending and is refused as `successor_read_failed` (exit 5 for a
-  store error; see the table).
+  store error; see the table). `apply` reads them again just before its
+  verdict and refuses the same way.
 
 A refusal prints `{"status": "error", "message": ..., "refusal": ..., ...}`; the
 `refusal` key is present wherever a code names the cause. A refusal from a check
@@ -3170,7 +3173,7 @@ is the proposal's own (see
 | 4 | absent | The executor answered a write as a duplicate. There is no `proposal_status`; a duplicate verdict carries `successor_id`. |
 | 4 | `apply_in_progress` | Another `apply` or `reject` of the same proposal holds its lock. Re-run after it finishes. |
 | 5 | `lock_unavailable` | The lock file under `<stores dir>/locks/` could not be opened. |
-| 5 | `successor_read_failed` | `reject` could not read the successors an earlier apply may have written. Nothing was written and the proposal stays pending; re-run `reject` once the store answers. A `TrellisError` other than a store or config error keeps the exit the CLI gives it everywhere (`ValidationError` 2, `PolicyViolationError` 3, `IdempotencyError` 4, any other 1), with the same `refusal`. The message names the error class once; at exit 2 to 4 it says the read was refused and to fix the cause before re-running `reject`, and at exit 1 that the error is unexpected and to file a bug naming that class. |
+| 5 | `successor_read_failed`, plus `error_class` and `retryable` for a wrapped driver error, and `successor_id` from `apply` | `reject` could not read the successors an earlier apply may have written. Nothing was written and the proposal stays pending; re-run `reject` once the store answers, or, when `retryable` is false, fix the cause first. `apply` refuses the same way when that read fails just before its verdict: `successor_id` was written and the target stamped superseded by it, but no verdict was recorded and the proposal stays pending; re-running `apply` reuses that successor and records the verdict. A `TrellisError` other than a store or config error keeps the exit the CLI gives it everywhere (`ValidationError` 2, `PolicyViolationError` 3, `IdempotencyError` 4, any other 1), with the same `refusal`. The message names the error class once; at exit 2 to 4 it says the read was refused and to fix the cause before re-running `reject`, and at exit 1 that the error is unexpected and to file a bug naming that class. |
 | 5 | absent | A write failed partway, or stamping the target superseded failed for any reason, a policy rejection included; `successor_id` names anything already written, and re-running `apply` finishes it. |
 
 The `apply_in_progress` refusal comes before anything is read:

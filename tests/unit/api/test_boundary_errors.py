@@ -369,3 +369,49 @@ class TestHandlerRegistration:
         assert TrellisError in handlers
         assert ConfigError not in handlers
         assert Exception in handlers
+
+
+class TestAStoreDriverErrorIsAConflictWithoutDriverText:
+    """A Postgres store's wrapped driver error answers 409 (#1364).
+
+    The driver's message quotes an obviously fake DSN; the body carries the
+    class name and whether retrying can help, never that text. Every other
+    ``StoreError`` keeps 500 (the case above).
+    """
+
+    @pytest.mark.parametrize(
+        ("driver_class", "retryable"),
+        [("OperationalError", True), ("ProgrammingError", False)],
+    )
+    def test_a_document_read(
+        self,
+        client: TestClient,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        driver_class: str,
+        retryable: bool,
+    ) -> None:
+        psycopg = pytest.importorskip("psycopg")
+        pytest.importorskip("psycopg_pool")
+        from tests.armed_pg_pool import LEAKS, ArmedPool, driver_error
+        from trellis.stores.postgres.document import PostgresDocumentStore
+        from trellis_api.middleware import STORE_DRIVER_ERROR_STATUS
+
+        pool = ArmedPool()
+        pg = PostgresDocumentStore("postgresql://unused", pool=pool)
+        pool.error = driver_error(getattr(psycopg, driver_class))
+        docs = registry.knowledge.document_store
+        docs.put("doc-syn-1", "synthetic text", {})
+        monkeypatch.setattr(docs, "get", pg.get)
+
+        resp = client.get("/api/v1/documents/doc-syn-1")
+        body = resp.json()
+
+        assert resp.status_code == STORE_DRIVER_ERROR_STATUS == 409
+        assert body["code"] == "store_error"
+        assert body["message"] == f"Document store get failed: {driver_class}"
+        assert body["store"] == "document"
+        assert body["error_class"] == driver_class
+        assert body["retryable"] is retryable
+        for leak in LEAKS:
+            assert leak not in resp.text

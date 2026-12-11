@@ -53,7 +53,11 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   error while reading those successors is a ``successor_read_failed``
   refusal (``EXIT_STORE``, or the code a ``TrellisError`` maps to) and the
   proposal stays pending; only an ``EXIT_STORE`` one is advised to re-run
-  once the store answers, and an ``EXIT_INTERNAL`` one is reported as a bug.
+  once the store answers (unless the wrapped driver error says retrying
+  cannot help: ``retryable`` false), and an ``EXIT_INTERNAL`` one is reported
+  as a bug. ``apply`` reads the same successors just before its verdict and
+  refuses the same way, naming the ``successor_id`` it wrote; re-running
+  apply reuses it.
 
 The operator CLI reads at ``restricted`` clearance. Exit codes do not depend on
 ``--format``.
@@ -63,7 +67,6 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -75,7 +78,7 @@ from rich.markup import escape
 
 from trellis.core.hashing import content_hash
 from trellis.core.ids import generate_ulid
-from trellis.errors import TrellisError
+from trellis.errors import StoreDriverError, TrellisError
 from trellis.feedback.corrections import (
     CORRECTION_STATUSES,
     CORRECTIONS_CLI_SURFACE,
@@ -739,11 +742,18 @@ def _record_applied(
 ) -> dict[str, Any]:
     """Record the verdict; name any other live successor finishing left served.
 
-    Read before the verdict, so a failed read leaves the proposal pending.
+    Read before the verdict, so a failed read leaves the proposal pending and
+    is a ``successor_read_failed`` refusal rather than a traceback; re-running
+    apply reuses the successor it wrote and records the verdict.
     """
     # A fresh write declared its id after ``started_ids`` was read.
     ids = started_ids if successor_id in started_ids else [*started_ids, successor_id]
-    live = [sid for sid, gone in _started_successors(registry, ids) if not gone]
+    try:
+        live = [sid for sid, gone in _started_successors(registry, ids) if not gone]
+    except _STORE_READ_ERRORS as exc:
+        raise _successor_read_refusal(
+            exc, proposal.proposal_id, "apply", successor_id=successor_id
+        ) from exc
     others = [sid for sid in live if sid != successor_id]
     _require_success(
         _resolve(
@@ -969,25 +979,8 @@ def _reject_locked(
             if not archived
         ]
         warning = _live_successor_warning(registry, proposal, live) if live else None
-    except _store_read_errors() as exc:
-        # A typed error keeps the exit the CLI boundary gives it; a driver's
-        # error is a store failure.
-        code = exit_code_for(exc) if isinstance(exc, TrellisError) else EXIT_STORE
-        # Only a store failure clears by waiting; a refused read needs its
-        # cause fixed first; an untyped TrellisError is a bug. The message
-        # already names the class once.
-        if code == EXIT_STORE:
-            retry = "Re-run reject once the store answers"
-        elif code == EXIT_INTERNAL:
-            retry = "That error is unexpected: file a bug naming its class"
-        else:
-            retry = "The read was refused: fix the cause and re-run reject"
-        msg = (
-            f"cannot reject {proposal_id}: reading the successors an earlier "
-            f"apply may have written failed ({_describe_store_error(exc)}); "
-            f"nothing was written and the proposal stays pending. {retry}"
-        )
-        raise _RefusedError(msg, code, refusal="successor_read_failed") from exc
+    except _STORE_READ_ERRORS as exc:
+        raise _successor_read_refusal(exc, proposal_id, "reject") from exc
     _require_success(
         _resolve(registry, proposal, decision="rejected", reason=reason),
         "the rejected verdict",
@@ -1098,22 +1091,64 @@ def _leftover_advice(proposal: CorrectionProposal, others: list[str]) -> str:
     )
 
 
-def _store_read_errors() -> tuple[type[BaseException], ...]:
-    """What a failed read of the stores raises.
+#: What a failed read of the stores raises: ``TrellisError`` from the registry
+#: or a store that maps its driver's errors (a ``StoreError``, including the
+#: ``StoreDriverError`` the Postgres stores raise for a psycopg error, #1364,
+#: or a ``ConfigError``), and ``sqlite3.Error`` from the default SQLite stores,
+#: which still raise it unmapped.
+_STORE_READ_ERRORS: tuple[type[BaseException], ...] = (TrellisError, sqlite3.Error)
 
-    ``TrellisError`` from a well-behaved backend or the registry (a
-    ``StoreError`` or ``ConfigError``), ``sqlite3.Error`` from the default
-    SQLite stores, which raise it unmapped, and ``psycopg.Error`` when the
-    optional Postgres driver is loaded (read from ``sys.modules``, never
-    imported, as :mod:`trellis.mutate.executor` does).
+
+def _successor_read_refusal(
+    exc: BaseException,
+    proposal_id: str,
+    verb: str,
+    *,
+    successor_id: str | None = None,
+) -> _RefusedError:
+    """The ``successor_read_failed`` refusal for a failed read before a verdict.
+
+    A typed error keeps the exit the CLI boundary gives it; a driver's error
+    is a store failure. Whether to re-run follows ``retryable`` when the error
+    carries it, else the exit: only a store failure clears by waiting, a
+    refused read needs its cause fixed first, and an untyped ``TrellisError``
+    is a bug.
     """
-    errors: tuple[type[BaseException], ...] = (TrellisError, sqlite3.Error)
-    driver = getattr(sys.modules.get("psycopg"), "Error", None)
-    return (*errors, driver) if driver is not None else errors
+    code = exit_code_for(exc) if isinstance(exc, TrellisError) else EXIT_STORE
+    retryable = getattr(exc, "retryable", None)
+    if retryable is False:
+        retry = f"Retrying will not help: fix the cause and re-run {verb}"
+    elif code == EXIT_STORE:
+        retry = f"Re-run {verb} once the store answers"
+    elif code == EXIT_INTERNAL:
+        retry = "That error is unexpected: file a bug naming its class"
+    else:
+        retry = f"The read was refused: fix the cause and re-run {verb}"
+    written = (
+        f"{successor_id} was written and the target stamped superseded by it, "
+        "but no verdict was recorded"
+        if successor_id is not None
+        else "nothing was written"
+    )
+    msg = (
+        f"cannot {verb} {proposal_id}: reading the successors an earlier "
+        f"apply may have written failed ({_describe_store_error(exc)}); "
+        f"{written} and the proposal stays pending. {retry}"
+    )
+    extra: dict[str, Any] = {"refusal": "successor_read_failed"}
+    if successor_id is not None:
+        extra["successor_id"] = successor_id
+    if isinstance(exc, StoreDriverError):
+        extra["error_class"] = exc.error_class
+        extra["retryable"] = exc.retryable
+    return _RefusedError(msg, code, **extra)
 
 
 def _describe_store_error(exc: BaseException) -> str:
-    """The error's class, plus its text where that cannot quote a DSN or a row."""
+    """The error's class, plus its text where that cannot quote a DSN or a row.
+
+    A ``StoreDriverError``'s message is type-only by construction.
+    """
     if isinstance(exc, (TrellisError, sqlite3.Error)):
         return f"{type(exc).__name__}: {exc}"
     return type(exc).__name__
