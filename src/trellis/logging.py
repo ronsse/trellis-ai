@@ -76,10 +76,12 @@ def _printed_children(
 
     The chain link follows the rule ``TracebackException.format`` prints by:
     ``__cause__`` when set, otherwise ``__context__`` unless
-    ``__suppress_context__``. An exception group's members follow, as far
-    as ``TracebackException`` built them (it stops at its width and depth
-    limits, and at an exception it has already seen, which is how a cycle
-    ends).
+    ``__suppress_context__``. An exception group's members follow, every
+    one ``TracebackException`` built. It builds every member at every
+    depth; only formatting truncates, at ``max_group_width`` and
+    ``max_group_depth``, so a member walked here may never print (which
+    costs nothing). It does stop at an exception it has already seen, which
+    is how a cycle ends.
     """
     children: list[tuple[traceback.TracebackException, BaseException]] = []
     if te.__cause__ is not None and exc.__cause__ is not None:
@@ -123,12 +125,23 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
     and context chain, and the members of any group in it) prints
     :data:`WITHHELD_MESSAGE` in place of its message and notes.
 
+    The tree is built the way the renderers build it, with
+    ``compact=True``: ``traceback.print_exception``, which both
+    ``format_exc_info`` and ``logging.Formatter.formatException`` call,
+    passes it. That is what makes the walk agree with what prints. With
+    ``compact=False`` the tree also builds a ``__context__`` subtree that
+    never prints when ``__cause__`` is set; built first, it marks a shared
+    ``StoreDriverError`` as already seen, the printed cause path then reads
+    ``None`` there, and the driver text prints unwithheld. A renderer that
+    builds its tree differently is not covered by this rule.
+
     Scoping: what prints *above* the ``StoreDriverError`` is kept, by design.
     That includes a raw driver error raised while handling one (it is the
     outer exception, not below it) and notes added to the
     ``StoreDriverError`` itself.
     """
-    top = traceback.TracebackException.from_exception(exc)
+    # ``compact=True`` as ``traceback.print_exception`` builds it; see above.
+    top = traceback.TracebackException.from_exception(exc, compact=True)
     first: StoreDriverError | None = None
     to_withhold: list[traceback.TracebackException] = []
     # Iterative, top first: a chain can be longer than the recursion limit.
@@ -212,6 +225,13 @@ class StoreDriverTextFilter(logging.Filter):
 
     Attach it to a *handler*: a logger's filters do not run for records that
     propagate to it from a child logger.
+
+    A rewritten record suits ``logging.Formatter``, which prints
+    ``exc_text``. Handed later to a structlog ``ProcessorFormatter``, it
+    loses its traceback: that formatter reads ``exc_info``, not ``exc_text``,
+    and finds the empty triple. No shipped path reaches one: the API's
+    ``ProcessorFormatter`` sits on the root handler, which this filter is
+    not attached to.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:

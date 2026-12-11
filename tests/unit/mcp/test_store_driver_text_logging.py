@@ -81,6 +81,9 @@ def test_the_http_transport_passes_the_filtered_log_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[dict[str, Any]] = []
+    # A non-default level, set where fastmcp reads it (``FASTMCP_LOG_LEVEL``
+    # populates this setting at import), so a hard-coded level cannot pass.
+    monkeypatch.setattr(fastmcp.settings, "log_level", "WARNING")
     monkeypatch.setattr(server_mod, "configure_stderr_logging", lambda: None)
     monkeypatch.setattr(server_mod, "resolve_transport", lambda: "http")
     monkeypatch.setattr(
@@ -103,5 +106,6 @@ def test_the_http_transport_passes_the_filtered_log_config(
     [kwargs] = calls
     assert kwargs["transport"] == "http"
     assert kwargs["uvicorn_config"]["log_config"] == uvicorn_log_config()
-    # fastmcp sets this only when neither key is given; kept as it was.
-    assert kwargs["uvicorn_config"]["log_level"] == fastmcp.settings.log_level.lower()
+    # fastmcp sets this from its setting only when neither key is given;
+    # passed through, so uvicorn's level stays the one fastmcp would set.
+    assert kwargs["uvicorn_config"]["log_level"] == "warning"

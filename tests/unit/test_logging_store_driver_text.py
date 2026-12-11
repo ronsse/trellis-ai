@@ -492,6 +492,78 @@ def test_a_raw_driver_error_raised_above_one_keeps_its_text() -> None:
     _assert_no_driver_text(out)
 
 
+def _translated_after_a_retry() -> ConnectionError:
+    """One ``StoreDriverError`` reached by a printed and an unprinted path.
+
+    A retry wrapper gives up with ``TimeoutError from s``; while handling it,
+    a translation layer raises ``ConnectionError from domain``, where
+    ``domain.__cause__`` is the same ``s``. The traceback prints
+    ``ConnectionError <- domain <- s <- driver error`` and never the
+    ``TimeoutError`` context, because ``__cause__`` is set. Built with
+    ``compact=False``, ``TracebackException`` also builds that unprinted
+    context first and marks ``s`` seen there, so the printed path reads no
+    ``StoreDriverError`` and the driver text prints.
+    """
+    saved = _caught_store_driver_error()
+    try:
+        try:
+            raise TimeoutError(_WRAPPER_MESSAGE) from saved  # noqa: TRY301
+        except TimeoutError:
+            domain = LookupError(_ORDINARY_MESSAGE)
+            domain.__cause__ = saved
+            msg = "request failed"
+            raise ConnectionError(msg) from domain
+    except ConnectionError as exc:
+        return exc
+
+
+@pytest.mark.parametrize("configure", _ALL_CHAINS)
+def test_a_store_driver_error_also_reached_through_an_unprinted_context(
+    capsys: pytest.CaptureFixture[str],
+    configure: Callable[[], None],
+) -> None:
+    """The walk builds the tree with ``compact=True``, as the renderers do."""
+    exc = _translated_after_a_retry()
+    # The case only means something while the stdlib really prints the text.
+    assert _PASSWORD in "".join(traceback.format_exception(exc))
+    configure()
+    structlog.get_logger("t").error("request_failed", exc_info=exc)
+    out = capsys.readouterr().err
+
+    assert "request failed" in out
+    assert _ORDINARY_MESSAGE in out
+    assert "trellis.errors.StoreDriverError" in out
+    assert WITHHELD_MESSAGE in out
+    _assert_no_driver_text(out)
+
+
+def test_the_filter_withholds_through_an_unprinted_context_too() -> None:
+    exc = _translated_after_a_retry()
+    record = _record(exc)
+    assert StoreDriverTextFilter().filter(record) is True
+    assert record.exc_info == (None, None, None)
+    out = logging.Formatter().format(record)
+    assert "trellis.errors.StoreDriverError" in out
+    assert WITHHELD_MESSAGE in out
+    _assert_no_driver_text(out)
+
+
+def test_error_class_and_retryable_come_from_the_outermost_one() -> None:
+    """Two chained ``StoreDriverError``\\ s: the event names the outer one."""
+    inner = _caught_store_driver_error()
+    assert (inner.error_class, inner.retryable) == ("OperationalError", True)
+    try:
+        msg = "Graph store upsert failed: Outer"
+        raise StoreDriverError(  # noqa: TRY301
+            msg, store="graph", error_class="OuterClass", retryable=False
+        ) from inner
+    except StoreDriverError as exc:
+        event = withhold_store_driver_text(None, "error", {"exc_info": exc})
+    assert event["error_class"] == "OuterClass"
+    assert event["retryable"] is False
+    _assert_no_driver_text(event["exception"])
+
+
 def test_a_missing_message_attribute_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
