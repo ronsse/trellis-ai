@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from typing import Any
 
 
@@ -274,8 +275,16 @@ class DocumentStore(ABC):
         """
 
     @abstractmethod
-    def get_by_hash(self, content_hash: str) -> dict[str, Any] | None:
-        """Get a document by its content hash (for deduplication)."""
+    def get_by_hash(
+        self, content_hash: str, *, exclude_ids: Collection[str] = ()
+    ) -> dict[str, Any] | None:
+        """Get a document by its content hash (for deduplication).
+
+        Rows whose ``doc_id`` is in ``exclude_ids`` are skipped, so a caller
+        that has already judged some holders of the text can ask whether any
+        other row holds it. Which of several matching rows is returned is
+        unspecified.
+        """
 
     @abstractmethod
     def close(self) -> None:

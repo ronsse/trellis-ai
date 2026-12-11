@@ -474,6 +474,18 @@ class DocumentStoreContractTests:
     def test_get_by_hash_returns_none_for_missing(self, store: DocumentStore) -> None:
         assert store.get_by_hash("nonexistent_hash") is None
 
+    def test_get_by_hash_skips_excluded_ids(self, store: DocumentStore) -> None:
+        """``exclude_ids`` skips the named holders and finds any other one."""
+        store.put("d1", "shared content")
+        store.put("d2", "shared content")
+        chash = store.get("d1")["content_hash"]  # type: ignore[index]
+        found = store.get_by_hash(chash, exclude_ids=["d1"])
+        assert found is not None
+        assert found["doc_id"] == "d2"
+        assert store.get_by_hash(chash, exclude_ids=["d1", "d2"]) is None
+        assert store.get_by_hash(chash, exclude_ids=["d-other"]) is not None
+        assert store.get_by_hash(chash, exclude_ids=[]) is not None
+
     def test_get_by_hash_after_overwrite_uses_new_content(
         self, store: DocumentStore
     ) -> None:

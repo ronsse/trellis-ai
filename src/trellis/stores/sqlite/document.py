@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Collection
 from typing import Any
 
 import structlog
@@ -595,10 +596,14 @@ class SQLiteDocumentStore(SQLiteStoreBase, DocumentStore):
     # Hash lookup
     # ------------------------------------------------------------------
 
-    def get_by_hash(self, content_hash: str) -> dict[str, Any] | None:
-        cursor = self._conn.execute(
-            "SELECT * FROM documents WHERE content_hash = ?", (content_hash,)
-        )
+    def get_by_hash(
+        self, content_hash: str, *, exclude_ids: Collection[str] = ()
+    ) -> dict[str, Any] | None:
+        excluded = list(dict.fromkeys(exclude_ids))
+        sql = "SELECT * FROM documents WHERE content_hash = ?"
+        if excluded:
+            sql += f" AND doc_id NOT IN ({', '.join('?' * len(excluded))})"
+        cursor = self._conn.execute(sql, (content_hash, *excluded))
         row = cursor.fetchone()
         if row is None:
             return None
