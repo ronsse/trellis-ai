@@ -50,6 +50,7 @@ class Operation(StrEnum):
     REDACTION_APPLY = "redaction.apply"
     RETENTION_PRUNE = "retention.prune"
     RETENTION_RESTORE = "retention.restore"
+    RETENTION_ARCHIVE = "retention.archive"
 
     # Admin — each routed only through its own admin-scope executor, never
     # through ``create_curate_handlers``. SCHEDULE_UPDATE and
@@ -228,7 +229,8 @@ class CommandBatch(VersionedModel):
 #: value only ever looks up a node that must already exist, and a failed
 #: lookup refuses cleanly either way (``redaction.apply``'s ``target_id``
 #: -- leaving it out also keeps governed redaction able to purge a row an
-#: id-minting bug stored before this check existed); or the value is free
+#: id-minting bug stored before this check existed, and ``retention.archive``'s
+#: ``doc_id`` is left out for the same two reasons); or the value is free
 #: text/classification, not an identifier (``alias.upsert``'s
 #: ``source_system``, every ``reason``/``name``/``description``). A few
 #: lookup keys are left out because they are name-derived, not an
@@ -418,6 +420,10 @@ class OperationRegistry:
         # ``RETENTION_PRUNED`` payload), and a criteria-driven undo would
         # re-derive the same population that was wrong the first time.
         self._schemas[Operation.RETENTION_RESTORE] = {"item_ids", "reason"}
+        # Archive names one document, like ``redaction.apply`` names one
+        # target: the operator knows which row to withdraw, so there is no
+        # predicate to resolve.
+        self._schemas[Operation.RETENTION_ARCHIVE] = {"doc_id", "reason"}
         # Both schedule admin operations push their own field allowlist in
         # the handler (``ScheduleUpdateHandler`` / ``JobRunRequestHandler``):
         # every field but ``target_id`` is optional on an update, and a

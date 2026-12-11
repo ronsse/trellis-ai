@@ -55,6 +55,7 @@ FACADE_SURFACE: dict[str, str] = {
     "RedactionApplyHandler": "trellis.mutate.handlers.redaction",
     "RedactionTombstoneError": "trellis.core.document_write",
     "RetentionPruneHandler": "trellis.mutate.handlers.retention_handlers",
+    "RetentionArchiveHandler": "trellis.mutate.handlers.retention_handlers",
     "RetentionRestoreHandler": "trellis.mutate.handlers.retention_handlers",
     "SettingsUpdateHandler": "trellis.mutate.handlers.settings",
     "StampOutcome": "trellis.mutate.handlers.precedent",
@@ -130,7 +131,7 @@ def test_every_facade_name_is_in_all() -> None:
 
 
 def test_facade_surface_has_the_expected_size() -> None:
-    # 93 = 87 top-level definitions of the pre-split module (``logger`` stays
-    # private to each submodule, ``ApiKeyUpdateHandler`` joined later) + 6
-    # re-exported imports.
-    assert len(FACADE_SURFACE) == 93
+    # 94 = 87 top-level definitions of the pre-split module (``logger`` stays
+    # private to each submodule; ``ApiKeyUpdateHandler`` and
+    # ``RetentionArchiveHandler`` joined later) + 6 re-exported imports.
+    assert len(FACADE_SURFACE) == 94

@@ -197,6 +197,10 @@ DESTRUCTIVE_OPERATIONS: frozenset[Operation] = frozenset(
         Operation.LABEL_REMOVE,
         Operation.REDACTION_APPLY,
         Operation.RETENTION_PRUNE,
+        # retention.archive overwrites one document's lifecycle stamp in
+        # place, and clears the superseded stamp of every document that named
+        # it as successor; neither row keeps the stamp it replaced.
+        Operation.RETENTION_ARCHIVE,
         # schedule.update overwrites a flat ``DegradableJsonStore`` row in
         # place (no SCD-2 history, unlike ``entity.update``) — the same
         # "a later read cannot recover it" rationale as ``alias.upsert``.
