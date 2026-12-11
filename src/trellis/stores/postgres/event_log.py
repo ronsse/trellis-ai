@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import structlog
 
 from trellis.core.text_safety import scrub_jsonb_unsafe
-from trellis.errors import StoreError
 from trellis.stores.base.event_log import (
     KNOWN_EVENT_TYPE_VALUES,
     Event,
@@ -22,11 +20,6 @@ from trellis.stores.base.event_log import (
 )
 from trellis.stores.base.trace import as_utc
 from trellis.stores.postgres.base import PostgresStoreBase
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-    import psycopg
 
 logger = structlog.get_logger(__name__)
 
@@ -95,7 +88,16 @@ def _bound_instant(moment: datetime) -> datetime:
 
 
 class PostgresEventLog(PostgresStoreBase, EventLog):
-    """Postgres-backed append-only event log using psycopg v3 (sync)."""
+    """Postgres-backed append-only event log using psycopg v3 (sync).
+
+    Every read and write takes its connection through
+    :meth:`~trellis.stores.postgres.base.PostgresStoreBase._mapped_conn`, so a
+    psycopg error is raised as a type-only ``StoreDriverError``. The executor
+    catches ``StoreError`` around its idempotency read and its audit append,
+    and a ``psycopg.Error`` is outside that catch.
+    """
+
+    STORE_NAME = "event_log"
 
     # ------------------------------------------------------------------
     # Schema
@@ -106,27 +108,6 @@ class PostgresEventLog(PostgresStoreBase, EventLog):
             cur.execute(_CREATE_TABLE)
             for idx_sql in _CREATE_INDEXES:
                 cur.execute(idx_sql)
-
-    @contextmanager
-    def _mapped_conn(self, operation: str) -> Iterator[psycopg.Connection]:
-        """Yield a :meth:`_conn` connection; raise a psycopg error as ``StoreError``.
-
-        The executor catches ``StoreError`` around its idempotency read and
-        its audit append, and a ``psycopg.Error`` is outside that catch. The
-        ``try`` sits outside ``_conn`` so that failing to get a connection
-        (a ``PoolTimeout``) and a failed commit are raised the same way as a
-        failed statement. The message names the operation and the error's
-        type, not the server's text, which can carry query text and values;
-        the psycopg error stays on ``__cause__``.
-        """
-        import psycopg  # noqa: PLC0415
-
-        try:
-            with self._conn() as conn:
-                yield conn
-        except psycopg.Error as exc:
-            msg = f"Event log {operation} failed: {type(exc).__name__}"
-            raise StoreError(msg, store="event_log") from exc
 
     # ------------------------------------------------------------------
     # Append

@@ -240,6 +240,71 @@ class TestTheBoundaryCoversTheWholeTypedFamily:
         assert payload["store"] == "document"
 
 
+class TestAStoreThatCannotOpen:
+    """A Postgres store whose construction fails reaches the boundary typed.
+
+    The registry builds a store on first use, so a database that is down
+    fails inside whatever command touched it first. Opening the pool raised
+    a raw ``PoolTimeout``, which left the CLI as a traceback with exit 1;
+    it is a ``StoreDriverError`` now (#1364).
+    """
+
+    @pytest.fixture
+    def event_log_cannot_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("psycopg")
+        psycopg_pool = pytest.importorskip("psycopg_pool")
+        from tests.armed_pg_pool import (
+            FAKE_DSN,
+            FailingConnectionPool,
+            driver_error,
+            patch_connection_pool,
+        )
+        from trellis.stores.postgres.event_log import PostgresEventLog
+        from trellis.stores.registry import StoreRegistry
+
+        stores = tmp_path / "stores"
+        stores.mkdir()
+        registry = StoreRegistry(stores_dir=stores)
+        patch_connection_pool(
+            monkeypatch,
+            PostgresEventLog,
+            FailingConnectionPool.arm("wait", driver_error(psycopg_pool.PoolTimeout)),
+        )
+        real_instantiate = registry._instantiate
+
+        def instantiate(store_type: str, **kwargs: object) -> object:
+            if store_type == "event_log":
+                return PostgresEventLog(FAKE_DSN)
+            return real_instantiate(store_type, **kwargs)
+
+        monkeypatch.setattr(registry, "_instantiate", instantiate)
+        monkeypatch.setattr("trellis_cli.curate._get_registry", lambda: registry)
+
+    @pytest.mark.usefixtures("event_log_cannot_open")
+    def test_curate_feedback_exits_store_in_both_formats(self) -> None:
+        from tests.armed_pg_pool import LEAKS
+
+        argv = ["curate", "feedback", "trace_1", "0.9"]
+        text = runner.invoke(app, argv)
+        js = runner.invoke(app, [*argv, "--format", "json"])
+
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        for result in (text, js):
+            assert isinstance(result.exception, SystemExit), result.exception
+            assert "Traceback" not in result.output
+            for leak in LEAKS:
+                assert leak not in result.output
+        payload = json.loads(js.stdout)
+        assert payload["error_type"] == "StoreDriverError"
+        assert payload["store"] == "event_log"
+        assert payload["error_class"] == "PoolTimeout"
+        assert payload["retryable"] is True
+        assert payload["message"] == "Event log open failed: PoolTimeout"
+        assert "Event log open failed: PoolTimeout" in plain(text.output)
+
+
 class TestEveryMachineFormatGetsTheEnvelope:
     """``jsonl`` is in ``MACHINE_FORMATS`` and nothing exercised it.
 
