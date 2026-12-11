@@ -7,7 +7,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import types
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -1123,47 +1122,203 @@ class TestARejectAfterAStartedApply:
         # ``show`` reads only the event log, so the broken read does not matter.
         assert _status(pid) == "pending"
 
-    def test_a_loaded_driver_error_is_a_refusal_without_its_text(
-        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("driver_class", "retryable", "advice"),
+        [
+            ("OperationalError", True, "Re-run reject once the store answers"),
+            (
+                "UndefinedTable",
+                False,
+                "Retrying will not help: fix the cause and re-run reject",
+            ),
+        ],
+    )
+    def test_a_postgres_driver_error_is_a_refusal_without_its_text(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        driver_class: str,
+        retryable: bool,
+        advice: str,
     ) -> None:
-        """A ``psycopg.Error`` is refused like the others, naming only its class.
+        """The Postgres store's ``StoreDriverError`` feeds the refusal (#1364).
 
-        A stand-in module takes the driver's place in ``sys.modules``; its
-        error carries an obviously fake DSN that must not reach the output.
+        The driver's message quotes an obviously fake DSN; only its class
+        reaches the output, with whether retrying can help.
         """
-        fake_driver = types.ModuleType("psycopg")
-
-        class Error(Exception):
-            pass
-
-        class OperationalError(Error):
-            pass
-
-        fake_driver.Error = Error  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "psycopg", fake_driver)
-        # Built at runtime so the source holds no URI with credentials.
-        scheme = "postgresql"
-        fake_dsn = f"{scheme}://fake-user:not-a-real-pw@db.invalid"
         pid = _propose(registry)
         proposal = corrections_mod._require_proposal(registry, pid)
         corrections_mod._record_apply_started(registry, proposal, "doc-first")
         docs = registry.knowledge.document_store
         docs.put("doc-first", X_TEXT, {})
+        monkeypatch.setattr(docs, "get", _failing_pg_read(driver_class, "get"))
 
-        def boom(doc_id: str) -> Any:
-            msg = f"connection to {fake_dsn} failed"
-            raise OperationalError(msg)
-
-        monkeypatch.setattr(docs, "get", boom)
         text, js = _both("reject", pid, "--reason", "wrong")
+
         assert text.exit_code == js.exit_code == EXIT_STORE
+        for result in (text, js):
+            assert isinstance(result.exception, SystemExit), result.exception
         body = json.loads(js.output)
         assert body["refusal"] == "successor_read_failed"
-        for output in (js.output, plain(text.output)):
-            assert "OperationalError" in output
-            assert "not-a-real-pw" not in output
-            assert "db.invalid" not in output
+        assert body["error_class"] == driver_class
+        assert body["retryable"] is retryable
+        for output in (body["message"], plain(text.output)):
+            assert f"Document store get failed: {driver_class}" in output
+            assert advice in output
+        _assert_no_driver_text(js.output, text.output)
         assert _status(pid) == "pending"
+
+
+class TestAKnowledgeStoreThatCannotOpen:
+    """The document store fails as the registry builds it, on first use.
+
+    On #1362 the refusal caught the raw ``PoolTimeout``; once construction
+    raised it unwrapped, ``reject`` exited 1 with a traceback. It is a
+    ``StoreDriverError`` now and the refusal keeps its keys (#1364).
+    """
+
+    #: The keys the refusal carried on #1362, when it caught the raw error.
+    KEYS_BEFORE = frozenset({"status", "message", "refusal"})
+
+    @pytest.mark.parametrize("stage", ["open", "wait", "schema"])
+    def test_reject_refuses_with_exit_store_in_both_formats(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-first")
+        _document_store_cannot_open(registry, monkeypatch, stage)
+
+        text, js = _both("reject", pid, "--reason", "wrong")
+
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        for result in (text, js):
+            assert isinstance(result.exception, SystemExit), result.exception
+        body = json.loads(js.output)
+        assert set(body) == self.KEYS_BEFORE | {"error_class", "retryable"}
+        assert body["status"] == "error"
+        assert body["refusal"] == "successor_read_failed"
+        assert body["error_class"] == "PoolTimeout"
+        assert body["retryable"] is True
+        for output in (body["message"], plain(text.output)):
+            assert f"cannot reject {pid}" in output
+            assert "Document store open failed: PoolTimeout" in output
+            assert "nothing was written" in output
+            assert "Re-run reject once the store answers" in output
+        _assert_no_driver_text(js.output, text.output)
+        assert _status(pid) == "pending"
+
+
+def _document_store_cannot_open(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Make the registry's next document store a Postgres one that cannot open.
+
+    The store is built for real, over a stand-in ``ConnectionPool`` that
+    raises a ``PoolTimeout`` quoting a fake DSN at ``stage``.
+    """
+    pytest.importorskip("psycopg")
+    psycopg_pool = pytest.importorskip("psycopg_pool")
+    from tests.armed_pg_pool import (
+        FAKE_DSN,
+        FailingConnectionPool,
+        driver_error,
+        patch_connection_pool,
+    )
+    from trellis.stores.postgres.document import PostgresDocumentStore
+
+    patch_connection_pool(
+        monkeypatch,
+        PostgresDocumentStore,
+        FailingConnectionPool.arm(stage, driver_error(psycopg_pool.PoolTimeout)),
+    )
+    real_instantiate = registry._instantiate
+
+    def instantiate(store_type: str, **kwargs: Any) -> Any:
+        if store_type == "document":
+            return PostgresDocumentStore(FAKE_DSN)
+        return real_instantiate(store_type, **kwargs)
+
+    monkeypatch.setattr(registry, "_instantiate", instantiate)
+    monkeypatch.delitem(registry._cache, "document")
+
+
+def _failing_pg_read(driver_class: str, method: str) -> Any:
+    """A Postgres store's ``method`` that raises ``driver_class`` with a fake DSN.
+
+    A real store over a stand-in pool, so the error is the one the store
+    raises: the ``StoreDriverError`` it wraps the driver's error in.
+    """
+    psycopg = pytest.importorskip("psycopg")
+    pytest.importorskip("psycopg_pool")
+    from tests.armed_pg_pool import ArmedPool, driver_error
+    from trellis.stores.postgres.document import PostgresDocumentStore
+    from trellis.stores.postgres.event_log import PostgresEventLog
+
+    cls = getattr(psycopg, driver_class, None) or getattr(psycopg.errors, driver_class)
+    pool = ArmedPool()
+    store_cls = PostgresEventLog if method == "get_events" else PostgresDocumentStore
+    store = store_cls("postgresql://unused", pool=pool)
+    pool.error = driver_error(cls)
+    return getattr(store, method)
+
+
+def _assert_no_driver_text(*outputs: str) -> None:
+    from tests.armed_pg_pool import LEAKS
+
+    for output in outputs:
+        assert "Traceback" not in output
+        for leak in LEAKS:
+            assert leak not in output
+
+
+class TestAStoreDriverErrorAtTheBoundary:
+    """``list`` and ``show`` raise it to the CLI boundary: exit 5, no driver text."""
+
+    @pytest.mark.parametrize("argv", [("list",), ("show", "corr-any")])
+    def test_exit_store_in_both_formats(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        argv: tuple[str, ...],
+    ) -> None:
+        log = registry.operational.event_log
+        monkeypatch.setattr(
+            log, "get_events", _failing_pg_read("OperationalError", "get_events")
+        )
+
+        text, js = _both(*argv)
+
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        for result in (text, js):
+            assert isinstance(result.exception, SystemExit), result.exception
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["error_code"] == "STORE_ERROR"
+        assert body["error_type"] == "StoreDriverError"
+        assert body["store"] == "event_log"
+        assert body["error_class"] == "OperationalError"
+        assert body["retryable"] is True
+        assert body["message"] == "Event log get_events failed: OperationalError"
+        out = plain(text.output)
+        assert "Event log get_events failed: OperationalError" in out
+        assert "retrying may help" in out
+        _assert_no_driver_text(js.output, text.output)
+
+    def test_text_says_when_retrying_will_not_help(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log = registry.operational.event_log
+        monkeypatch.setattr(
+            log, "get_events", _failing_pg_read("DataError", "get_events")
+        )
+
+        text, js = _both("list")
+
+        assert text.exit_code == js.exit_code == EXIT_STORE
+        assert json.loads(js.output)["retryable"] is False
+        assert "retrying will not help" in plain(text.output)
+        _assert_no_driver_text(js.output, text.output)
 
 
 def _write_without_stamping(
@@ -1500,6 +1655,155 @@ class TestAnApplyAfterAnInterruptedOne:
         output = plain(result.output)
         assert f"Applied {pid}: doc-s2 supersedes {TARGET}." in output
         assert "Warning: earlier applies also left doc-s1" in output
+
+    def test_the_warning_skips_an_archived_edited_leftover(
+        self, registry: StoreRegistry
+    ) -> None:
+        """An archived successor that is not own is neither reused nor named."""
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        corrections_mod._record_apply_started(registry, proposal, "doc-s1")
+        docs.put("doc-s1", X_TEXT + " (edited)", {LIFECYCLE_KEY: archived})
+        corrections_mod._record_apply_started(registry, proposal, "doc-s2")
+        docs.put("doc-s2", X_TEXT, {})
+
+        text, js = _both("apply", pid)
+
+        assert text.exit_code == EXIT_OK, text.output
+        assert f"Applied {pid}: doc-s2 supersedes {TARGET}." in plain(text.output)
+        assert "Warning" not in plain(text.output)
+        # The JSON run is a no-op re-run of the applied proposal.
+        assert js.exit_code == EXIT_IDEMPOTENCY
+        (event,) = _applied_events(registry)
+        assert event.payload["successor_id"] == "doc-s2"
+        assert declared_successor(docs.get(TARGET)["metadata"]) == "doc-s2"
+
+    @pytest.mark.parametrize("output_format", ["text", "json"])
+    def test_a_driver_error_reading_successors_before_the_verdict_refuses(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        output_format: str,
+    ) -> None:
+        """The read just before the verdict refuses; a re-run finishes (#1364).
+
+        It exited 1 with a traceback. The refusal names the successor
+        apply wrote; the proposal stays pending, and re-running apply
+        reuses that successor and records the verdict.
+        """
+        pid = _propose(registry)
+        docs = registry.knowledge.document_store
+        real_get = docs.get
+        failing = _failing_pg_read("OperationalError", "get")
+
+        def get_after_the_stamp(doc_id: str) -> Any:
+            # Fails a read of the successor once the target names it, which
+            # is the read ``_record_applied`` makes before the verdict.
+            target = real_get(TARGET)
+            if (
+                doc_id != TARGET
+                and target is not None
+                and declared_successor(target["metadata"]) == doc_id
+            ):
+                return failing(doc_id)
+            return real_get(doc_id)
+
+        monkeypatch.setattr(docs, "get", get_after_the_stamp)
+        result = _run("apply", pid, "--format", output_format)
+
+        assert result.exit_code == EXIT_STORE, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        _assert_no_driver_text(result.output)
+        successor = declared_successor(real_get(TARGET)["metadata"])
+        assert successor is not None
+        if output_format == "json":
+            body = json.loads(result.output)
+            assert body["refusal"] == "successor_read_failed"
+            assert body["successor_id"] == successor
+            assert body["error_class"] == "OperationalError"
+            assert body["retryable"] is True
+            message = body["message"]
+        else:
+            message = plain(result.output)
+        assert f"cannot apply {pid}" in message
+        assert f"{successor} was written" in message
+        assert "no verdict was recorded" in message
+        assert "Re-run apply once the store answers" in message
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+
+        monkeypatch.setattr(docs, "get", real_get)
+        rerun = _run("apply", pid, "--format", "json")
+        assert rerun.exit_code == EXIT_OK, rerun.output
+        assert json.loads(rerun.output)["successor_id"] == successor
+        assert _status(pid) == "applied"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(sqlite3.OperationalError("database is locked"), id="sqlite"),
+            pytest.param(
+                StoreError("store unavailable", store="document"), id="store-error"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("output_format", ["text", "json"])
+    def test_a_non_driver_error_before_the_verdict_refuses_too(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception,
+        output_format: str,
+    ) -> None:
+        """A raw ``sqlite3`` error or a plain ``StoreError`` refuses too.
+
+        Not only a ``StoreDriverError``: the default SQLite store still
+        raises its driver's error unmapped, and the refusal must catch it.
+        """
+        pid = _propose(registry)
+        docs = registry.knowledge.document_store
+        real_get = docs.get
+
+        def get_after_the_stamp(doc_id: str) -> Any:
+            target = real_get(TARGET)
+            if (
+                doc_id != TARGET
+                and target is not None
+                and declared_successor(target["metadata"]) == doc_id
+            ):
+                raise error
+            return real_get(doc_id)
+
+        monkeypatch.setattr(docs, "get", get_after_the_stamp)
+        result = _run("apply", pid, "--format", output_format)
+
+        assert result.exit_code == EXIT_STORE, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        successor = declared_successor(real_get(TARGET)["metadata"])
+        if output_format == "json":
+            body = json.loads(result.output)
+            assert body["refusal"] == "successor_read_failed"
+            assert body["successor_id"] == successor
+            assert "error_class" not in body
+            message = body["message"]
+        else:
+            message = plain(result.output)
+        assert (
+            f"cannot apply {pid}: reading this proposal's successors before "
+            "recording the verdict failed"
+        ) in message
+        assert f"{type(error).__name__}: {error}" in message
+        assert f"{successor} was written" in message
+        assert "no verdict was recorded" in message
+        assert (
+            "Re-run apply once the store answers; it resumes with "
+            f"{successor} and records the verdict"
+        ) in message
+        assert "an earlier apply may have written" not in message
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
 
     def test_a_relabelled_target_names_the_label_mismatch_after_the_check(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch

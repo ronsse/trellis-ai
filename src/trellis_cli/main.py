@@ -91,7 +91,8 @@ MACHINE_FORMATS = ("json", "jsonl")
 #: Optional attributes copied into the JSON envelope when the exception
 #: carries them. Read off the exception rather than kept as a per-class
 #: roster: ``ConfigError`` has ``setting``, the ``StoreWriteRefusedError``
-#: family has ``path`` / ``recovery``, ``StoreError`` has ``store``, and a
+#: family has ``path`` / ``recovery``, ``StoreError`` has ``store``,
+#: ``StoreDriverError`` has ``error_class`` / ``retryable`` (#1364), and a
 #: subclass added later that carries one of these names is picked up
 #: without an edit here — rosters of this shape are what rot (#443).
 #:
@@ -100,7 +101,15 @@ MACHINE_FORMATS = ("json", "jsonl")
 #: so they go through the same #206 guard as the message. Sanitizing the
 #: message and shipping the identical text in a sibling key of the same
 #: envelope is a defeated guard, not a guard.
-_CONTEXT_ATTRS = ("setting", "path", "recovery", "store", "policy_id")
+_CONTEXT_ATTRS = (
+    "setting",
+    "path",
+    "recovery",
+    "store",
+    "policy_id",
+    "error_class",
+    "retryable",
+)
 
 
 def _raw_subcommand_args(ctx: Any) -> list[str]:
@@ -183,10 +192,21 @@ def _render_boundary_failure(exc: TrellisError, output_format: str) -> None:
         emit_json(sanitized_error_payload(exc, **_error_context(exc)))
     else:
         console.print(
-            f"[bold red]{escape(exc.code)}[/bold red] — {escape(exc.message)}",
+            f"[bold red]{escape(exc.code)}[/bold red] — {escape(exc.message)}"
+            f"{escape(_retry_hint(exc))}",
             soft_wrap=True,
         )
     raise typer.Exit(code=exit_code_for(exc))
+
+
+def _retry_hint(exc: TrellisError) -> str:
+    """Whether retrying can help, for an error that says so; else ``""``."""
+    retryable = getattr(exc, "retryable", None)
+    if retryable is True:
+        return " (retrying may help once the store answers)"
+    if retryable is False:
+        return " (retrying will not help: fix the cause first)"
+    return ""
 
 
 def _render_pack_assembly_failure(exc: PackAssemblyError, output_format: str) -> None:

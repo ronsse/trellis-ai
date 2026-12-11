@@ -68,7 +68,13 @@ _OR_TSQUERY = "replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsqu
 
 
 class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
-    """Postgres-backed document store with tsvector full-text search."""
+    """Postgres-backed document store with tsvector full-text search.
+
+    Every read and write raises a psycopg error as a type-only
+    ``StoreDriverError`` (:meth:`~PostgresStoreBase._mapped_conn`).
+    """
+
+    STORE_NAME = "document"
 
     # ------------------------------------------------------------------
     # Schema
@@ -142,7 +148,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
         # `preserve_updated_at` is bound, not spliced: an f-string here would
         # couple the generated SQL to this block's indentation. Mirrors the
         # SQLite backend so both honour the same contract test.
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("put") as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO documents
@@ -169,7 +175,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
         return doc_id
 
     def get(self, doc_id: str) -> dict[str, Any] | None:
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("get") as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT doc_id, content, content_hash, metadata,
@@ -184,7 +190,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
         return self._row_to_dict(row)
 
     def delete(self, doc_id: str) -> bool:
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("delete") as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM documents WHERE doc_id = %s", (doc_id,))
             deleted = bool(cur.rowcount > 0)
         if deleted:
@@ -233,7 +239,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
         # The first %s in the SELECT is the ranking query param
         all_params: list[Any] = [query, *params]
 
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("search") as conn, conn.cursor() as cur:
             cur.execute(sql, all_params)
             rows = cur.fetchall()
 
@@ -392,7 +398,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
                 clause = " AND ".join(conditions)
                 where = f"{where} AND {clause}" if where else f" WHERE {clause}"
                 params = [*params, *filter_params]
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("list_documents") as conn, conn.cursor() as cur:
             # ``doc_id`` breaks a ``created_at`` tie, so an OFFSET-paged scan
             # neither repeats nor skips rows that share a timestamp.
             cur.execute(
@@ -407,7 +413,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
 
     def count(self, *, include_chunks: bool = True) -> int:
         where, params = chunk_exclusion_clause("%s", include_chunks=include_chunks)
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("count") as conn, conn.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM documents{where}", params)
             row = cur.fetchone()
         assert row is not None
@@ -421,7 +427,7 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
         self, content_hash: str, *, exclude_ids: Collection[str] = ()
     ) -> dict[str, Any] | None:
         excluded = list(dict.fromkeys(exclude_ids))
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("get_by_hash") as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT doc_id, content, content_hash, metadata,

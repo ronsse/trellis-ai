@@ -36,7 +36,13 @@ _CREATE_INDEXES = [
 
 
 class PostgresTraceStore(PostgresStoreBase, TraceStore):
-    """Postgres-backed immutable trace store using psycopg v3 (sync)."""
+    """Postgres-backed immutable trace store using psycopg v3 (sync).
+
+    Every read and write raises a psycopg error as a type-only
+    ``StoreDriverError`` (:meth:`~PostgresStoreBase._mapped_conn`).
+    """
+
+    STORE_NAME = "trace"
 
     # ------------------------------------------------------------------
     # Schema
@@ -60,32 +66,35 @@ class PostgresTraceStore(PostgresStoreBase, TraceStore):
         agent_id = trace.context.agent_id if trace.context else None
         outcome_status = trace.outcome.status.value if trace.outcome else None
 
-        try:
-            with self._conn() as conn, conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO traces
-                        (trace_id, source, intent, domain, agent_id,
-                         outcome_status, trace_json, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        trace.trace_id,
-                        trace.source.value,
-                        trace.intent,
-                        domain,
-                        agent_id,
-                        outcome_status,
-                        trace.model_dump_json(),
-                        # A naive datetime would be bound as ``timestamp`` and
-                        # read in the session's time zone; the other stores
-                        # and the embed worker read it as UTC.
-                        as_utc(trace.created_at),
-                    ),
-                )
-        except psycopg.errors.UniqueViolation as exc:
-            msg = f"Trace {trace.trace_id} already exists"
-            raise StoreError(msg) from exc
+        # The duplicate is caught inside the mapped connection, so it is
+        # raised as the "already exists" StoreError rather than wrapped.
+        with self._mapped_conn("append") as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO traces
+                            (trace_id, source, intent, domain, agent_id,
+                             outcome_status, trace_json, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            trace.trace_id,
+                            trace.source.value,
+                            trace.intent,
+                            domain,
+                            agent_id,
+                            outcome_status,
+                            trace.model_dump_json(),
+                            # A naive datetime would be bound as ``timestamp`` and
+                            # read in the session's time zone; the other stores
+                            # and the embed worker read it as UTC.
+                            as_utc(trace.created_at),
+                        ),
+                    )
+            except psycopg.errors.UniqueViolation as exc:
+                msg = f"Trace {trace.trace_id} already exists"
+                raise StoreError(msg) from exc
 
         logger.debug("trace_appended", trace_id=trace.trace_id)
         return trace.trace_id
@@ -95,7 +104,7 @@ class PostgresTraceStore(PostgresStoreBase, TraceStore):
     # ------------------------------------------------------------------
 
     def get(self, trace_id: str) -> Trace | None:
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("get") as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT trace_json FROM traces WHERE trace_id = %s",
                 (trace_id,),
@@ -149,7 +158,7 @@ class PostgresTraceStore(PostgresStoreBase, TraceStore):
         params.append(limit)
 
         sql = f"SELECT trace_json FROM traces {where} ORDER BY created_at DESC LIMIT %s"
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("query") as conn, conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
 
@@ -181,14 +190,14 @@ class PostgresTraceStore(PostgresStoreBase, TraceStore):
         if conditions:
             where = "WHERE " + " AND ".join(conditions)
 
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("count") as conn, conn.cursor() as cur:
             cur.execute(f"SELECT COUNT(*) FROM traces {where}", params)
             row = cur.fetchone()
         assert row is not None
         return int(row[0])
 
     def count_by_domain(self) -> dict[str, int]:
-        with self._conn() as conn, conn.cursor() as cur:
+        with self._mapped_conn("count_by_domain") as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT domain, COUNT(*) FROM traces"
                 " WHERE domain IS NOT NULL GROUP BY domain"

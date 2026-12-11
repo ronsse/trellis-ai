@@ -672,8 +672,9 @@ def metrics_timeseries(
 #: for a degraded store and what #483 set ``CONFIG_ERROR_STATUS`` to at
 #: this boundary — a third answer would give one condition three statuses
 #: across three surfaces. Not derived from ``middleware._error_status``:
-#: that maps every ``StoreError`` to 500, so leaning on the global typed
-#: handler here would produce a *differently* wrong status.
+#: that maps a ``StoreError`` to 500 (503 or 409 for a wrapped driver
+#: error), so leaning on the global typed handler here would produce a
+#: *differently* wrong status.
 _ADVISORY_REFUSED_STATUS = 409
 
 
@@ -870,7 +871,7 @@ def list_advisories(
 #: the request" — is the closest literal match, and a distinct status is
 #: machine-distinguishable without reading the body. Against it: 501 is a
 #: **5xx**, and nothing broke. This boundary treats 5xx as server failure
-#: (``middleware._error_status`` maps every ``StoreError`` to 500), so a
+#: (``middleware._error_status`` maps a ``StoreError`` to 500), so a
 #: correct, expected refusal would land in the error rate beside real
 #: outages — #506's silent-200 defect pointed the other way. 4xx is the
 #: class that means "this request cannot be satisfied here, do not resend
@@ -888,8 +889,8 @@ _VECTORS_REFUSED_STATUS = 409
 #: TABLE`` that raised mid-flight says the server fell over, possibly
 #: with the table already gone, and no request the caller reshapes will
 #: fix it. It is also the answer this boundary already gives for that
-#: condition: ``middleware._error_status`` maps every ``StoreError`` to
-#: 500 and only remaps ``ConfigError``, so a store failure that
+#: condition: ``middleware._error_status`` maps a vector ``StoreError`` to
+#: 500 (the vector stores do not wrap driver errors), so a store failure that
 #: propagated instead of being caught here would answer 500 too. The
 #: catch stays for the *body*, not the status — see the comment on it.
 _VECTORS_RESET_FAILED_STATUS = 500
