@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 from tests.cli_output import plain
 from trellis.mutate.handlers import retention_handlers
+from trellis.mutate.overwrite_record import content_digest
 from trellis.mutate.policy_source import POLICY_FILENAME
 from trellis.retrieve.lifecycle import declared_successor, is_archived
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
@@ -87,6 +88,10 @@ class TestExitParity:
 
         assert code == EXIT_OK
         assert body["unsuperseded_target_ids"] == ["doc-old"]
+        (cleared,) = body["cleared_stamps"]
+        assert cleared["target_id"] == "doc-old"
+        assert cleared["lifecycle"]["superseded_by"] == "doc-a"
+        assert cleared["content_sha256"] == content_digest("content of doc-old")
         old = registry.knowledge.document_store.get("doc-old")
         assert declared_successor(old["metadata"]) is None
 
@@ -112,7 +117,35 @@ class TestExitParity:
         assert text.exit_code == code == EXIT_VALIDATION
         assert "no document doc-absent" in plain(text.output)
         assert body["status"] == "rejected"
-        assert "outcome" not in body
+        # No audit event: every payload key is present and null (#1372).
+        assert body["outcome"] is None
+        assert body["unsuperseded_target_ids"] is None
+        assert body["cleared_stamps"] is None
+
+    def test_a_part_way_failure_reports_what_its_event_recorded(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _put(registry, "doc-a")
+        _stamp(registry, "doc-old", "doc-a")
+        real = retention_handlers.write_document_lifecycle
+
+        def clearing_fails(reg: Any, doc_id: str, doc: Any, lifecycle: Any) -> None:
+            if lifecycle is None:
+                message = "clear failed"
+                raise OSError(message)
+            real(reg, doc_id, doc, lifecycle)
+
+        monkeypatch.setattr(
+            retention_handlers, "write_document_lifecycle", clearing_fails
+        )
+
+        code, body = _json("doc-a", "--reason", "r")
+
+        assert code != EXIT_OK
+        assert body["status"] == "failed"
+        assert body["outcome"] == "archived"
+        assert body["unsuperseded_target_ids"] == []
+        assert body["cleared_stamps"] == []
 
     def test_a_deny_policy_exits_policy_in_both_formats(
         self, registry: StoreRegistry, tmp_path: Path
@@ -135,6 +168,7 @@ class TestExitParity:
 
         assert text.exit_code == code == EXIT_POLICY, text.output
         assert body["status"] == "rejected"
+        assert body["cleared_stamps"] is None
         assert not is_archived(
             registry.knowledge.document_store.get("doc-a")["metadata"]
         )
@@ -279,6 +313,31 @@ class TestRestoreRestamps:
         ]
         assert body["restamp_skipped"] == []
         assert body["restamp_notes"] == []
+
+    def test_a_rejected_restore_carries_the_keys_as_null(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        """No audit event to read: the keys are still there, as null."""
+        _put(registry, "doc-a")
+        policy = Policy(
+            policy_id="pol-deny",
+            policy_type=PolicyType.MUTATION,
+            scope=PolicyScope(level="global"),
+            rules=[PolicyRule(operation="*", condition="no", action="deny")],
+            enforcement=Enforcement.ENFORCE,
+        )
+        (tmp_path / "stores" / POLICY_FILENAME).write_text(
+            json.dumps({"policies": [policy.model_dump(mode="json")]}),
+            encoding="utf-8",
+        )
+
+        code, body = _restore_json("--item-id", "doc-a", "--reason", "undo")
+
+        assert code == EXIT_POLICY
+        assert body["status"] == "rejected"
+        assert body["restamped"] is None
+        assert body["restamp_skipped"] is None
+        assert body["restamp_notes"] is None
 
     @pytest.mark.parametrize("target", MARKUP_IDS)
     def test_a_restamped_id_prints_verbatim(

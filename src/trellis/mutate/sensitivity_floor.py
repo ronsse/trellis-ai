@@ -4,7 +4,8 @@
 clearance from every read. This module is the same boundary for writes: a
 mutation whose target is a document the caller may not read is refused, so a
 key that cannot see a labelled document cannot overwrite, restore, redact or
-relabel it either.
+relabel it either. (``retention.restore`` makes the check in its handler, which
+skips such a document as it skips a missing one.)
 
 Two layers, one predicate (:class:`~trellis.retrieve.sensitivity.DocumentClearance`):
 
@@ -174,15 +175,12 @@ def targeted_document_ids(command: Command) -> list[str]:
         evidence = args.get("evidence")
         doc_id = evidence.get("doc_id") if isinstance(evidence, dict) else None
         return [doc_id] if isinstance(doc_id, str) and doc_id else []
-    # ``classification.set``, ``classification.tag_regulatory`` and
-    # ``retention.archive`` are deliberately absent: their handlers read the
-    # target through :func:`visible_document` and answer an above-clearance
-    # document as not found, which a Stage-2 refusal would contradict.
-    if op == Operation.RETENTION_RESTORE:
-        item_ids = args.get("item_ids")
-        if not isinstance(item_ids, list):
-            return []
-        return [i for i in item_ids if isinstance(i, str) and i]
+    # ``classification.set``, ``classification.tag_regulatory``,
+    # ``retention.archive`` and ``retention.restore`` are deliberately absent:
+    # their handlers read the target at the caller's clearance
+    # (:func:`visible_document` / :func:`visible_row`) and answer an
+    # above-clearance document as not found (restore: skipped, as for an id
+    # that names nothing), which a Stage-2 refusal would contradict.
     if op in (
         Operation.REDACTION_APPLY,
         Operation.PRECEDENT_DEMOTE,

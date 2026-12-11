@@ -3034,11 +3034,13 @@ A document already archived is not rewritten: the command succeeds with
 repairs a stamp an earlier direct archival left behind.
 
 ```json
-{"status": "success", "command_id": "...", "doc_id": "doc-a", "message": "retention.archive: archived doc-a; cleared the superseded stamp naming it on doc-old, which is served again", "warnings": [], "outcome": "archived", "unsuperseded_target_ids": ["doc-old"]}
+{"status": "success", "command_id": "...", "doc_id": "doc-a", "message": "retention.archive: archived doc-a; cleared the superseded stamp naming it on doc-old, which is served again", "warnings": [], "outcome": "archived", "unsuperseded_target_ids": ["doc-old"], "cleared_stamps": [{"target_id": "doc-old", "lifecycle": {"state": "superseded", "superseded_by": "doc-a", "...": "..."}, "content_sha256": "..."}]}
 ```
 
-A refusal prints `status` `rejected` or `failed` with the message and no
-`outcome`. Exits are the same in text and JSON output:
+A refusal prints `status` `rejected` or `failed` with the message and the same
+three keys, each `null` when no audit event records it (a rejected command
+emits none; one that failed part-way reports what its event recorded). Exits
+are the same in text and JSON output:
 
 | Exit | Meaning |
 |------|---------|
@@ -3048,7 +3050,8 @@ A refusal prints `status` `rejected` or `failed` with the message and no
 | 5 | A store write failed. `RETENTION_ARCHIVED` is still emitted, with `outcome: "not_written"` unless the archive write itself succeeded, the targets already un-superseded, and `error` naming the exception class |
 
 Emits `RETENTION_ARCHIVED` (`doc_id`, `reason`, `outcome`,
-`unsuperseded_target_ids`, `cleared_stamps` as `[{"target_id", "lifecycle"}]`,
+`unsuperseded_target_ids`, `cleared_stamps` as `[{"target_id", "lifecycle",
+"content_sha256"}]` (digests only, never text),
 `documents_scanned`, `scan_truncated`, and `error` on a part-way failure) for
 every command that passes those checks, a no-op included. There is no dedicated REST
 or MCP route, as for `curate prune` and `curate restore`; `retention.archive` is
@@ -3071,12 +3074,12 @@ reason in the `RETENTION_RESTORED` payload's `restamp_skipped`, and named in
 
 | Reason | Meaning |
 |--------|---------|
-| `target_missing` | The target is gone, or above the caller's clearance (reported the same way). Below `restricted` clearance these are counted per successor (`{"successor_id", "reason", "count"}`) and the warning names no target |
+| `target_missing` | The target is gone, or above the caller's clearance (reported the same way). Below `restricted` clearance these are counted per successor (`{"successor_id", "reason", "count"}`) and the warning names no target, as are `successor_not_live` and `malformed_record` |
 | `target_archived` | The target was archived since |
 | `already_stamped` | The target already carries this stamp; nothing is written, and no warning |
 | `stamped_by_other` | The target is now stamped superseded by another document |
 | `lifecycle_changed` | The target carries another lifecycle record written since, such as an explicit `current` |
-| `target_rewritten` | The target was written after the stamp was cleared: its `updated_at` is later than the archive event, or its content no longer matches the `content_sha256` the archive recorded. The stamp would withhold content the supersession never judged |
+| `target_rewritten` | The target's content no longer matches the `content_sha256` the archive recorded. That digest decides alone: a re-put of the same body that moved `updated_at` is still re-stamped. An archive event from before the digest was recorded has none, and then a target whose `updated_at` is later than the event counts as rewritten. The stamp would withhold content the supersession never judged |
 | `target_protected` / `target_redacted` | A promoted precedent's row, or a redaction's blank row |
 | `successor_not_live` | The restored document does not read live after the restore |
 | `malformed_record` | The recorded stamp does not name the restored document |
@@ -3096,8 +3099,9 @@ first skips the still-archived target as `target_archived`, and the target's
 own restore then makes it `current`. Re-stamp it by hand if it should stay
 withheld.
 
-With `--format json` the result carries all three lists, also when the batch
-failed part-way and its audit event records them; exits are unchanged:
+With `--format json` the result always carries all three lists, also when the
+command failed: each is `null` when no audit event records it (a rejected
+command, or an event that could not be read back). Exits are unchanged:
 
 ```json
 {"status": "success", "command_id": "...", "message": "retention.restore: restored 1 item(s); re-stamped doc-old superseded again, so withheld again", "warnings": [], "restamped": [{"target_id": "doc-old", "successor_id": "doc-a"}], "restamp_skipped": [], "restamp_notes": []}
@@ -7329,14 +7333,17 @@ above its own clearance, and cannot touch a document it may not read.**
 - MCP `save_memory(supersedes=)` and `save_knowledge(supersedes=)` stamp their
   target, so they are writes to it: a target above the caller's clearance is
   answered as a missing one and left unchanged.
-- `retention.restore`, `redaction.apply`, `precedent.demote`,
-  `precedent.reinstate` and a learning-path `precedent.promote`
-  (`entity_type="precedent"`, which rewrites the precedent's document row)
-  aimed at a document above the caller's clearance are denied at Stage 2 as a
-  `policy_violation`, recorded as a `MUTATION_REJECTED` event. That answer
-  differs from the one for a missing id, so these five, and an `evidence.ingest`
-  overwrite, tell a key that the document exists; the read side's by-id
-  not-found parity does not extend to them.
+- `redaction.apply`, `precedent.demote`, `precedent.reinstate` and a
+  learning-path `precedent.promote` (`entity_type="precedent"`, which rewrites
+  the precedent's document row) aimed at a document above the caller's
+  clearance are denied at Stage 2 as a `policy_violation`, recorded as a
+  `MUTATION_REJECTED` event. That answer differs from the one for a missing id,
+  so these four, and an `evidence.ingest` overwrite, tell a key that the
+  document exists; the read side's by-id not-found parity does not extend to
+  them.
+- `retention.restore` reads each document at the caller's clearance in its
+  handler instead, and skips one above it exactly as it skips an id that names
+  nothing (`skipped_ids`), so it does not reveal that the document exists.
 - REST `POST /api/v1/documents` takes an optional `sensitivity` beside `doc_id`,
   `content` and `metadata`, under the rules `POST /api/v1/evidence` and the MCP
   save tools use: a label above the key's own clearance is a 403, an unknown
