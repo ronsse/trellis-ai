@@ -36,6 +36,10 @@ NON_RETRYABLE_DRIVER_CLASSES = (
     "NotSupportedError",
 )
 
+#: How a message names a store whose ``store`` key does not read as
+#: ``<Name> store`` once capitalised.
+_STORE_LABELS = {"event_log": "Event log", "api_key": "API key store"}
+
 
 def is_retryable(exc: BaseException, driver: ModuleType) -> bool:
     """Whether ``exc``, an error from ``driver``, can clear by retrying.
@@ -54,9 +58,9 @@ def store_error_from_driver(
 ) -> StoreDriverError:
     """The ``StoreDriverError`` for ``exc``: its class name, never its text."""
     error_class = type(exc).__name__
-    label = store.replace("_", " ").capitalize()
-    if store != "event_log":
-        label += " store"
+    label = _STORE_LABELS.get(store) or (
+        store.replace("_", " ").capitalize() + " store"
+    )
     msg = f"{label} {operation} failed: {error_class}"
     return StoreDriverError(
         msg,

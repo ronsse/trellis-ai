@@ -301,6 +301,8 @@ _CREATE_INDEXES = [
 class PostgresGraphStore(PostgresStoreBase, GraphStore):
     """Postgres-backed graph store with SCD Type 2 temporal versioning."""
 
+    STORE_NAME = "graph"
+
     # ------------------------------------------------------------------
     # Schema
     # ------------------------------------------------------------------

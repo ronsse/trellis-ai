@@ -57,7 +57,9 @@ class PostgresStoreBase:
     # Bump per-subclass when a schema migration ships. Read by
     # ``StoreRegistry`` for the substrate-fingerprint check (Logic Gap 4.5).
     SCHEMA_VERSION: str = "1"
-    # The ``store`` a wrapped driver error names (:meth:`_mapped_conn`).
+    # The ``store`` a wrapped driver error names (:meth:`_mapped_conn` and
+    # construction). Every built-in subclass sets its own, the registry key
+    # it is configured under; the label is ``driver_errors._STORE_LABELS``.
     STORE_NAME: str = "postgres"
 
     def __init__(

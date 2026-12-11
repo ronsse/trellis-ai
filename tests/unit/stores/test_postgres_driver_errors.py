@@ -15,11 +15,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 psycopg = pytest.importorskip("psycopg")
 pytest.importorskip("psycopg_pool")
 
 from tests.armed_pg_pool import (  # noqa: E402
+    FAKE_DSN,
     LEAKS,
     ArmedPool,
     FailingConnectionPool,
@@ -30,8 +32,10 @@ from trellis.errors import StoreDriverError, StoreError  # noqa: E402
 from trellis.schemas.trace import Trace, TraceContext  # noqa: E402
 from trellis.stores.base.event_log import Event, EventType  # noqa: E402
 from trellis.stores.driver_errors import is_retryable  # noqa: E402
+from trellis.stores.postgres.api_key import PostgresApiKeyStore  # noqa: E402
 from trellis.stores.postgres.document import PostgresDocumentStore  # noqa: E402
 from trellis.stores.postgres.event_log import PostgresEventLog  # noqa: E402
+from trellis.stores.postgres.graph import PostgresGraphStore  # noqa: E402
 from trellis.stores.postgres.trace import PostgresTraceStore  # noqa: E402
 
 
@@ -239,6 +243,114 @@ def test_construction_raises_a_type_only_store_driver_error(
     assert [p.closed for p in fake_pool.instances] == (
         [] if stage == "open" else [True]
     )
+
+
+def _vector_store_cls() -> type:
+    pytest.importorskip("pgvector")
+    from trellis.stores.pgvector.store import PgVectorStore
+
+    return PgVectorStore
+
+
+#: Every store built on ``PostgresStoreBase``: (class, ``store`` key, the
+#: label its messages start with). The key is the registry's for that store.
+_OPENED_STORES = [
+    pytest.param(
+        lambda: PostgresDocumentStore, "document", "Document store", id="document"
+    ),
+    pytest.param(lambda: PostgresTraceStore, "trace", "Trace store", id="trace"),
+    pytest.param(lambda: PostgresEventLog, "event_log", "Event log", id="event_log"),
+    pytest.param(lambda: PostgresGraphStore, "graph", "Graph store", id="graph"),
+    pytest.param(lambda: PostgresApiKeyStore, "api_key", "API key store", id="api_key"),
+    pytest.param(_vector_store_cls, "vector", "Vector store", id="vector"),
+]
+
+
+def _open_without_a_database(
+    monkeypatch: pytest.MonkeyPatch, cls: type, fake_pool: type
+) -> Any:
+    """Build ``cls`` against ``fake_pool``; pgvector's extension setup skipped.
+
+    ``PgVectorStore`` provisions its extension on a connection of its own
+    before the pool opens, which is not what these tests cover.
+    """
+    patch_connection_pool(monkeypatch, cls, fake_pool)
+    if cls.__name__ == "PgVectorStore":
+        monkeypatch.setitem(
+            cls.__init__.__globals__, "_provision_vector_extension", lambda dsn: None
+        )
+    return cls("postgresql://unused")
+
+
+@pytest.mark.parametrize(("get_cls", "store_name", "label"), _OPENED_STORES)
+def test_each_store_names_itself_when_it_fails_to_open(
+    monkeypatch: pytest.MonkeyPatch,
+    get_cls: Callable[[], type],
+    store_name: str,
+    label: str,
+) -> None:
+    """No store falls back to the base's generic ``postgres`` name."""
+    cls = get_cls()
+    cause = driver_error(psycopg.OperationalError)
+    fake_pool = FailingConnectionPool.arm("wait", cause)
+
+    with pytest.raises(StoreDriverError) as caught:
+        _open_without_a_database(monkeypatch, cls, fake_pool)
+
+    err = caught.value
+    assert str(err) == f"{label} open failed: OperationalError"
+    assert err.store == store_name
+    assert err.__cause__ is cause
+    _assert_type_only(err)
+
+
+@pytest.mark.parametrize(
+    "close_error",
+    [
+        pytest.param(lambda: driver_error(psycopg.OperationalError), id="driver"),
+        pytest.param(lambda: RuntimeError(f"close of {FAKE_DSN} failed"), id="other"),
+    ],
+)
+def test_a_failing_close_keeps_the_open_error_and_logs_only_its_type(
+    monkeypatch: pytest.MonkeyPatch, close_error: Callable[[], Exception]
+) -> None:
+    """Closing the pool a failed open left behind must not replace its error.
+
+    The close error's text can quote the DSN, so neither the raised error
+    nor the warning about the failed close may carry it.
+    """
+    cause = driver_error(psycopg.OperationalError)
+    fake_pool = FailingConnectionPool.arm("wait", cause)
+    raised = close_error()
+
+    def failing_close(self: Any) -> None:
+        self.closed = True
+        raise raised
+
+    monkeypatch.setattr(fake_pool, "close", failing_close)
+
+    with capture_logs() as logs, pytest.raises(StoreDriverError) as caught:
+        _open_without_a_database(monkeypatch, PostgresDocumentStore, fake_pool)
+
+    err = caught.value
+    assert str(err) == "Document store open failed: OperationalError"
+    assert err.__cause__ is cause
+    _assert_type_only(err)
+    assert [p.closed for p in fake_pool.instances] == [True]
+    warnings = [
+        entry
+        for entry in logs
+        if entry["event"] == "pg_pool_close_after_failed_open_failed"
+    ]
+    assert warnings == [
+        {
+            "event": "pg_pool_close_after_failed_open_failed",
+            "log_level": "warning",
+            "error_type": type(raised).__name__,
+        }
+    ]
+    for leak in LEAKS:
+        assert leak not in repr(logs)
 
 
 @pytest.mark.parametrize("store_name", list(CALLS))

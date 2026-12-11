@@ -45,6 +45,8 @@ _CREATE_INDEXES = [
 class PostgresApiKeyStore(PostgresStoreBase, ApiKeyStore):
     """Postgres-backed :class:`ApiKeyRecord` store using psycopg v3 (sync)."""
 
+    STORE_NAME = "api_key"
+
     def _init_schema(self) -> None:
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(_CREATE_TABLE)

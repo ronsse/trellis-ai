@@ -64,6 +64,8 @@ class PgVectorStore(PostgresStoreBase, VectorStore):
         Dimensionality of stored vectors. Defaults to 1536 (OpenAI ada-002).
     """
 
+    STORE_NAME = "vector"
+
     def __init__(self, dsn: str, dimensions: int = 1536) -> None:
         if not HAS_PSYCOPG:
             msg = (
