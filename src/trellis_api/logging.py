@@ -15,6 +15,15 @@ the same processor chain via :class:`structlog.stdlib.ProcessorFormatter`.
 That guarantees container log drivers see one shape per line — no half
 of the stream in JSON and the other half in Uvicorn's default text.
 
+That bridge holds only until uvicorn starts: ``uvicorn.run`` and
+``uvicorn.Config`` apply uvicorn's own ``log_config`` with ``dictConfig``,
+which gives the ``uvicorn`` and ``uvicorn.access`` loggers their own
+handlers and turns propagation off. :func:`trellis_api.app.main` passes
+:func:`trellis.logging.uvicorn_log_config` (uvicorn's default config plus
+the driver-text filter, #1384), so in a served API uvicorn's lines keep
+uvicorn's text format and stdout access log, and only trellis's own
+structlog lines and other stdlib records go through this chain.
+
 **One shape and one fd.** Both halves go to **stderr**, via the shared
 write-time-resolved proxy from :func:`trellis.logging.lazy_stderr_stream`.
 Neither part of that was true before #430, and both were accidents rather
@@ -94,8 +103,10 @@ def configure_logging() -> None:
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
         # Before ``format_exc_info``, and in the shared chain so a stdlib
-        # record carrying ``exc_info`` (uvicorn's unhandled-exception line)
-        # is covered too (#1384).
+        # record that propagates to the root handler is covered too (#1384).
+        # uvicorn's own lines do not come through here under ``uvicorn.run``,
+        # which re-applies its ``log_config`` after this function; see the
+        # module docstring.
         withhold_store_driver_text,
         structlog.processors.format_exc_info,
     ]

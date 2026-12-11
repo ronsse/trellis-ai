@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from fastmcp import FastMCP
 
+from trellis.logging import install_store_driver_filter
 from trellis.mcp.access_log import AccessLogMiddleware
 from trellis.mcp.rejections import (
     _ExplainArgumentRejections,
@@ -49,6 +50,13 @@ mcp = FastMCP(
     "trellis",
     instructions=mcp_instructions(),
 )
+
+# fastmcp installed its ``RichHandler``s on the non-propagating ``fastmcp``
+# logger when it was imported above, and logs a failed tool call there with
+# ``exc_info``, chained from what the tool raised. Filter them now, so every
+# transport and every in-process client withholds a ``StoreDriverError``'s
+# driver text (#1384).
+install_store_driver_filter()
 
 
 mcp.add_middleware(_SanitizeUncaughtToolErrors())

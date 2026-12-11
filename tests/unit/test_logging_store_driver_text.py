@@ -18,6 +18,9 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+import subprocess
+import sys
 import traceback
 import types
 from typing import TYPE_CHECKING, NoReturn
@@ -25,12 +28,18 @@ from unittest.mock import MagicMock
 
 import pytest
 import structlog
+import uvicorn
 
+import trellis.logging as trellis_logging_mod
+from tests.integration._live_server import repo_src_pythonpath
 from tests.structlog_isolation import reset_structlog_global_state
 from trellis.errors import StoreDriverError
 from trellis.logging import (
     WITHHELD_MESSAGE,
+    StoreDriverTextFilter,
     configure_stderr_logging,
+    install_store_driver_filter,
+    uvicorn_log_config,
     withhold_store_driver_text,
 )
 from trellis.mutate.commands import Command, CommandStatus, Operation
@@ -246,7 +255,12 @@ def test_executor_panic_withholds_the_driver_text(
 def test_a_stdlib_record_through_the_api_bridge_withholds_the_driver_text(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Uvicorn logs an unhandled exception through stdlib ``logging``."""
+    """A stdlib record that propagates to root renders through the bridge.
+
+    This holds before uvicorn starts; once ``uvicorn.run`` applies its own
+    ``log_config`` its loggers stop propagating, which
+    ``test_uvicorn_config_after_configure_logging_withholds`` covers.
+    """
     configure_logging()
     logging.getLogger("uvicorn.error").error(
         "Exception in ASGI application", exc_info=_caught_store_driver_error()
@@ -360,3 +374,308 @@ def test_explicit_error_class_on_the_call_is_kept() -> None:
     )
     assert event["error_class"] == "Caller"
     assert event["retryable"] == "x"
+
+
+def test_a_note_on_the_store_driver_error_itself_is_kept() -> None:
+    """Scoping: only what prints *below* the ``StoreDriverError`` is withheld."""
+    exc = _caught_store_driver_error()
+    exc.add_note("note on the wrapper 9f2")
+    event = withhold_store_driver_text(None, "error", {"exc_info": exc})
+    assert "note on the wrapper 9f2" in event["exception"]
+    _assert_no_driver_text(event["exception"])
+
+
+# ---------------------------------------------------------------------------
+# Shapes of the chain below and around the StoreDriverError
+# ---------------------------------------------------------------------------
+
+
+def _rendered(exc: BaseException) -> str:
+    event = withhold_store_driver_text(None, "error", {"exc_info": exc})
+    assert "exc_info" not in event
+    return str(event["exception"])
+
+
+def test_a_note_on_a_withheld_exception_is_withheld_too() -> None:
+    exc = _caught_store_driver_error()
+    driver = exc.__cause__
+    assert driver is not None
+    driver.add_note("retrying " + _DSN)
+    out = _rendered(exc)
+    assert "retrying" not in out
+    _assert_no_driver_text(out)
+
+
+def test_a_suppressed_context_is_not_searched() -> None:
+    """``raise X from None`` hides the ``StoreDriverError``; the event is untouched.
+
+    The traceback prints only ``X``, so there is nothing to withhold, and an
+    event the processor rewrites anyway would lose the plain rendering.
+    """
+    try:
+        try:
+            _raise_store_driver_error()
+        except StoreDriverError:
+            raise ValueError(_ORDINARY_MESSAGE) from None
+    except ValueError as exc:
+        hidden = exc
+    assert isinstance(hidden.__context__, StoreDriverError)
+    event = {"event": "e", "exc_info": hidden}
+    out = withhold_store_driver_text(None, "error", dict(event))
+    assert out == event
+
+
+def _group_member_error() -> ExceptionGroup:
+    try:
+        msg = "batch failed"
+        raise ExceptionGroup(msg, [_caught_store_driver_error()])  # noqa: TRY301
+    except ExceptionGroup as group:
+        return group
+
+
+def test_a_store_driver_error_inside_an_exception_group() -> None:
+    out = _rendered(_group_member_error())
+    assert "ExceptionGroup: batch failed" in out
+    assert "trellis.errors.StoreDriverError" in out
+    assert out.count(WITHHELD_MESSAGE) == 2
+    _assert_no_driver_text(out)
+
+
+def test_an_exception_group_in_the_chain() -> None:
+    try:
+        try:
+            raise _group_member_error()
+        except ExceptionGroup as group:
+            raise RuntimeError(_WRAPPER_MESSAGE) from group
+    except RuntimeError as exc:
+        out = _rendered(exc)
+    assert _WRAPPER_MESSAGE in out
+    _assert_no_driver_text(out)
+
+
+def test_the_members_of_a_group_below_a_store_driver_error() -> None:
+    try:
+        try:
+            msg = "pool"
+            raise ExceptionGroup(msg, [OperationalError(_DSN)])  # noqa: TRY301
+        except ExceptionGroup as group:
+            raise store_error_from_driver(
+                OperationalError("x"), driver=_fakepg, store="document", operation="get"
+            ) from group
+    except StoreDriverError as exc:
+        out = _rendered(exc)
+    assert "fakepg.OperationalError" in out
+    _assert_no_driver_text(out)
+
+
+def test_a_cycle_in_the_chain_ends_and_withholds() -> None:
+    exc = _caught_store_driver_error()
+    driver = exc.__cause__
+    assert driver is not None
+    driver.__cause__ = exc  # exc -> driver -> exc
+    out = _rendered(exc)
+    assert "trellis.errors.StoreDriverError" in out
+    _assert_no_driver_text(out)
+
+
+def test_a_raw_driver_error_raised_above_one_keeps_its_text() -> None:
+    """Scoping: the outer exception is not below the ``StoreDriverError``."""
+    outer_text = "outer failure, not below the wrapper 4c1"
+    try:
+        try:
+            _raise_store_driver_error()
+        except StoreDriverError:
+            raise OperationalError(outer_text)  # noqa: B904
+    except OperationalError as exc:
+        out = _rendered(exc)
+    assert outer_text in out
+    _assert_no_driver_text(out)
+
+
+def test_a_missing_message_attribute_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a Python version drops ``_str``, print no message rather than one."""
+    monkeypatch.setattr(trellis_logging_mod, "_withhold", lambda _te: False)
+    out = _rendered(_caught_store_driver_error())
+    assert out == f"StoreDriverError: {WITHHELD_MESSAGE}"
+
+
+# ---------------------------------------------------------------------------
+# A caller's own ``exception=`` key
+# ---------------------------------------------------------------------------
+
+
+def test_a_callers_exception_key_without_exc_info_is_kept() -> None:
+    event = {"event": "e", "exception": "caller text"}
+    assert withhold_store_driver_text(None, "error", dict(event)) == event
+
+
+def test_a_callers_exception_key_is_replaced_as_format_exc_info_replaces_it() -> None:
+    """Parity: ``format_exc_info`` overwrites it for any other exception."""
+    ordinary = structlog.processors.format_exc_info(
+        None, "error", {"exception": "caller text", "exc_info": _ordinary_chain()}
+    )
+    assert ordinary["exception"] != "caller text"
+    event = withhold_store_driver_text(
+        None,
+        "error",
+        {"exception": "caller text", "exc_info": _caught_store_driver_error()},
+    )
+    assert event["exception"].startswith("Traceback (most recent call last)")
+
+
+# ---------------------------------------------------------------------------
+# Stdlib handlers structlog does not render through
+# ---------------------------------------------------------------------------
+
+
+def _record(exc: BaseException, name: str = "anyio") -> logging.LogRecord:
+    return logging.getLogger(name).makeRecord(
+        name,
+        logging.ERROR,
+        __file__,
+        1,
+        "Exception in ASGI application",
+        (),
+        (type(exc), exc, exc.__traceback__),
+    )
+
+
+def test_the_filter_renders_what_the_processor_renders() -> None:
+    exc = _caught_store_driver_error()
+    record = _record(exc)
+    assert StoreDriverTextFilter().filter(record) is True
+    assert record.exc_info == (None, None, None)
+    assert record.exc_text == _rendered(exc)
+    out = logging.Formatter().format(record)
+    assert "Exception in ASGI application" in out
+    _assert_no_driver_text(out)
+
+
+def test_the_filter_leaves_an_ordinary_record_alone() -> None:
+    exc = _ordinary_chain()
+    record = _record(exc)
+    before = dict(record.__dict__)
+    assert StoreDriverTextFilter().filter(record) is True
+    assert record.__dict__ == before
+
+
+def test_last_resort_carries_the_filter_and_withholds(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The CLI, the MCP server and the workers leave root with no handler."""
+    install_store_driver_filter()
+    install_store_driver_filter()
+    assert logging.lastResort is not None
+    filters = [
+        f for f in logging.lastResort.filters if isinstance(f, StoreDriverTextFilter)
+    ]
+    assert len(filters) == 1
+    logging.lastResort.handle(_record(_caught_store_driver_error()))
+    out = capsys.readouterr().err
+    assert "trellis.errors.StoreDriverError" in out
+    assert WITHHELD_MESSAGE in out
+    _assert_no_driver_text(out)
+
+
+def test_fastmcp_handlers_carry_the_filter_once_trellis_mcp_app_is_imported() -> None:
+    """In a fresh interpreter, so no earlier test's install hides a missing one."""
+    code = (
+        "import logging, trellis.mcp.app\n"
+        "from trellis.logging import StoreDriverTextFilter as F\n"
+        "hs = logging.getLogger('fastmcp').handlers\n"
+        "print(len(hs), sum(any(isinstance(f, F) for f in h.filters) for h in hs))\n"
+    )
+    # This checkout's src/, not the venv's editable install (#431).
+    env = {**os.environ, "PYTHONPATH": repo_src_pythonpath()}
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+        timeout=120,
+    )
+    handlers, filtered = done.stdout.split()
+    assert int(handlers) >= 2
+    assert filtered == handlers
+
+
+# ---------------------------------------------------------------------------
+# uvicorn's own handlers: the API and the MCP http transport
+# ---------------------------------------------------------------------------
+
+
+async def _asgi_app(scope: object, receive: object, send: object) -> None:
+    return None
+
+
+def test_uvicorn_config_after_configure_logging_withholds(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """What ``uvicorn.run`` does: build its ``Config`` after trellis's logging."""
+    configure_logging()
+    uvicorn.Config(_asgi_app, host="127.0.0.1", port=1, log_config=uvicorn_log_config())
+    logging.getLogger("uvicorn.error").error(
+        "Exception in ASGI application", exc_info=_caught_store_driver_error()
+    )
+    out = capsys.readouterr().err
+    assert "Exception in ASGI application" in out
+    assert WITHHELD_MESSAGE in out
+    _assert_no_driver_text(out)
+
+
+def _uvicorn_lines(
+    capsys: pytest.CaptureFixture[str], log_config: dict[str, object]
+) -> tuple[str, str]:
+    uvicorn.Config(_asgi_app, host="127.0.0.1", port=1, log_config=log_config)
+    capsys.readouterr()
+    logging.getLogger("uvicorn.error").info("Started server process [%d]", 7)
+    logging.getLogger("uvicorn.error").error(
+        "Exception in ASGI application", exc_info=_ordinary_chain()
+    )
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5", "GET", "/api/version", "1.1", 200
+    )
+    captured = capsys.readouterr()
+    return captured.out, captured.err
+
+
+def test_uvicorn_lines_without_a_store_driver_error_are_byte_identical(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from uvicorn.config import LOGGING_CONFIG
+
+    configure_logging()
+    default = _uvicorn_lines(capsys, copy.deepcopy(LOGGING_CONFIG))
+    filtered = _uvicorn_lines(capsys, uvicorn_log_config())
+    assert "GET /api/version" in default[0]
+    assert _ORDINARY_MESSAGE in default[1]
+    assert filtered == default
+
+
+def test_uvicorn_log_config_leaves_uvicorns_own_config_alone() -> None:
+    from uvicorn.config import LOGGING_CONFIG
+
+    before = copy.deepcopy(LOGGING_CONFIG)
+    config = uvicorn_log_config()
+    assert before == LOGGING_CONFIG
+    assert config["formatters"] == before["formatters"]
+    assert config["loggers"] == before["loggers"]
+    for handler in config["handlers"].values():
+        assert handler["filters"] == ["withhold_store_driver_text"]
+
+
+def test_the_api_main_passes_the_filtered_log_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import trellis_api.app as api_app
+
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *_a, **kw: calls.append(kw))
+    monkeypatch.setattr(api_app, "create_app", lambda **_kw: object())
+    monkeypatch.setattr(api_app.StoreRegistry, "from_config_dir", lambda: None)
+    api_app.main(host="127.0.0.1", port=8765)
+    [kwargs] = calls
+    assert kwargs["log_config"] == uvicorn_log_config()
