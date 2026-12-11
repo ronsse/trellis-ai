@@ -7,6 +7,7 @@ interrupted apply could only be withdrawn by a direct store write.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from trellis.mutate.commands import (
     CommandStatus,
     Operation,
 )
+from trellis.mutate.evidence_ingest import build_evidence_ingest_command
 from trellis.mutate.handlers import RetentionArchiveHandler, create_curate_handlers
 from trellis.mutate.handlers import retention_handlers as retention_handlers_module
 from trellis.mutate.policy_source import POLICY_FILENAME
@@ -172,7 +174,15 @@ class TestAuditTrail:
             "requested_by": "test:archive",
             "outcome": "archived",
             "unsuperseded_target_ids": [TARGET],
-            "cleared_stamps": [{"target_id": TARGET, "lifecycle": old_stamp}],
+            "cleared_stamps": [
+                {
+                    "target_id": TARGET,
+                    "lifecycle": old_stamp,
+                    "content_sha256": hashlib.sha256(
+                        f"content of {TARGET}".encode()
+                    ).hexdigest(),
+                }
+            ],
             "documents_scanned": 2,
             "scan_truncated": False,
         }
@@ -617,6 +627,29 @@ def _seed_archive_event(registry: StoreRegistry, doc_id: str, **payload: Any) ->
     )
 
 
+def _ingest(
+    registry: StoreRegistry,
+    doc_id: str,
+    content: str,
+    *,
+    preserve_updated_at: bool = False,
+) -> None:
+    """Rewrite ``doc_id`` through governed ``evidence.ingest``, lifecycle-free."""
+    result = build_curate_executor(
+        registry, evidence_embed="none", clearance="restricted"
+    ).execute(
+        build_evidence_ingest_command(
+            doc_id=doc_id,
+            content=content,
+            metadata={"title": doc_id},
+            requested_by="test:rewrite",
+            preserve_updated_at=preserve_updated_at,
+            embed_mode="none",
+        )
+    )
+    assert result.status is CommandStatus.SUCCESS, result.message
+
+
 def _archive_by_hand(registry: StoreRegistry, doc_id: str = SUCCESSOR) -> None:
     """Archive ``doc_id`` with no audit event, as a direct write once did."""
     doc = registry.knowledge.document_store.get(doc_id)
@@ -725,6 +758,7 @@ class TestRestoreRestamps:
             ("stamp_other", "stamped_by_other"),
             ("stamp_same", "already_stamped"),
             ("current", "lifecycle_changed"),
+            ("rewrite", "target_rewritten"),
         ],
     )
     def test_a_target_that_moved_is_skipped_with_its_reason(
@@ -742,6 +776,8 @@ class TestRestoreRestamps:
             _stamped(registry, TARGET, "doc-other")
         elif change == "stamp_same":
             _stamped(registry, TARGET, SUCCESSOR)
+        elif change == "rewrite":
+            _ingest(registry, TARGET, "a new body nobody judged")
         else:
             current = Lifecycle(state="current").model_dump(mode="json")
             _put(registry, TARGET, **{LIFECYCLE_KEY: current})
@@ -757,6 +793,11 @@ class TestRestoreRestamps:
         assert payload["restamp_skipped"] == [
             {"target_id": TARGET, "successor_id": SUCCESSOR, "reason": reason}
         ]
+        if reason == "already_stamped":
+            # Withheld as the restore intended: payload only, no warning.
+            assert result.warnings == []
+            assert "not re-stamped" not in result.message
+            return
         assert result.warnings == [
             (
                 f"retention.restore: did not re-stamp {TARGET} superseded by "
@@ -764,6 +805,93 @@ class TestRestoreRestamps:
             )
         ]
         assert f"1 cleared stamp(s) not re-stamped ({reason})" in result.message
+
+    @pytest.mark.parametrize(
+        ("order", "reason"),
+        [
+            ((TARGET, SUCCESSOR), "lifecycle_changed"),
+            ((SUCCESSOR, TARGET), "target_archived"),
+        ],
+    )
+    def test_a_target_restored_in_the_same_batch_serves(
+        self, registry: StoreRegistry, order: tuple[str, str], reason: str
+    ) -> None:
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        _archive(registry, TARGET)
+
+        result = _restore(registry, *order)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _metadata(registry, TARGET)[LIFECYCLE_KEY]["state"] == "current"
+        (skip,) = _restored_payload(registry)["restamp_skipped"]
+        assert skip["reason"] == reason
+
+    def test_a_target_rewritten_quietly_is_caught_by_its_digest(
+        self, registry: StoreRegistry
+    ) -> None:
+        """A write that keeps ``updated_at`` cannot hide new content."""
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        before = registry.knowledge.document_store.get(TARGET)
+        assert before is not None
+        _ingest(registry, TARGET, "a quiet new body", preserve_updated_at=True)
+        after = registry.knowledge.document_store.get(TARGET)
+        assert after is not None
+        assert after["updated_at"] == before["updated_at"]
+
+        _restore(registry)
+
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        (skip,) = _restored_payload(registry)["restamp_skipped"]
+        assert skip["reason"] == "target_rewritten"
+
+    def test_a_target_written_after_the_clear_is_caught_by_its_clock(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Same body, later ``updated_at``: the clock alone decides."""
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        store = registry.knowledge.document_store
+        real_get = store.get
+
+        def later_get(doc_id: str) -> Any:
+            row = real_get(doc_id)
+            if doc_id == TARGET and row is not None:
+                return {**row, "updated_at": "2999-01-01T00:00:00+00:00"}
+            return row
+
+        monkeypatch.setattr(store, "get", later_get)
+
+        _restore(registry)
+
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        (skip,) = _restored_payload(registry)["restamp_skipped"]
+        assert skip["reason"] == "target_rewritten"
+
+    def test_an_event_without_a_digest_still_restamps_an_untouched_target(
+        self, registry: StoreRegistry
+    ) -> None:
+        """An archive event from before the digest was recorded still works."""
+        _put(registry, SUCCESSOR)
+        _put(registry, TARGET)
+        stamp = Lifecycle(state="superseded", superseded_by=SUCCESSOR)
+        _archive_by_hand(registry)
+        _seed_archive_event(
+            registry,
+            SUCCESSOR,
+            cleared_stamps=[
+                {"target_id": TARGET, "lifecycle": stamp.model_dump(mode="json")}
+            ],
+        )
+
+        result = _restore(registry)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert declared_successor(_metadata(registry, TARGET)) == SUCCESSOR
 
     def test_a_target_above_clearance_reads_as_missing(
         self, registry: StoreRegistry
@@ -781,8 +909,66 @@ class TestRestoreRestamps:
 
         assert result.status is CommandStatus.SUCCESS, result.message
         assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        payload = _restored_payload(registry)
+        assert payload["restamp_skipped"] == [
+            {"successor_id": SUCCESSOR, "reason": "target_missing", "count": 1}
+        ]
+        assert result.warnings == [
+            (
+                f"retention.restore: 1 cleared stamp(s) naming {SUCCESSOR} were "
+                "not re-stamped: the target is missing or above your clearance "
+                "(target_missing)"
+            )
+        ]
+        assert "1 cleared stamp(s) not re-stamped (target_missing)" in result.message
+        assert TARGET not in json.dumps(payload["restamp_skipped"])
+        assert all(TARGET not in w for w in result.warnings)
+        assert TARGET not in result.message
+
+    def test_a_missing_target_is_named_at_restricted_clearance(
+        self, registry: StoreRegistry
+    ) -> None:
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        registry.knowledge.document_store.delete(TARGET)
+
+        _restore(registry)
+
+        assert _restored_payload(registry)["restamp_skipped"] == [
+            {"target_id": TARGET, "successor_id": SUCCESSOR, "reason": "target_missing"}
+        ]
+
+    def test_a_successor_archived_again_by_the_restore_write_is_not_live(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``_successor_live`` reads the row back and checks it is not archived."""
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        store = registry.knowledge.document_store
+        real_get = store.get
+        archived = retention_handlers_module.archived_lifecycle("again")
+
+        def stale_get(doc_id: str) -> Any:
+            row = real_get(doc_id)
+            if (
+                doc_id == SUCCESSOR
+                and row is not None
+                and not is_archived(row["metadata"])
+            ):
+                # The store hands back an archived row for S after the write.
+                return {**row, "metadata": {**row["metadata"], LIFECYCLE_KEY: archived}}
+            return row
+
+        monkeypatch.setattr(store, "get", stale_get)
+
+        result = _restore(registry)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
         (skip,) = _restored_payload(registry)["restamp_skipped"]
-        assert skip["reason"] == "target_missing"
+        assert skip["reason"] == "successor_not_live"
 
     def test_a_successor_not_live_after_restore_restamps_nothing(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -896,6 +1082,27 @@ class TestRestoreRestamps:
         assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
         (skip,) = _restored_payload(registry)["restamp_skipped"]
         assert skip["reason"] == "restamp_failed"
+
+    def test_an_archived_record_without_a_time_restamps_nothing(
+        self, registry: StoreRegistry
+    ) -> None:
+        """No ``valid_until`` means no bound on the events, so no re-stamp."""
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        _archive(registry)
+        timeless = Lifecycle(state=ARCHIVED_STATE).model_dump(mode="json")
+        _put(registry, SUCCESSOR, **{LIFECYCLE_KEY: timeless})
+
+        result = _restore(registry)
+
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert not is_archived(_metadata(registry, SUCCESSOR))
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        payload = _restored_payload(registry)
+        assert payload["restamp_notes"] == [
+            {"doc_id": SUCCESSOR, "note": "no_archive_time"}
+        ]
+        assert payload["restamped"] == payload["restamp_skipped"] == []
 
     def test_no_archive_event_is_noted_and_restamps_nothing(
         self, registry: StoreRegistry

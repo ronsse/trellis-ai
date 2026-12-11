@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -520,19 +521,58 @@ class _RestampLog:
     restamped: list[dict[str, str]] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
     notes: list[dict[str, str]] = field(default_factory=list)
+    #: ``target_missing`` skips not named, per successor, for a caller below
+    #: ``restricted``: a target above its clearance reads as missing, and
+    #: naming it would echo an id the caller cannot read.
+    unnamed_missing: Counter[str] = field(default_factory=Counter)
 
     def skip(self, target_id: str, successor_id: str, reason: str) -> None:
         self.skipped.append(
             {"target_id": target_id, "successor_id": successor_id, "reason": reason}
         )
 
+    def skipped_rows(self) -> list[dict[str, Any]]:
+        """Every skip as the payload reports it, unnamed ones as counts."""
+        rows: list[dict[str, Any]] = list(self.skipped)
+        rows.extend(
+            {"successor_id": successor_id, "reason": "target_missing", "count": n}
+            for successor_id, n in sorted(self.unnamed_missing.items())
+        )
+        return rows
+
+    def warnings(self) -> list[str]:
+        """One warning per skip that needs an operator's attention.
+
+        ``already_stamped`` is not one: the target is already withheld as
+        the restore intended, so it stays in the payload only.
+        """
+        named = [
+            f"retention.restore: did not re-stamp {r['target_id']} superseded by "
+            f"{r['successor_id']} ({r['reason']})"
+            for r in self.skipped
+            if r["reason"] != _NOT_A_PROBLEM
+        ]
+        named.extend(
+            f"retention.restore: {n} cleared stamp(s) naming {successor_id} were "
+            "not re-stamped: the target is missing or above your clearance "
+            "(target_missing)"
+            for successor_id, n in sorted(self.unnamed_missing.items())
+        )
+        return named
+
+
+#: The one skip reason that is not a problem: the stamp is already there.
+_NOT_A_PROBLEM = "already_stamped"
+
 
 def _archived_since(record: dict[str, Any]) -> datetime | None:
     """When the archival a restore undoes was written, from its stamp.
 
     ``valid_until`` is set to the moment of archival by
-    :func:`archived_lifecycle`. ``None`` when the record has no usable one,
-    which narrows the event read to the latest event alone.
+    :func:`archived_lifecycle`. ``None`` when the record has no usable one;
+    the restore then re-stamps nothing (``no_archive_time``), because with
+    no bound it cannot tell this archival's events from an earlier,
+    already-restored one's.
     """
     raw = record.get("valid_until")
     if not isinstance(raw, str):
@@ -552,17 +592,22 @@ def _cleared_stamp_records(
     Every ``RETENTION_ARCHIVED`` event for ``doc_id`` since the archival was
     written counts, not only the latest: a re-run over an archived document
     reports ``already_archived`` and may clear a stamp the first run did not
-    see. With no usable archival time only the latest event is read. Returns
-    a note instead of a list when there is nothing to rebuild from:
-    ``no_archive_event``, or ``no_cleared_stamps_record`` when the latest
-    event predates the ``cleared_stamps`` field.
+    see. Each record is a copy carrying ``cleared_at``, its event's
+    ``occurred_at``, so a target written after its stamp was cleared can be
+    told apart (``target_rewritten``). Returns a note instead of a list when
+    there is nothing to rebuild from: ``no_archive_time`` when the archived
+    record has no usable ``valid_until``, ``no_archive_event``, or
+    ``no_cleared_stamps_record`` when the latest event predates the
+    ``cleared_stamps`` field.
     """
+    if archived_at is None:
+        return "no_archive_time"
     events = registry.operational.event_log.get_events(
         event_type=EventType.RETENTION_ARCHIVED,
         payload_filters={"doc_id": doc_id},
         since=archived_at,
         order="desc",
-        limit=_ARCHIVE_EVENTS_READ if archived_at is not None else 1,
+        limit=_ARCHIVE_EVENTS_READ,
     )
     if not events:
         return "no_archive_event"
@@ -575,8 +620,51 @@ def _cleared_stamp_records(
             target_id = entry.get("target_id") if isinstance(entry, dict) else None
             if isinstance(target_id, str) and target_id not in seen:
                 seen.add(target_id)
-                records.append(entry)
+                records.append(
+                    {**entry, "cleared_at": _aware(event.occurred_at).isoformat()}
+                )
     return records
+
+
+def _aware(stamp: datetime) -> datetime:
+    """``stamp`` with UTC assumed when it carries no zone."""
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
+
+
+def _as_time(raw: object) -> datetime | None:
+    """A row or record timestamp as an aware datetime, ``None`` if unusable."""
+    if isinstance(raw, datetime):
+        return _aware(raw)
+    if not isinstance(raw, str):
+        return None
+    try:
+        return _aware(datetime.fromisoformat(raw))
+    except ValueError:
+        return None
+
+
+def _content_digest(content: object) -> str:
+    """SHA-256 of a document body, recorded with each cleared stamp."""
+    return hashlib.sha256(str(content or "").encode()).hexdigest()
+
+
+def _rewritten_since(entry: dict[str, Any], target: dict[str, Any]) -> bool:
+    """Whether ``target`` was written with new content after its stamp was cleared.
+
+    Two signals, either sufficient. The clear and the re-stamp both keep
+    ``updated_at`` (``preserve_updated_at=True``), so a later ``updated_at``
+    means some other write. And a generic ``evidence.ingest`` may pass
+    ``preserve_updated_at=True`` with new content, which the clock cannot
+    see, so the body is compared with the digest the archive recorded (an
+    event from before the digest was recorded has none, and the clock alone
+    decides).
+    """
+    cleared_at = _as_time(entry.get("cleared_at"))
+    updated_at = _as_time(target.get("updated_at"))
+    if cleared_at is not None and updated_at is not None and updated_at > cleared_at:
+        return True
+    digest = entry.get("content_sha256")
+    return isinstance(digest, str) and digest != _content_digest(target.get("content"))
 
 
 class RetentionRestoreHandler:
@@ -665,13 +753,16 @@ class RetentionRestoreHandler:
     each is written again through the same governed ``evidence.ingest`` write
     supersession uses, at this handler's ``clearance``. A stamp is put back
     only while the restored document is live and the target still exists, is
-    not archived, and carries no lifecycle record or exactly this stamp;
-    anything else is skipped with a reason (:meth:`_restamp_skip_reason`).
-    Each re-stamp lands in the payload's ``restamped``, each skip in
-    ``restamp_skipped`` and in ``CommandResult.warnings``, and a restored
-    document with no archive event, or whose event predates
-    ``cleared_stamps``, in ``restamp_notes``. A skipped or failed re-stamp
-    never fails the restore.
+    not archived, carries no lifecycle record, and has not been rewritten
+    since the stamp was cleared; anything else is skipped with a reason
+    (:meth:`_restamp_skip_reason`). Each re-stamp lands in the payload's
+    ``restamped`` and each skip in ``restamp_skipped``; every skip but
+    ``already_stamped`` is also a warning. Below ``restricted`` clearance a
+    ``target_missing`` skip is counted per successor instead of named,
+    because a target above the clearance reads as missing. A restored
+    document with no archival time, no archive event, or an event that
+    predates ``cleared_stamps`` lands in ``restamp_notes``. A skipped or
+    failed re-stamp never fails the restore.
 
     ``RETENTION_RESTORED`` is emitted unconditionally, including for a
     batch that restored nothing at all (all refused, all skipped, or a
@@ -708,7 +799,7 @@ class RetentionRestoreHandler:
             "refused_ids": [r["item_id"] for r in refused],
             "refused_items": refused,
             "restamped": restamps.restamped,
-            "restamp_skipped": restamps.skipped,
+            "restamp_skipped": restamps.skipped_rows(),
             "restamp_notes": restamps.notes,
         }
         message = f"retention.restore: restored {len(restored)} item(s)"
@@ -723,11 +814,7 @@ class RetentionRestoreHandler:
                 for r in refused
             )
         message += _restamp_message(restamps)
-        command.metadata.setdefault("handler_warnings", []).extend(
-            f"retention.restore: did not re-stamp {r['target_id']} superseded by "
-            f"{r['successor_id']} ({r['reason']})"
-            for r in restamps.skipped
-        )
+        command.metadata.setdefault("handler_warnings", []).extend(restamps.warnings())
         try:
             self._registry.operational.event_log.emit(
                 EventType.RETENTION_RESTORED,
@@ -962,6 +1049,8 @@ class RetentionRestoreHandler:
                 restamps.restamped.append(
                     {"target_id": target_id, "successor_id": doc_id}
                 )
+            elif reason == "target_missing" and self._clearance != "restricted":
+                restamps.unnamed_missing[doc_id] += 1
             else:
                 restamps.skip(target_id, doc_id, reason)
 
@@ -989,7 +1078,7 @@ class RetentionRestoreHandler:
         store = self._registry.knowledge.document_store
         target_id = str(entry["target_id"])
         target = visible_document(store, target_id, clearance=self._clearance)
-        reason = self._restamp_skip_reason(doc_id, target_id, target)
+        reason = self._restamp_skip_reason(doc_id, target_id, target, entry)
         if reason is not None or target is None:
             return reason
         metadata = dict(target.get("metadata") or {})
@@ -1021,7 +1110,11 @@ class RetentionRestoreHandler:
         return None
 
     def _restamp_skip_reason(
-        self, doc_id: str, target_id: str, target: dict[str, Any] | None
+        self,
+        doc_id: str,
+        target_id: str,
+        target: dict[str, Any] | None,
+        entry: dict[str, Any],
     ) -> str | None:
         """Why a cleared stamp on ``target_id`` must not be put back, if it must not.
 
@@ -1032,7 +1125,10 @@ class RetentionRestoreHandler:
         carries this stamp (``already_stamped``, nothing written); it carries a
         stamp naming another successor (``stamped_by_other``); or it carries
         any other lifecycle record, written since the archive cleared the
-        stamp (``lifecycle_changed``), such as an explicit ``current``.
+        stamp (``lifecycle_changed``), such as an explicit ``current``; or it
+        was rewritten since the stamp was cleared (``target_rewritten``, see
+        :func:`_rewritten_since`), so the stamp would withhold content the
+        supersession never judged.
         """
         if target is None:
             return "target_missing"
@@ -1045,6 +1141,7 @@ class RetentionRestoreHandler:
             (holder == doc_id, "already_stamped"),
             (holder is not None, "stamped_by_other"),
             (metadata.get(LIFECYCLE_KEY) is not None, "lifecycle_changed"),
+            (_rewritten_since(entry, target), "target_rewritten"),
         )
         return next((reason for hit, reason in checks if hit), None)
 
@@ -1061,10 +1158,15 @@ def _restamp_message(restamps: _RestampLog) -> str:
     if restamps.restamped:
         named = ", ".join(r["target_id"] for r in restamps.restamped)
         message += f"; re-stamped {named} superseded again, so withheld again"
-    if restamps.skipped:
-        reasons = ", ".join(sorted({r["reason"] for r in restamps.skipped}))
+    problems = [r for r in restamps.skipped if r["reason"] != _NOT_A_PROBLEM]
+    unnamed = sum(restamps.unnamed_missing.values())
+    if problems or unnamed:
+        reasons = sorted(
+            {r["reason"] for r in problems} | ({"target_missing"} if unnamed else set())
+        )
         message += (
-            f"; {len(restamps.skipped)} cleared stamp(s) not re-stamped ({reasons})"
+            f"; {len(problems) + unnamed} cleared stamp(s) not re-stamped "
+            f"({', '.join(reasons)})"
         )
     by_note = Counter(row["note"] for row in restamps.notes)
     for note, count in sorted(by_note.items()):
@@ -1221,9 +1323,7 @@ class RetentionArchiveHandler:
                 removed = self._unsupersede(target_id, doc_id)
                 if removed is not None:
                     cleared.append(target_id)
-                    cleared_stamps.append(
-                        {"target_id": target_id, "lifecycle": removed}
-                    )
+                    cleared_stamps.append({"target_id": target_id, **removed})
         except Exception as exc:
             # Re-raised after the event: what was written stays written.
             unfinished = exc
@@ -1317,8 +1417,10 @@ class RetentionArchiveHandler:
     def _unsupersede(self, target_id: str, successor_id: str) -> dict[str, Any] | None:
         """Clear ``target_id``'s stamp if it still names ``successor_id``.
 
-        Returns the removed lifecycle record, or ``None`` when nothing was
-        cleared.
+        Returns what the event records of the clear, ``lifecycle`` (the
+        removed record) and ``content_sha256`` (the body it was removed
+        from, which a restore compares before putting the stamp back), or
+        ``None`` when nothing was cleared.
         """
         store = self._registry.knowledge.document_store
         row = visible_document(store, target_id, clearance=self._clearance)
@@ -1326,7 +1428,7 @@ class RetentionArchiveHandler:
             return None
         removed = dict((row.get("metadata") or {})[LIFECYCLE_KEY])
         write_document_lifecycle(self._registry, target_id, row, None)
-        return removed
+        return {"lifecycle": removed, "content_sha256": _content_digest(row["content"])}
 
 
 def _archive_message(doc_id: str, *, already: bool, cleared: list[str]) -> str:

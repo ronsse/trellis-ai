@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tests.cli_output import plain
+from trellis.mutate.handlers import retention_handlers
 from trellis.mutate.policy_source import POLICY_FILENAME
 from trellis.retrieve.lifecycle import declared_successor, is_archived
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
@@ -231,7 +233,9 @@ class TestRestoreRestamps:
     def test_no_archive_event_is_named_in_both_formats(
         self, registry: StoreRegistry
     ) -> None:
-        archived = Lifecycle(state="archived").model_dump(mode="json")
+        archived = Lifecycle(
+            state="archived", valid_until=datetime(2026, 1, 1, tzinfo=UTC)
+        ).model_dump(mode="json")
         _put(registry, "doc-a", {LIFECYCLE_KEY: archived})
         _put(registry, "doc-b", {LIFECYCLE_KEY: archived})
 
@@ -243,6 +247,38 @@ class TestRestoreRestamps:
         assert body["restamp_notes"] == [
             {"doc_id": "doc-b", "note": "no_archive_event"}
         ]
+
+    def test_a_batch_that_fails_part_way_reports_its_restamps(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The failure JSON keeps what was re-stamped before the failure."""
+        _put(registry, "doc-a")
+        _stamp(registry, "doc-old-a", "doc-a")
+        assert _json("doc-a", "--reason", "withdrawn")[0] == EXIT_OK
+        handler = retention_handlers.RetentionRestoreHandler
+        real_restore = handler._restore
+
+        def failing_restore(self: Any, item_id: str, *args: Any) -> Any:
+            if item_id == "doc-boom":
+                message = "store went away"
+                raise RuntimeError(message)
+            return real_restore(self, item_id, *args)
+
+        monkeypatch.setattr(handler, "_restore", failing_restore)
+
+        code, body = _restore_json(
+            "--item-id", "doc-a", "--item-id", "doc-boom", "--reason", "undo"
+        )
+        text = _restore_text("--item-id", "doc-boom", "--reason", "undo")
+
+        assert code != EXIT_OK
+        assert text.exit_code == code, text.output
+        assert body["status"] == "failed"
+        assert body["restamped"] == [
+            {"target_id": "doc-old-a", "successor_id": "doc-a"}
+        ]
+        assert body["restamp_skipped"] == []
+        assert body["restamp_notes"] == []
 
     @pytest.mark.parametrize("target", MARKUP_IDS)
     def test_a_restamped_id_prints_verbatim(

@@ -587,10 +587,12 @@ def restore(
     A restored document that ``curate archive`` withdrew as a successor gets
     back the superseded stamps that archive cleared, so the documents it had
     replaced are withheld again. A target that was since deleted, archived,
-    re-stamped or given another lifecycle is not re-stamped; each one is
-    named with its reason in ``warnings`` and in the JSON
-    ``restamp_skipped``. ``restamp_notes`` names a restored document with no
-    archive record to rebuild from.
+    rewritten, re-stamped or given another lifecycle is not re-stamped; each
+    one is named with its reason in ``warnings`` and in the JSON
+    ``restamp_skipped`` (one already carrying the stamp only in the JSON).
+    ``restamp_notes`` names a restored document with no archive record to
+    rebuild from. The JSON of a batch that failed part-way carries the same
+    three keys when its audit event does.
     """
     ids = list(item_id)
     if from_file:
@@ -626,12 +628,23 @@ def restore(
 
     if result.status in (CommandStatus.FAILED, CommandStatus.REJECTED):
         if output_format == "json":
+            # A batch that failed part-way may already have re-stamped what
+            # it restored before the failure; report it when the event says.
+            failed_record = (
+                _event_record(registry, EventType.RETENTION_RESTORED, result.command_id)
+                or {}
+            )
             emit_json(
                 {
                     "status": result.status.value,
                     "command_id": result.command_id,
                     "message": result.message,
                     "warnings": list(result.warnings),
+                    **{
+                        key: failed_record[key]
+                        for key in _RESTAMP_KEYS
+                        if key in failed_record
+                    },
                 }
             )
         else:
@@ -651,10 +664,7 @@ def restore(
                 "command_id": result.command_id,
                 "message": result.message,
                 "warnings": list(result.warnings),
-                **{
-                    key: record.get(key) if record else None
-                    for key in ("restamped", "restamp_skipped", "restamp_notes")
-                },
+                **{key: record.get(key) if record else None for key in _RESTAMP_KEYS},
             }
         )
     else:
@@ -728,6 +738,11 @@ def archive(
         _print_warnings(result.warnings)
     if refused:
         raise typer.Exit(code=refusal_exit_code(result))
+
+
+#: The ``RETENTION_RESTORED`` payload keys ``curate restore --format json``
+#: reports.
+_RESTAMP_KEYS = ("restamped", "restamp_skipped", "restamp_notes")
 
 
 def _event_record(
