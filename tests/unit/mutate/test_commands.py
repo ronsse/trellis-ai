@@ -107,7 +107,9 @@ class TestOperation:
         # handled only by trellis.mutate.build_api_keys_executor, never
         # create_curate_handlers, so execute_mutation and POST
         # /commands/batch cannot mint, revoke or update a key)
-        assert len(Operation) == 36
+        # + RETENTION_ARCHIVE (archive one named document, clearing any
+        # superseded stamp that names it as successor, #1358)
+        assert len(Operation) == 37
 
 
 class TestCommand:

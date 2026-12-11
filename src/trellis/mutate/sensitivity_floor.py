@@ -174,10 +174,10 @@ def targeted_document_ids(command: Command) -> list[str]:
         evidence = args.get("evidence")
         doc_id = evidence.get("doc_id") if isinstance(evidence, dict) else None
         return [doc_id] if isinstance(doc_id, str) and doc_id else []
-    # ``classification.set`` and ``classification.tag_regulatory`` are
-    # deliberately absent: their handlers read the target through
-    # :func:`visible_document` and answer an above-clearance document as not
-    # found, which a Stage-2 refusal would contradict.
+    # ``classification.set``, ``classification.tag_regulatory`` and
+    # ``retention.archive`` are deliberately absent: their handlers read the
+    # target through :func:`visible_document` and answer an above-clearance
+    # document as not found, which a Stage-2 refusal would contradict.
     if op == Operation.RETENTION_RESTORE:
         item_ids = args.get("item_ids")
         if not isinstance(item_ids, list):
