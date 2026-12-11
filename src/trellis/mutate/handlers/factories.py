@@ -66,7 +66,8 @@ def create_curate_handlers(
     ``clearance`` is the caller's document clearance; the handlers that decide
     a document's label (``evidence.ingest``, ``classification.set``) refuse
     against it, ``retention.archive`` reads the document it names and every
-    row it un-supersedes at it, and the graph writers that keep an
+    row it un-supersedes at it, ``retention.restore`` reads every target it
+    re-stamps at it, and the graph writers that keep an
     ``evidence_ref`` (``entity.create``, ``entity.update``,
     ``observation.record``) read the document it names at that clearance. The
     default is trusted-local, which clears everything.
@@ -101,7 +102,9 @@ def create_curate_handlers(
         Operation.MEASUREMENT_RECORD: MeasurementRecordHandler(registry),
         Operation.REDACTION_APPLY: RedactionApplyHandler(registry),
         Operation.RETENTION_PRUNE: RetentionPruneHandler(registry),
-        Operation.RETENTION_RESTORE: RetentionRestoreHandler(registry),
+        Operation.RETENTION_RESTORE: RetentionRestoreHandler(
+            registry, clearance=clearance
+        ),
         Operation.RETENTION_ARCHIVE: RetentionArchiveHandler(
             registry, clearance=clearance
         ),

@@ -647,6 +647,11 @@ _ALLOWED_UNREADABLE_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
         "build_evidence_ingest_command_from_args",
         "requested_by",
     ): (1, _PASSTHROUGH_REASON),
+    (
+        "src/trellis/mutate/handlers/retention_handlers.py",
+        "RetentionRestoreHandler._restamp_one",
+        "command.requested_by",
+    ): (1, _PASSTHROUGH_REASON),
     ("src/trellis/mutate/name_aliases.py", "_command", "requested_by"): (
         1,
         _PASSTHROUGH_REASON,
