@@ -760,6 +760,12 @@ class RetentionRestoreHandler:
     can be un-archived into a ``current`` row with no content or no node
     (#957).
 
+    A third refusal, ``retention_restore_superseded_successor``, covers a
+    correction successor that a later ``apply`` of the same proposal
+    replaced with another, still-live successor: restoring it would serve
+    two copies of the corrected text (#1380,
+    :meth:`_refuse_superseded_successor`). It has no override flag.
+
     **A restored document gets back the superseded stamps its archival
     cleared** (``retention.archive``, #1372). The stamps are read from the
     ``cleared_stamps`` of every ``RETENTION_ARCHIVED`` event for the document
@@ -927,6 +933,56 @@ class RetentionRestoreHandler:
                 msg, errors=[msg], code="retention_restore_redaction_tombstone"
             )
 
+    def _refuse_superseded_successor(self, item_id: str) -> None:
+        """Refuse to restore a correction successor a later apply replaced (#1380).
+
+        ``item_id`` is a successor an ``apply`` declared, and that proposal was
+        since applied with another successor that is not archived, so both
+        would be served holding the corrected text. Ownership is the
+        correction's own events (:func:`finished_with_another_successor`),
+        the record ``apply`` decides by; the ``stamped_by_other`` re-stamp
+        skip sees only a successor whose archival cleared a stamp, and an
+        interrupted apply can write a successor without ever stamping.
+
+        The live successor is read at any label, since a duplicate served to
+        anyone is the defect. Below ``restricted`` the refusal names neither
+        it nor the proposal, which the caller may not be able to read (the
+        #1383 rule :data:`_COUNTED_BELOW_RESTRICTED` applies to re-stamps).
+        There is no override: withdrawing the later successor first is the
+        way to have this one back.
+        """
+        from trellis.feedback.corrections import (  # noqa: PLC0415
+            finished_with_another_successor,
+        )
+
+        found = finished_with_another_successor(
+            self._registry.operational.event_log, item_id
+        )
+        if found is None:
+            return
+        proposal_id, successor_id = found
+        later = self._registry.knowledge.document_store.get(successor_id)
+        if later is None or is_archived(later.get("metadata")):
+            return
+        if self._clearance == "restricted":
+            named = (
+                f"correction {proposal_id} was since applied with {successor_id}, "
+                f"which is live and holds the corrected text, so both would be "
+                f"served. If {item_id} is really wanted, withdraw {successor_id} "
+                f"first with trellis curate archive, then restore {item_id}"
+            )
+        else:
+            named = (
+                "the correction that wrote it was since applied with 1 other "
+                "successor, which is live and holds the corrected text, so both "
+                "would be served. If it is really wanted, that successor must be "
+                "withdrawn first; an operator at restricted clearance sees which"
+            )
+        msg = f"retention.restore will not un-archive {item_id}: {named}"
+        raise ValidationError(
+            msg, errors=[msg], code="retention_restore_superseded_successor"
+        )
+
     def _restore(self, item_id: str, command: Command, restamps: _RestampLog) -> bool:
         """Un-archive one item. Returns False if it was not archived.
 
@@ -959,6 +1015,7 @@ class RetentionRestoreHandler:
             if not isinstance(record, dict) or record.get("state") != ARCHIVED_STATE:
                 return False
             self._refuse_unrestorable_row(item_id, doc)
+            self._refuse_superseded_successor(item_id)
             metadata[LIFECYCLE_KEY] = current
             # Metadata-only, and unmasked (#406). Restore exists to make the
             # item servable again, so unlike the archive it undoes there is

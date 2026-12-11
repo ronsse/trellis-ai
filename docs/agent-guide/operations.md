@@ -3085,6 +3085,21 @@ reason in the `RETENTION_RESTORED` payload's `restamp_skipped`, and named in
 | `malformed_record` | The recorded stamp does not name the restored document |
 | `restamp_failed` | The governed write was refused or failed, or a store read raised before the target was judged; below `restricted` it is counted, never named, because the fault can fire before the target's visibility is known |
 
+Restore refuses one document outright, with no override flag: a correction
+successor that a later `apply` of the same proposal replaced with another
+successor that is still live. Restoring it would serve both copies of the
+corrected text. The ownership record is the correction's own events
+(`CORRECTION_APPLY_STARTED` naming the document, then `CORRECTION_APPLIED`
+naming a different successor), so the refusal holds whether or not the earlier
+apply had stamped the target. The id is listed in `refused_items` with code
+`retention_restore_superseded_successor`, and nothing is written. At
+`restricted` the message names the proposal and the later successor and says to
+withdraw it with `trellis curate archive` first; restoring the earlier one then
+succeeds and re-stamps the target. Below `restricted` it names neither, since
+the later successor carries the target's label, and counts it instead. To keep
+the later successor, leave the earlier one archived. A successor whose
+replacement is itself archived restores as before.
+
 An operator at `restricted` finds a target that was counted rather than named in
 two places. The `RETENTION_ARCHIVED` event of the archive being undone lists every
 stamp it cleared in `cleared_stamps` (`target_id`, the old `lifecycle`,
@@ -3180,7 +3195,7 @@ is the proposal's own (see
 | 2 | absent | No such proposal, a blank `--reason` on `reject`, or `list --status` with a value other than `pending`, `applied` or `rejected`. |
 | 2 | a `propose_correction` reason (`target_archived`, `target_superseded`, `secret_detected`, ...) | A check the proposal passed no longer holds, and no earlier apply of it left a document; nothing was written. |
 | 2 | a `propose_correction` reason, plus `target_id`, `successor_id`, `successor_archived` and `live_successor_ids` | A check now fails and an earlier, interrupted apply left a successor: either a resume (it wrote and stamped the target) or an apply after one that wrote but did not stamp, or whose stamp an archive of the target replaced. `successor_id` is the own successor finishing would stamp, or null when there is none or the target is missing. `live_successor_ids` lists every successor earlier applies left that is not archived, oldest first; all of them stay served. See [Recovering a refused resume](#recovering-a-refused-resume). |
-| 2 | `content_exists` | Another document already holds the corrected text; `existing_id` names it. A successor an earlier apply of this proposal wrote that holds the text under a label below the target's and has been archived since is not counted. |
+| 2 | `content_exists`, plus `existing_id` and `existing_archived` | Another document already holds the corrected text; `existing_id` names it, and `existing_archived` says whether it is archived. An archived one refuses too, and archiving the holder does not clear the refusal: a hash lookup can answer with either of two rows holding the same text (exact dedup on `save_memory` and evidence ingest would point at the archived one), and restoring it later would serve two copies. Reject the proposal; if the holder should replace the target, restore it first when archived, then call `save_memory(content=<the corrected text>, supersedes=<target_id>)`, which reuses the holder as the successor and stamps the target. A successor an earlier apply of this proposal wrote that holds the text under a label below the target's and has been archived since is not counted. |
 | 2 | `successor_label_mismatch`, plus `target_id`, `target_classification`, `mismatched_successor_ids`, `successor_classifications`, `successor_id` (null) and `live_successor_ids` | No successor is own, and a live successor an earlier apply of this proposal wrote still holds the corrected text under a label below the target's: its label was lowered, or the target was relabelled higher, after the apply. `mismatched_successor_ids` names each such successor, oldest first, and `successor_classifications` maps each to its sensitivity; `target_classification` is the target's. Apply neither finishes with it nor raises its label, which would be an access-policy write hiding it from lower-clearance readers. Archive each with `trellis curate archive <id> --reason ...` and re-run `apply`, which then writes a new successor under the target's label (or finishes with an own successor, when the stamp named a mismatched one beside it; when that own successor is archived, the message says to restore it first, since otherwise the re-run refuses as `successor_archived`); or reject the proposal and archive every id in `live_successor_ids`. When the target is stamped superseded by such a successor this refusal comes before the re-run checks, since only archiving it clears that stamp; otherwise a failed check is named first. See [Recovering a refused resume](#recovering-a-refused-resume). |
 | 2 | `successor_archived`, plus `target_id`, `successor_id` and `live_successor_ids` | Every re-run check passes, but the successor `apply` would finish with (on a resume, the one the target is stamped superseded by; otherwise this proposal's newest own successor, which a successor whose text or label changed since is not) has been archived; `successor_id` names it. `live_successor_ids` lists every other successor earlier applies left that is not archived, oldest first; each is served beside the target. Reject and archive every id in `live_successor_ids`, or restore `successor_id`, re-run `apply` and then archive them. |
 | 3 | absent | A policy rejected the apply intent, the corrected memory or the verdict. A rejected verdict carries `successor_id`: the successor was written and the target stamped. |
@@ -3218,6 +3233,9 @@ since is not own. `successor_id` is null for one of two causes:
   restore one of those successors while that `apply` runs: a restore landing
   between its read of the archived successors and its write leaves two
   documents holding the corrected text served.
+  Once `apply` has finished with a new successor, `trellis curate restore` of
+  the earlier, archived one is refused (`retention_restore_superseded_successor`,
+  see [Restore re-stamps](#restore-re-stamps)).
 - The target is missing, so ownership, which compares labels with the
   target's, cannot be judged. The message then says only to restore the target
   and run `apply` again, and the archive rule below does not apply yet: which

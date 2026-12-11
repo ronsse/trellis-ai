@@ -570,3 +570,80 @@ class TestAForgedSuccessorIsNeverApplied:
         assert declared_successor(docs.get(TARGET)["metadata"]) is None
         assert _content_state(temp_registry) == before
         assert _applied(temp_registry) == []
+
+
+def _retention(reg: StoreRegistry, operation: Any, args: dict[str, Any]) -> None:
+    from trellis.mutate import Command, CommandStatus, build_curate_executor
+
+    result = build_curate_executor(reg, clearance="restricted").execute(
+        Command(
+            operation=operation,
+            args=args,
+            target_type="document",
+            requested_by="test",
+        )
+    )
+    assert result.status is CommandStatus.SUCCESS, result.message
+
+
+class TestAnArchivedHolderOfTheText:
+    """#1380: the ``content_exists`` advice, followed end to end, serves one copy."""
+
+    def test_following_the_advice_serves_exactly_one_copy(
+        self, temp_registry: StoreRegistry
+    ) -> None:
+        import trellis_cli.curate_corrections as corrections_mod
+        from trellis.mutate import Operation
+        from trellis.retrieve.lifecycle import declared_successor, is_archived
+
+        docs = temp_registry.knowledge.document_store
+        _seed(temp_registry)
+        docs.put("doc-foreign", X_TEXT, {"title": "Calibration, revised"})
+        _retention(
+            temp_registry,
+            Operation.RETENTION_ARCHIVE,
+            {"doc_id": "doc-foreign", "reason": "tidy"},
+        )
+        with as_stdio():
+            pid = _pid(propose_correction(TARGET, X_TEXT, REASON))
+
+        # Refused, and archiving was already done: it does not clear it.
+        with pytest.raises(corrections_mod._RefusedError) as excinfo:
+            corrections_mod.apply_correction(temp_registry, pid, reason="checked")
+        refusal = excinfo.value
+        assert refusal.extra["refusal"] == "content_exists"
+        assert refusal.extra["existing_id"] == "doc-foreign"
+        assert refusal.extra["existing_archived"] is True
+        assert "Reject the proposal" in refusal.message
+
+        # Follow the advice: reject, restore the holder, supersede with it.
+        corrections_mod.reject_correction(temp_registry, pid, reason="use the other")
+        _retention(
+            temp_registry,
+            Operation.RETENTION_RESTORE,
+            {"item_ids": ["doc-foreign"], "reason": "it is the replacement"},
+        )
+        with as_stdio():
+            save_memory(content=X_TEXT, supersedes=TARGET)
+
+        # Re-running apply writes nothing: the proposal is resolved.
+        count = docs.count()
+        with pytest.raises(corrections_mod._RefusedError):
+            corrections_mod.apply_correction(temp_registry, pid, reason="checked")
+        assert docs.count() == count
+
+        holders = [
+            d["doc_id"]
+            for d in docs.list_documents(limit=100)
+            if d["content"] == X_TEXT and not is_archived(d.get("metadata"))
+        ]
+        assert holders == ["doc-foreign"]
+        assert declared_successor(docs.get(TARGET)["metadata"]) == "doc-foreign"
+        with as_stdio():
+            get_context(INTENT)
+            served = _pack_ids(temp_registry)
+            get_context("marigoldsentinel")
+            sentinel = _pack_ids(temp_registry)
+        assert "doc-foreign" in served
+        assert TARGET not in served
+        assert sentinel == ["doc-foreign"]

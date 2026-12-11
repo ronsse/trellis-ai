@@ -440,6 +440,35 @@ def apply_started_successor_ids(event_log: EventLog, proposal_id: str) -> list[s
     return ids
 
 
+def finished_with_another_successor(
+    event_log: EventLog, doc_id: str
+) -> tuple[str, str] | None:
+    """``(proposal_id, successor_id)`` when a later apply replaced ``doc_id``.
+
+    ``doc_id`` is a successor an ``apply`` of that proposal declared before
+    writing (``CORRECTION_APPLY_STARTED``, the ownership record), and the
+    proposal's ``CORRECTION_APPLIED`` verdict names a different successor.
+    ``None`` when ``doc_id`` is no proposal's declared successor, when no such
+    proposal was applied, or when it was applied with ``doc_id`` itself.
+    """
+    rows = event_log.get_events(
+        event_type=EventType.CORRECTION_APPLY_STARTED,
+        payload_filters={"successor_id": doc_id},
+        limit=MAX_APPLY_STARTS,
+    )
+    for event in rows:
+        proposal_id = event.payload.get("proposal_id")
+        if not isinstance(proposal_id, str) or event.entity_id != proposal_id:
+            continue
+        resolved = _resolution_event(event_log, proposal_id)
+        if resolved is None or resolved.event_type != EventType.CORRECTION_APPLIED:
+            continue
+        finished = resolved.payload.get("successor_id")
+        if isinstance(finished, str) and finished and finished != doc_id:
+            return proposal_id, finished
+    return None
+
+
 def list_proposals(
     event_log: EventLog,
     *,

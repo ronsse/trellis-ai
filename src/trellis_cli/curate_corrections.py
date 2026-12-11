@@ -45,7 +45,12 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   archive`` and re-running apply finishes the correction with a new
   successor: an archived label-mismatched successor is ignored when apply
   asks whether another document holds the corrected text
-  (``content_exists``), which still refuses for any other document.
+  (``content_exists``), which still refuses for any other document, archived
+  or not (#1380): its advice is to reject the proposal, and to supersede the
+  target with that document if it should be the replacement. Once apply has
+  finished, ``trellis curate restore`` refuses to restore an earlier,
+  replaced successor while the finishing one is live
+  (``retention_restore_superseded_successor``).
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it, and the
@@ -879,18 +884,12 @@ def _apply_locked(
             # Any other document with the same text could be one the target
             # superseded (a revert, closing a cycle), an archived, chunk or
             # trace-summary row, or a row under a lower label, whatever its
-            # metadata claims.
-            existing_id = str(existing["doc_id"])
-            msg = (
-                f"cannot apply {proposal_id}: document {existing_id} already holds "
-                "the corrected text, and only a successor this proposal wrote is "
-                "reused; reject the proposal or resolve that document by hand"
-            )
-            raise _RefusedError(
-                msg,
-                EXIT_VALIDATION,
-                refusal="content_exists",
-                existing_id=existing_id,
+            # metadata claims. An archived one refuses too (#1380): a new
+            # successor beside it would leave two rows with one hash, which
+            # hash dedup can answer with the archived one and a restore
+            # would serve twice.
+            raise _content_exists_refusal(
+                proposal, str(existing["doc_id"]), existing.get("metadata")
             )
         successor_id = generate_ulid()
         _record_apply_started(registry, proposal, successor_id)
@@ -942,6 +941,44 @@ def _apply_locked(
         raise _RefusedError(msg, EXIT_STORE, successor_id=successor_id)
     return _record_applied(
         registry, proposal, started_ids, reason=reason, successor_id=successor_id
+    )
+
+
+def _content_exists_refusal(
+    proposal: CorrectionProposal, existing_id: str, metadata: Any
+) -> _RefusedError:
+    """The ``content_exists`` refusal, with advice that actually clears it.
+
+    Archiving the other document does not: an archived row still holds the
+    text, so apply refuses it as before. Only the proposal's verdict resolves
+    the refusal, so the advice is to reject it, and to make the other document
+    the target's replacement through the existing supersede path if that is
+    what was wanted.
+    """
+    archived = is_archived(metadata)
+    held = (
+        f"document {existing_id} already holds the corrected text "
+        f"({'archived' if archived else 'live'}), and only a successor this "
+        "proposal wrote is reused"
+    )
+    restore = (
+        f"restore {existing_id} with trellis curate restore, then " if archived else ""
+    )
+    msg = (
+        f"cannot apply {proposal.proposal_id}: {held}. Archiving {existing_id} "
+        "does not clear this: an archived document still holds the text, and "
+        "restoring it later would serve a second copy. Reject the proposal; if "
+        f"{existing_id} should replace {proposal.target_id}, {restore}stamp "
+        f"{proposal.target_id} superseded by it with save_memory(content=<the "
+        f"corrected text>, supersedes={proposal.target_id}), which reuses "
+        f"{existing_id} as the successor"
+    )
+    return _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal="content_exists",
+        existing_id=existing_id,
+        existing_archived=archived,
     )
 
 
