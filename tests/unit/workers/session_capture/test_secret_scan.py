@@ -1082,27 +1082,102 @@ def test_a_pair_inside_an_earlier_values_run_is_still_judged(line: str) -> None:
     assert _KV in secret_scan.scan(line)
 
 
-def test_an_exempt_first_pair_still_hides_nothing_after_many_nested_names() -> None:
-    # Up to the nesting cap, every name inside the run is judged; the pair
-    # sits after fifteen cursor pairs on one unbroken run.
-    line = "?" + "page_token=window&" * 15 + "db_password=" + _mixed_1370(10)
+@pytest.mark.parametrize("pairs", [15, 17, 40, 100])
+@pytest.mark.parametrize("cursor", ["pageToken=window&", "page_token=window&"])
+def test_an_exempt_first_pair_still_hides_nothing_after_many_nested_names(
+    cursor: str, pairs: int
+) -> None:
+    # Every name inside the run is judged, however many exempt pairs come
+    # first; a cap of 16 nested matches once skipped the pair from 17 on.
+    line = "?" + cursor * pairs + "db_password=" + _mixed_1370(10)
     assert _KV in secret_scan.scan(line)
+
+
+def test_a_dense_run_of_non_hits_hides_nothing() -> None:
+    # Twenty short non-hits (a dot fails the value shape) inside one
+    # 256-character window, then a credential: every name is judged, with no
+    # count of matches after which the rest of a value is skipped.
+    line = "aToken=x." * 20 + "db_password=" + _mixed_1370(10)
+    assert _KV in secret_scan.scan(line)
+
+
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_a_value_over_256_characters_is_judged_on_its_first_256(name: str) -> None:
+    # The value is read up to 256 characters; a 400-character random
+    # credential is a hit on that prefix.
+    value = _mixed_1370(400)
+    assert _KV in secret_scan.scan(f"{name}={value}")
+    assert _KV in secret_scan.scan(f'"{name}": "{value}"')
+
+
+_WORDS_1370 = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+
+
+def _word_slug_1370(length: int, sep: str = "-") -> str:
+    """Lowercase words joined by *sep*, cut to *length* characters."""
+    words = (_WORDS_1370[i % len(_WORDS_1370)] for i in range(length))
+    return sep.join(words)[:length].rstrip(sep)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        _word_slug_1370(260),
+        _word_slug_1370(260, "_"),
+        _word_slug_1370(260, "_").upper(),
+        "/usr/local" * 26,
+        "1" * 260,
+        "$" + "A" * 260,
+    ],
+    ids=["words", "snake_ident", "upper_ident", "path", "digits", "reference"],
+)
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_a_cut_value_is_not_exempted_by_its_prefix(name: str, prefix: str) -> None:
+    # The first 256 characters have an exempt shape, the rest is random: the
+    # whole value is a credential, and a cut value is judged by shape alone.
+    value = prefix + _mixed_1370(8)
+    assert _KV in secret_scan.scan(f"{name}={value}")
+
+
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_a_cut_value_still_needs_the_credential_shape(name: str) -> None:
+    # Code punctuation in the first 256 characters is not a value.
+    assert _KV not in secret_scan.scan(f"{name}=" + "settings.value" * 30)
+
+
+@pytest.mark.parametrize("name", ["db_password", "dbPassword"])
+def test_an_exempt_value_of_exactly_256_characters_is_not_cut(name: str) -> None:
+    # A value that ends at the bound is whole, so its exemptions still apply.
+    value = "/usr/local" * 25 + "/usr/l"
+    assert len(value) == 256
+    assert _KV not in secret_scan.scan(f"{name}={value} next")
+    assert _KV not in secret_scan.scan(f'"{name}": "{value}"')
 
 
 @pytest.mark.parametrize(
     "unit",
-    ["aToken=", "pageToken=", "page_token=x&", "next_token=", "dbPassword=."],
+    [
+        "aToken=",
+        "pageToken=",
+        "page_token=x&",
+        "next_token=",
+        "dbPassword=.",
+        "pageToken=abcdefg&",
+        "aToken=" + "b" * 300 + " ",
+    ],
     ids=[
         "camel_token_assign",
         "camel_cursor_assign",
         "snake_cursor_pairs",
         "snake_cursor_assign",
         "camel_password_dot",
+        "camel_cursor_pairs",
+        "camel_token_300_run",
     ],
 )
 def test_resuming_after_the_name_stays_linear(unit: str) -> None:
-    # Every match here starts inside the first one's value; without the cap on
-    # nested matches each would rescan the rest of the line.
+    # Every match here starts inside an earlier one's value; without the
+    # 256-character bound on a value each would rescan the rest of the line.
     def timed(length: int) -> float:
         text = (unit * (length // len(unit) + 1))[:length]
         started = time.perf_counter()

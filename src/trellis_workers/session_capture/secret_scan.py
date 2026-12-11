@@ -133,6 +133,9 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
 }
 
+#: The most characters of a value :data:`_KEY_VALUE_WIDENED_RE` reads.
+_MAX_VALUE_CHARS = 256
+
 #: The shapes ``key_value_secret`` gained in #1329: a name that ends in the
 #: keyword after a ``_`` prefix (``MY_SERVICE_API_KEY=``, ``db_password:``;
 #: a ``-`` prefix such as ``db-password`` already matched the original
@@ -157,6 +160,12 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
 #: the plain JSON form. A third level of serialization (a quote after seven
 #: backslashes) is still not matched.
 #:
+#: A value is read up to :data:`_MAX_VALUE_CHARS` characters (#1370), which
+#: keeps the search linear when a non-hit resumes after its name
+#: (:func:`_has_widened_key_value`): each match reads at most that far past
+#: its name. A longer value is judged on its first 256 characters, by their
+#: shape alone (:func:`_is_widened_hit`).
+#:
 #: No repeated group may sit in front of the keyword: an earlier
 #: ``(?:[A-Za-z0-9]+[_-])*`` prefix backtracked quadratically, so one long
 #: line of ``snake_case_`` text took minutes to scan. Every repeat here is
@@ -166,8 +175,11 @@ _KEY_VALUE_WIDENED_RE = re.compile(
     rf"(?P<keyword>{_KEY_VALUE_KEYWORDS})"
     rf"|(?-i:(?<=[a-z0-9])(?P<camel>{_KEY_VALUE_CAMEL_KEYWORDS})))"
     r"\b\\{0,3}['\"]?\s*[:=]\s*\\{0,3}['\"]?"
-    r"(?P<value>[^\s'\"]{6,})"
+    rf"(?P<value>[^\s'\"]{{6,{_MAX_VALUE_CHARS}}})"
 )
+
+#: A character that would have extended a value past :data:`_MAX_VALUE_CHARS`.
+_VALUE_CHAR_RE = re.compile(r"[^\s'\"]")
 
 #: Punctuation a value picks up from the sentence or structure around it,
 #: including the backtick that closes a Markdown code span and the backslash
@@ -385,40 +397,38 @@ def _has_widened_key_value(text: str) -> bool:
     # A value runs to the next space or quote, so it can swallow a later pair
     # on the same line (``?pageToken=x&access_token=...``). When a match is
     # not a hit, the search resumes just after its name, not after its value,
-    # so a pair inside that value is still judged (#1370). Every match that a
-    # resume from the end of the value would find is still found: a value
-    # ends at a space, a quote or the end of the text, so no name straddles
-    # that end. Matches that start inside the first match's value share its
-    # value run, so each costs up to that run again; after
-    # _MAX_NESTED_MATCHES of them the search jumps to the first match's end,
-    # where a resume after the value would have gone, and the scan stays
-    # linear.
+    # so a pair inside that value is still judged (#1370). Resuming there
+    # skips no match: a name that starts inside another name must end where
+    # it does, since only escapes, a quote and spaces come before the ``:``
+    # or ``=``, so the two assign the same value. The value is bounded to
+    # _MAX_VALUE_CHARS, so each match reads at most that far past its name,
+    # and the scan stays linear with no cap on how many matches share a run.
     pos = 0
-    region_end = 0
-    nested = 0
     while (match := _KEY_VALUE_WIDENED_RE.search(text, pos)) is not None:
         if _is_widened_hit(text, match):
             return True
-        if match.start() >= region_end:
-            region_end, nested = match.end(), 0
-        else:
-            nested += 1
         name = "camel" if match.group("camel") is not None else "keyword"
         pos = match.end(name)
-        if nested >= _MAX_NESTED_MATCHES:
-            pos = max(pos, region_end)
     return False
 
 
-#: How many matches starting inside one match's value are judged before the
-#: search skips to that value's end (:func:`_has_widened_key_value`).
-_MAX_NESTED_MATCHES = 16
-
-
 def _is_widened_hit(text: str, match: re.Match[str]) -> bool:
-    """``True`` iff one :data:`_KEY_VALUE_WIDENED_RE` *match* is a hit."""
-    value = _unwrap_uuid(match.group("value").rstrip(_VALUE_TRIM))
-    if not _is_credential_value(value):
+    """``True`` iff one :data:`_KEY_VALUE_WIDENED_RE` *match* is a hit.
+
+    A value cut at :data:`_MAX_VALUE_CHARS` is judged on that prefix by its
+    shape alone. The value exemptions (a reference, no letter, built of
+    words, an identifier, a tag or a path) each describe the whole value, and
+    a prefix can have the shape when the rest does not (a path of 260
+    characters, then a random tail), so a cut value is not exempted by them.
+    The name rules still apply.
+    """
+    raw = match.group("value")
+    value = _unwrap_uuid(raw.rstrip(_VALUE_TRIM))
+    cut = len(raw) == _MAX_VALUE_CHARS and bool(_VALUE_CHAR_RE.match(text, match.end()))
+    if cut:
+        if not _VALUE_SHAPE_RE.fullmatch(value):
+            return False
+    elif not _is_credential_value(value):
         return False
     camel = match.group("camel")
     keyword = camel if camel is not None else match.group("keyword")
