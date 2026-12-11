@@ -16,7 +16,9 @@ The regex classes are the ones named in the #255 implementation guide:
   and (#1329) a prefixed name (``MY_SERVICE_API_KEY=...``) or a quoted one
   (``"api_key": "..."``). The two added shapes take only a credential-shaped
   value: not code, a template, a placeholder, a reference, a number or words
-  (see :func:`_has_widened_key_value`); the original shapes exempt nothing.
+  (see :func:`_has_widened_key_value`), except that a value cut at 256
+  characters is judged by its credential shape alone; the original shapes
+  exempt nothing.
   The keyword matches in any case, so ``apiKey: ...`` or ``authToken: ...``
   is a hit, and (#1370) so is a camelCase name ending in the Capitalised
   keyword (``accessToken: ...``, ``githubToken: ...``) and an escaped-JSON
@@ -374,6 +376,12 @@ def _has_widened_key_value(text: str) -> bool:
       (:data:`_NON_CREDENTIAL_TOKEN_UUID_RE`) under a name that does not end
       in ``access_token`` or ``refresh_token``, nor ``token`` under a cursor
       or tokenizer prefix (:data:`_NON_CREDENTIAL_TOKEN_PREFIX_RE`).
+
+    A value cut at :data:`_MAX_VALUE_CHARS` characters (the next character
+    would have extended it) skips every value rule above except the shape
+    check: its first 256 characters are judged by :data:`_VALUE_SHAPE_RE`
+    alone, since the reference, no-letter, word and identifier, tag and path
+    rules describe a whole value. The ``token`` name rules still apply.
 
     A UUID after opening braces or parentheses (``{uuid}``, the registry and
     .NET form, ``{{uuid}}``, ``({uuid})``) is judged as the bare UUID (#1363,

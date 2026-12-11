@@ -1145,6 +1145,20 @@ def test_a_cut_value_still_needs_the_credential_shape(name: str) -> None:
     assert _KV not in secret_scan.scan(f"{name}=" + "settings.value" * 30)
 
 
+@pytest.mark.parametrize("name", ["next_token", "pageToken"])
+def test_a_cut_value_still_obeys_the_token_name_rules(name: str) -> None:
+    # Cutting skips the value rules, never the name rules: a cursor stays a
+    # cursor however long its value.
+    assert _KV not in secret_scan.scan(f"{name}=" + _mixed_1370(300))
+
+
+def test_a_trimmed_tail_across_the_bound_is_judged_trimmed() -> None:
+    # 255 random characters then ``),``: the read stops at 256 inside the
+    # trailing punctuation, and the shape check runs on the trimmed value.
+    line = "db_password=" + _mixed_1370(255) + "),"
+    assert _KV in secret_scan.scan(line)
+
+
 @pytest.mark.parametrize("name", ["db_password", "dbPassword"])
 def test_an_exempt_value_of_exactly_256_characters_is_not_cut(name: str) -> None:
     # A value that ends at the bound is whole, so its exemptions still apply.
