@@ -22,8 +22,11 @@
         "gold_rows": 0,
         "gold_rows_excluded_not_judged": 3,
         "gold_transcripts_not_judged": 0,
+        "greedy_matched": 0,
+        "greedy_precision": null,
+        "greedy_recall": null,
         "matched": 0,
-        "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+        "matcher": "optimal one-to-one assignment over accepted candidates (most pairs, then highest total score, remaining ties by content, not order): evidence-quote containment (contained side >= 20 chars) scores 1.0, else normalised token Jaccard >= 0.5; greedy_* figures: the matcher before #1375 (candidates in order, each to its best remaining gold row, a tie to the earlier row), over the same rows, kept for one release so the shift to the optimal assignment is visible; the unprefixed figures are primary",
         "precision": null,
         "recall": null,
         "transcripts_not_judged_by_outcome": {
@@ -75,8 +78,11 @@
         "gold_rows": 3,
         "gold_rows_excluded_not_judged": 0,
         "gold_transcripts_not_judged": 0,
+        "greedy_matched": 0,
+        "greedy_precision": null,
+        "greedy_recall": 0.0,
         "matched": 0,
-        "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+        "matcher": "optimal one-to-one assignment over accepted candidates (most pairs, then highest total score, remaining ties by content, not order): evidence-quote containment (contained side >= 20 chars) scores 1.0, else normalised token Jaccard >= 0.5; greedy_* figures: the matcher before #1375 (candidates in order, each to its best remaining gold row, a tie to the earlier row), over the same rows, kept for one release so the shift to the optimal assignment is visible; the unprefixed figures are primary",
         "precision": null,
         "recall": 0.0,
         "transcripts_not_judged_by_outcome": {
@@ -125,8 +131,11 @@
         "gold_rows": 2,
         "gold_rows_excluded_not_judged": 1,
         "gold_transcripts_not_judged": 0,
+        "greedy_matched": 1,
+        "greedy_precision": 0.1111,
+        "greedy_recall": 0.5,
         "matched": 1,
-        "matcher": "greedy one-to-one over accepted candidates: evidence-quote containment (contained side >= 20 chars), else normalised token Jaccard >= 0.5",
+        "matcher": "optimal one-to-one assignment over accepted candidates (most pairs, then highest total score, remaining ties by content, not order): evidence-quote containment (contained side >= 20 chars) scores 1.0, else normalised token Jaccard >= 0.5; greedy_* figures: the matcher before #1375 (candidates in order, each to its best remaining gold row, a tie to the earlier row), over the same rows, kept for one release so the shift to the optimal assignment is visible; the unprefixed figures are primary",
         "precision": 0.1111,
         "recall": 0.5,
         "transcripts_not_judged_by_outcome": {
@@ -162,18 +171,27 @@
     "arms": {
       "broken": {
         "gold_rows": 0,
+        "greedy_matched": 0,
+        "greedy_precision": null,
+        "greedy_recall": null,
         "matched": 0,
         "precision": null,
         "recall": null
       },
       "onhost": {
         "gold_rows": 0,
+        "greedy_matched": 0,
+        "greedy_precision": null,
+        "greedy_recall": null,
         "matched": 0,
         "precision": null,
         "recall": null
       },
       "remote": {
         "gold_rows": 0,
+        "greedy_matched": 0,
+        "greedy_precision": null,
+        "greedy_recall": null,
         "matched": 0,
         "precision": null,
         "recall": null
