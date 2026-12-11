@@ -804,6 +804,11 @@ class RetentionRestoreHandler:
 #: Rows read per ``list_documents`` page by the stamp scan.
 _STAMP_SCAN_PAGE = 500
 
+#: Fixed, count-free warning for a caller below ``restricted`` clearance.
+_ABOVE_CLEARANCE_UNCHECKED = (
+    "retention.archive: stamps on documents above your clearance were not checked"
+)
+
 
 def _validate_archive_args(command: Command) -> tuple[str, str]:
     """``doc_id`` and ``reason``, validated for ``retention.archive``."""
@@ -828,7 +833,7 @@ class RetentionArchiveHandler:
     ``retention.prune`` archives a population a predicate selects; this
     archives the one row an operator names, with the same stamp
     (:func:`archived_lifecycle`, written by :func:`write_document_lifecycle`),
-    so ``retention.restore`` walks it back exactly as it walks back a prune.
+    so ``retention.restore`` un-archives it exactly as it un-archives a prune.
 
     **A withdrawn successor un-supersedes what it replaced.** A document
     stamped ``state="superseded"`` with ``superseded_by`` naming this one is
@@ -842,12 +847,20 @@ class RetentionArchiveHandler:
     ``current`` (which ``retention.prune`` reads as an explicit "keep"), and
     reports each cleared id. A stamp naming any other successor is left alone.
 
+    **Restore does not put a cleared stamp back.** ``retention.restore`` of
+    the archived successor un-archives it, but the targets it un-superseded
+    stay unstamped, so both are served. Each removed record is in the event's
+    ``cleared_stamps`` (``target_id`` and the ``lifecycle`` dict), from which
+    a stamp can be rebuilt by hand.
+
     The scan pages the document corpus up to
     :data:`~trellis.mutate.retention.MAX_DOCUMENTS_SCANNED` rows, like prune's
     resolver, and says so in the message, the warnings and the payload when it
-    stops short. Ids are collected before any write, and each row is re-read
-    and re-checked before its stamp is cleared. Graph-node stamps are not
-    scanned: supersession of a node is out of this command's scope.
+    stops short. Chunk rows are not scanned: supersession refuses a chunked
+    document, so no chunk row carries a stamp. Ids are collected before any
+    write, and each row is re-read and re-checked before its stamp is cleared.
+    Graph-node stamps are not scanned: supersession of a node is out of this
+    command's scope.
 
     **Idempotent.** A document that is already archived is not rewritten; the
     command succeeds, reports ``already_archived``, and still clears any stamp
@@ -861,12 +874,17 @@ class RetentionArchiveHandler:
     ``retention_archive_precedent`` (its lifecycle belongs to the precedent
     handlers); a ``null`` event log is ``retention_requires_event_log``,
     because ``RETENTION_ARCHIVED`` is the only record that the archival
-    happened. Stamped rows above ``clearance`` are skipped without mention.
+    happened. Stamped rows above ``clearance`` are skipped; a caller below
+    ``restricted`` gets a fixed warning that they were not checked, with no
+    count, so the warning says nothing about what exists above it.
 
     ``RETENTION_ARCHIVED`` is emitted for every command that passes those
     checks, including a no-op, with the discipline ``RETENTION_PRUNED`` uses:
     an emit failure after the write is logged and appended to the message
-    rather than reported as a failed command.
+    rather than reported as a failed command. A failure part-way still emits
+    the event before re-raising: ``outcome`` stays ``not_written`` unless the
+    archive write itself succeeded, and ``error`` names the exception class
+    (never its message, which may quote document text).
     """
 
     def __init__(
@@ -900,7 +918,9 @@ class RetentionArchiveHandler:
             raise ValidationError(msg, code="retention_archive_precedent")
 
         already = is_archived(doc.get("metadata"))
+        outcome = "already_archived" if already else "not_written"
         cleared: list[str] = []
+        cleared_stamps: list[dict[str, Any]] = []
         scanned = 0
         truncated = False
         unfinished: Exception | None = None
@@ -909,17 +929,21 @@ class RetentionArchiveHandler:
                 write_document_lifecycle(
                     self._registry, doc_id, doc, archived_lifecycle(reason)
                 )
+                outcome = "archived"
             target_ids, scanned, truncated = self._stamped_targets(doc_id)
             # A loop, not ``extend``: a failure part-way must leave the ids
             # already cleared in ``cleared`` for the audit event.
             for target_id in target_ids:
-                if self._unsupersede(target_id, doc_id):
-                    cleared.append(target_id)  # noqa: PERF401
+                removed = self._unsupersede(target_id, doc_id)
+                if removed is not None:
+                    cleared.append(target_id)
+                    cleared_stamps.append(
+                        {"target_id": target_id, "lifecycle": removed}
+                    )
         except Exception as exc:
             # Re-raised after the event: what was written stays written.
             unfinished = exc
 
-        outcome = "already_archived" if already else "archived"
         payload: dict[str, Any] = {
             "doc_id": doc_id,
             "reason": reason,
@@ -927,16 +951,14 @@ class RetentionArchiveHandler:
             "requested_by": command.requested_by,
             "outcome": outcome,
             "unsuperseded_target_ids": cleared,
+            "cleared_stamps": cleared_stamps,
             "documents_scanned": scanned,
             "scan_truncated": truncated,
         }
+        if unfinished is not None:
+            payload["error"] = type(unfinished).__name__
         message = _archive_message(doc_id, already=already, cleared=cleared)
-        if truncated:
-            warning = (
-                f"retention.archive: the superseded-stamp scan stopped at "
-                f"{MAX_DOCUMENTS_SCANNED} documents, so a later document stamped "
-                f"superseded by {doc_id} may still be withheld"
-            )
+        for warning in self._scan_warnings(doc_id, truncated=truncated):
             message += f" (WARNING: {warning})"
             command.metadata.setdefault("handler_warnings", []).append(warning)
         try:
@@ -961,6 +983,19 @@ class RetentionArchiveHandler:
             command.metadata[HANDLER_OUTCOME_KEY] = OUTCOME_LEFT_ALONE
         return doc_id, message
 
+    def _scan_warnings(self, doc_id: str, *, truncated: bool) -> list[str]:
+        """What the stamp scan could not vouch for, as handler warnings."""
+        warnings: list[str] = []
+        if truncated:
+            warnings.append(
+                f"retention.archive: the superseded-stamp scan stopped at "
+                f"{MAX_DOCUMENTS_SCANNED} documents, so a later document stamped "
+                f"superseded by {doc_id} may still be withheld"
+            )
+        if self._clearance != "restricted":
+            warnings.append(_ABOVE_CLEARANCE_UNCHECKED)
+        return warnings
+
     def _stamped_targets(self, successor_id: str) -> tuple[list[str], int, bool]:
         """Ids of visible rows stamped superseded by exactly ``successor_id``.
 
@@ -973,7 +1008,9 @@ class RetentionArchiveHandler:
         scanned = 0
         offset = 0
         while scanned < MAX_DOCUMENTS_SCANNED:
-            page = store.list_documents(limit=_STAMP_SCAN_PAGE, offset=offset)
+            page = store.list_documents(
+                limit=_STAMP_SCAN_PAGE, offset=offset, include_chunks=False
+            )
             if not page:
                 return found, scanned, False
             offset += len(page)
@@ -992,14 +1029,19 @@ class RetentionArchiveHandler:
                 return found, scanned, False
         return found, scanned, True
 
-    def _unsupersede(self, target_id: str, successor_id: str) -> bool:
-        """Clear ``target_id``'s stamp if it still names ``successor_id``."""
+    def _unsupersede(self, target_id: str, successor_id: str) -> dict[str, Any] | None:
+        """Clear ``target_id``'s stamp if it still names ``successor_id``.
+
+        Returns the removed lifecycle record, or ``None`` when nothing was
+        cleared.
+        """
         store = self._registry.knowledge.document_store
         row = visible_document(store, target_id, clearance=self._clearance)
         if row is None or declared_successor(row.get("metadata")) != successor_id:
-            return False
+            return None
+        removed = dict((row.get("metadata") or {})[LIFECYCLE_KEY])
         write_document_lifecycle(self._registry, target_id, row, None)
-        return True
+        return removed
 
 
 def _archive_message(doc_id: str, *, already: bool, cleared: list[str]) -> str:

@@ -2999,7 +2999,10 @@ has no `warnings` array, unlike the rest of this section, because it submits no
 Archive one document by id: the governed `retention.archive` command, which
 writes the same `Lifecycle(state="archived")` stamp as `retention.prune`, so
 retrieval stops serving the document and `trellis curate restore --item-id`
-walks it back.
+un-archives it. Restore does **not** put back a superseded stamp this command
+cleared (below): after a restore both the document and the target it
+un-superseded are served. Each removed record is in the event's
+`cleared_stamps`, from which a stamp can be rebuilt by hand.
 
 ```bash
 trellis curate archive <doc_id> --reason <text> [--by <caller>] [--format json]
@@ -3015,8 +3018,11 @@ exact id** has its lifecycle record removed in the same command, so it is served
 again and a new correction of it is no longer refused as `target_superseded`.
 The record is removed rather than set to `current`, which `retention.prune`
 reads as an explicit "keep". A stamp naming any other successor is left alone,
-and graph-node stamps are not touched. The scan pages up to 20,000 documents;
-past that it says so in `warnings`.
+and graph-node stamps are not touched. The scan pages up to 20,000 documents,
+skipping chunk rows (supersession refuses a chunked document, so none is
+stamped); past that it says so in `warnings`. Rows above the caller's clearance
+are not checked, and a caller below `restricted` gets the fixed warning "stamps
+on documents above your clearance were not checked".
 
 A document already archived is not rewritten: the command succeeds with
 `outcome: "already_archived"` and still clears any stamp naming it, so a re-run
@@ -3034,11 +3040,12 @@ A refusal prints `status` `rejected` or `failed` with the message and no
 | 0 | Archived, or already archived |
 | 2 | No such document (or one above the caller's clearance, reported the same way), a blank or over-long `--reason`, a promoted precedent's row (use `curate demote-precedent`), or a `null` event log |
 | 3 | A policy denied the command; nothing was written |
-| 5 | A store write failed; anything already written is named in the `RETENTION_ARCHIVED` event |
+| 5 | A store write failed. `RETENTION_ARCHIVED` is still emitted, with `outcome: "not_written"` unless the archive write itself succeeded, the targets already un-superseded, and `error` naming the exception class |
 
 Emits `RETENTION_ARCHIVED` (`doc_id`, `reason`, `outcome`,
-`unsuperseded_target_ids`, `documents_scanned`, `scan_truncated`) for every
-command that passes those checks, a no-op included. There is no dedicated REST
+`unsuperseded_target_ids`, `cleared_stamps` as `[{"target_id", "lifecycle"}]`,
+`documents_scanned`, `scan_truncated`, and `error` on a part-way failure) for
+every command that passes those checks, a no-op included. There is no dedicated REST
 or MCP route, as for `curate prune` and `curate restore`; `retention.archive` is
 destructive, so `POST /commands/batch` and MCP `execute_mutation` accept it
 only from an `admin` caller.

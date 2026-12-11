@@ -11,7 +11,8 @@ one submodule per handler family:
 * ``graph`` -- entities, aliases, links, observations and measurements
 * ``precedent`` -- promote, demote and reinstate
 * ``redaction`` -- ``redaction.apply`` and the precedent scrub it drives
-* ``retention_handlers`` -- ``retention.prune`` and ``retention.restore``
+* ``retention_handlers`` -- ``retention.prune``, ``retention.restore`` and
+  ``retention.archive``
 * ``api_keys`` -- ``api_key.mint`` and ``api_key.revoke``
 * ``factories`` -- the ``create_*_handlers`` handler-map builders
 

@@ -157,8 +157,11 @@ class TestAuditTrail:
         _put(registry, SUCCESSOR)
         _stamped(registry, TARGET, SUCCESSOR)
 
+        old_stamp = _metadata(registry, TARGET)[LIFECYCLE_KEY]
+
         result = _archive(registry)
 
+        assert result.warnings == []
         (event,) = _events(registry)
         assert event.entity_id == result.command_id
         assert event.entity_type == "retention_archive"
@@ -169,9 +172,60 @@ class TestAuditTrail:
             "requested_by": "test:archive",
             "outcome": "archived",
             "unsuperseded_target_ids": [TARGET],
+            "cleared_stamps": [{"target_id": TARGET, "lifecycle": old_stamp}],
             "documents_scanned": 2,
             "scan_truncated": False,
         }
+
+    def test_a_failed_archive_write_still_emits_not_written(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The event is emitted before the re-raise and claims no archival."""
+        _put(registry, SUCCESSOR)
+
+        def boom(*_args: Any, **_kwargs: Any) -> None:
+            msg = "disk full: content of doc-successor"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(retention_handlers_module, "write_document_lifecycle", boom)
+
+        result = _archive(registry)
+
+        assert result.status is CommandStatus.FAILED
+        assert not is_archived(_metadata(registry, SUCCESSOR))
+        (event,) = _events(registry)
+        assert event.payload["outcome"] == "not_written"
+        assert event.payload["error"] == "RuntimeError"
+        assert "disk full" not in json.dumps(event.payload)
+
+    def test_a_failure_after_the_archive_write_reports_archived(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        real = retention_handlers_module.write_document_lifecycle
+
+        def clearing_fails(
+            reg: StoreRegistry, doc_id: str, doc: Any, lifecycle: Any
+        ) -> None:
+            if lifecycle is None:
+                msg = "clear failed"
+                raise OSError(msg)
+            real(reg, doc_id, doc, lifecycle)
+
+        monkeypatch.setattr(
+            retention_handlers_module, "write_document_lifecycle", clearing_fails
+        )
+
+        result = _archive(registry)
+
+        assert result.status is CommandStatus.FAILED
+        assert is_archived(_metadata(registry, SUCCESSOR))
+        (event,) = _events(registry)
+        assert event.payload["outcome"] == "archived"
+        assert event.payload["error"] == "OSError"
+        assert event.payload["unsuperseded_target_ids"] == []
+        assert event.payload["cleared_stamps"] == []
 
     def test_refuses_a_null_event_log(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -369,6 +423,8 @@ class TestUnsupersede:
         assert result.status is CommandStatus.SUCCESS
         assert declared_successor(_metadata(registry, TARGET)) == SUCCESSOR
         assert TARGET not in result.message
+        unchecked = "stamps on documents above your clearance were not checked"
+        assert result.warnings == [f"retention.archive: {unchecked}"]
         assert _events(registry)[0].payload["unsuperseded_target_ids"] == []
 
     def test_a_truncated_scan_says_so(
@@ -387,3 +443,71 @@ class TestUnsupersede:
         payload = _events(registry)[0].payload
         assert payload["scan_truncated"] is True
         assert payload["documents_scanned"] == 2
+
+    def test_a_stamped_row_past_the_first_page_is_cleared(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Listed newest first, so the oldest row (the target) is on the last page.
+        _stamped(registry, TARGET, SUCCESSOR)
+        _put(registry, SUCCESSOR)
+        for i in range(3):
+            _put(registry, f"doc-{i}")
+        monkeypatch.setattr(retention_handlers_module, "MAX_DOCUMENTS_SCANNED", 50)
+        monkeypatch.setattr(retention_handlers_module, "_STAMP_SCAN_PAGE", 2)
+        first_page = registry.knowledge.document_store.list_documents(
+            limit=2, offset=0, include_chunks=False
+        )
+        assert TARGET not in {row["doc_id"] for row in first_page}
+
+        result = _archive(registry)
+
+        assert result.status is CommandStatus.SUCCESS
+        assert declared_successor(_metadata(registry, TARGET)) is None
+        payload = _events(registry)[0].payload
+        assert payload["unsuperseded_target_ids"] == [TARGET]
+        assert payload["documents_scanned"] == 5
+
+    def test_clearing_a_stamp_keeps_the_target_updated_at(
+        self, registry: StoreRegistry
+    ) -> None:
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        before = registry.knowledge.document_store.get(TARGET)
+        assert before is not None
+
+        _archive(registry)
+
+        after = registry.knowledge.document_store.get(TARGET)
+        assert after is not None
+        assert LIFECYCLE_KEY not in after["metadata"]
+        assert after["updated_at"] == before["updated_at"]
+
+
+class TestRestoreDoesNotRestamp:
+    def test_restore_leaves_the_target_unstamped_and_the_event_keeps_it(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Restore un-archives the successor; the cleared stamp stays cleared.
+
+        The removed record survives only in ``cleared_stamps``.
+        """
+        _put(registry, SUCCESSOR)
+        _stamped(registry, TARGET, SUCCESSOR)
+        old_stamp = _metadata(registry, TARGET)[LIFECYCLE_KEY]
+
+        _archive(registry)
+        restored = build_curate_executor(registry, clearance="restricted").execute(
+            Command(
+                operation=Operation.RETENTION_RESTORE,
+                args={"item_ids": [SUCCESSOR], "reason": "undo"},
+            )
+        )
+
+        assert restored.status is CommandStatus.SUCCESS, restored.message
+        assert not is_archived(_metadata(registry, SUCCESSOR))
+        assert LIFECYCLE_KEY not in _metadata(registry, TARGET)
+        (event,) = _events(registry)
+        assert event.payload["cleared_stamps"] == [
+            {"target_id": TARGET, "lifecycle": old_stamp}
+        ]
+        assert Lifecycle.model_validate(old_stamp).superseded_by == SUCCESSOR

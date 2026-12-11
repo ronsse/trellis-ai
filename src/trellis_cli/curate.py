@@ -659,10 +659,12 @@ def archive(
 
     Writes the same ``Lifecycle(state="archived")`` stamp as ``curate
     prune``, so retrieval stops serving the document and ``curate restore``
-    walks it back. Any document stamped superseded by *this* id has that
+    un-archives it. Any document stamped superseded by *this* id has that
     stamp cleared in the same command and is served again; the result names
-    each one. Archiving a document that is already archived changes nothing
-    but such a stamp. A missing document is refused.
+    each one. Restore does not put a cleared stamp back: the removed records
+    are in the RETENTION_ARCHIVED event's ``cleared_stamps``. Archiving a
+    document that is already archived changes nothing but such a stamp. A
+    missing document is refused.
     """
     registry = _get_registry()
     cmd = Command(
