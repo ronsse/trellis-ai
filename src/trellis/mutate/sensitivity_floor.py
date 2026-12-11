@@ -49,7 +49,6 @@ from trellis.retrieve.sensitivity import (
 )
 from trellis.schemas.classification import (
     DATA_CLASSIFICATION_KEY,
-    is_public_label,
     sensitivity_of,
 )
 
@@ -138,15 +137,12 @@ def visible_node(
     clearance (read by :func:`~trellis.schemas.classification.sensitivity_of`,
     so a malformed record reads ``restricted``), a node whose ``properties`` is
     not a mapping, and a promoted precedent whose own row or source the caller
-    may not read. A node with no label reads ``internal``, as an unlabelled
-    document does, so a public-only caller is shown only a node carrying the
-    exact public record (:func:`~trellis.schemas.classification.is_public_label`),
-    as :class:`~trellis.retrieve.sensitivity.DocumentClearance` decides for a
-    document.
+    may not read. A public-only caller reads no node at all, as ``get_graph``
+    refuses it outright and no pack serves it one, whatever the node's label.
     """
     if node is None or clearance == "restricted":
         return node
-    if is_public_only(clearance) and not is_public_label(node.get("properties")):
+    if is_public_only(clearance):
         return None
     gate = PrecedentClearance(document_store, clearance, graph_store)
     if gate.verdict_of(str(node["node_id"]), node) is not None:

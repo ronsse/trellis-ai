@@ -3085,6 +3085,17 @@ reason in the `RETENTION_RESTORED` payload's `restamp_skipped`, and named in
 | `malformed_record` | The recorded stamp does not name the restored document |
 | `restamp_failed` | The governed write was refused or failed, or a store read raised before the target was judged; below `restricted` it is counted, never named, because the fault can fire before the target's visibility is known |
 
+An operator at `restricted` finds a target that was counted rather than named in
+two places. The `RETENTION_ARCHIVED` event of the archive being undone lists every
+stamp it cleared in `cleared_stamps` (`target_id`, the old `lifecycle`,
+`content_sha256`), so the counted targets are the entries for that successor
+that do not appear in the restore's `restamped` list or by name in
+`restamp_skipped`. A `restamp_failed` target is also named, with the successor,
+in the process log: `retention_restore_restamp_failed` (a read or write raised,
+with the traceback) or `retention_restore_restamp_not_written` (the governed
+write returned a non-success status). Both are `warning`, so the default log
+level prints them. The other counted reasons log nothing.
+
 A restored document with no `RETENTION_ARCHIVED` event (archived by
 `curate prune`), or whose event predates `cleared_stamps`, re-stamps nothing and
 is named in `restamp_notes` (`no_archive_event`, `no_cleared_stamps_record`,
@@ -7346,7 +7357,8 @@ above its own clearance, and cannot touch a document it may not read.**
   nothing (`skipped_ids`), so it does not reveal that the document exists. A
   graph node is judged the same way, by the rule `get_graph` applies (its
   `data_classification` property, and for a promoted precedent its row and
-  source); an unlabelled node reads `internal`, as an unlabelled document does.
+  source); an unlabelled node reads `internal`, as an unlabelled document does,
+  and a public-only caller reads no node at all, as `get_graph` refuses it.
   A promoted precedent's row whose node is above the clearance is skipped too.
 - REST `POST /api/v1/documents` takes an optional `sensitivity` beside `doc_id`,
   `content` and `metadata`, under the rules `POST /api/v1/evidence` and the MCP

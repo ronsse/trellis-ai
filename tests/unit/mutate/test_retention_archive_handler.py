@@ -1654,7 +1654,12 @@ class TestRestoreNodeClearance:
     def _restore_shape(
         registry: StoreRegistry, item_id: str, clearance: str
     ) -> dict[str, Any]:
-        """The restore's result, payload and emitted events, with the id masked."""
+        """The restore's result and every event it emitted, with the ids masked.
+
+        The result's ``metadata`` and each event's type, entity and payload are
+        compared, so a field that only the hidden path sets is caught wherever
+        it lands. ``write_provenance`` is per process, not per item.
+        """
         log = registry.operational.event_log
         seen = {e.event_id for e in log.get_events(limit=10_000)}
         result = _restore(registry, item_id, clearance=clearance)
@@ -1662,14 +1667,34 @@ class TestRestoreNodeClearance:
         payload = _restored_payload(registry)
 
         def mask(value: Any) -> Any:
-            return json.loads(json.dumps(value).replace(item_id, "<id>"))
+            text = json.dumps(value, sort_keys=True, default=str)
+            text = text.replace(result.command_id, "<cmd>").replace(item_id, "<id>")
+            return json.loads(text)
 
         return {
             "status": result.status,
             "message": mask(result.message),
             "warnings": mask(result.warnings),
-            "payload": mask({k: v for k, v in payload.items() if k != "command_id"}),
-            "events": sorted(str(e.event_type) for e in emitted),
+            "metadata": mask(result.metadata),
+            "payload": mask(payload),
+            "events": sorted(
+                (
+                    mask(
+                        {
+                            "type": str(e.event_type),
+                            "entity_id": e.entity_id,
+                            "entity_type": e.entity_type,
+                            "payload": {
+                                k: v
+                                for k, v in e.payload.items()
+                                if k != "write_provenance"
+                            },
+                        }
+                    )
+                    for e in emitted
+                ),
+                key=lambda e: json.dumps(e, sort_keys=True),
+            ),
         }
 
     def _missing_shape(self, registry: StoreRegistry, clearance: str) -> Any:
@@ -1730,25 +1755,26 @@ class TestRestoreNodeClearance:
         _restore(registry, NODE, clearance="restricted")
         assert _node_state(registry) == "current"
 
-    def test_a_public_only_caller_restores_only_a_public_labelled_node(
-        self, registry: StoreRegistry
+    @pytest.mark.parametrize("label", [None, "internal", "public"])
+    def test_a_public_only_caller_restores_no_node(
+        self, registry: StoreRegistry, label: str | None
     ) -> None:
-        """An unlabelled node reads ``internal``, as an unlabelled document does."""
+        """``get_graph`` refuses a public-only caller outright, so restore reads
+        every node as missing to it, the exact public record included."""
         from trellis.schemas.classification import public_label_record
 
-        _archived_node(registry)
-        _archived_node(
-            registry,
-            "entity-public",
-            **{DATA_CLASSIFICATION_KEY: public_label_record()},
+        extra = (
+            {DATA_CLASSIFICATION_KEY: public_label_record()}
+            if label == "public"
+            else _label(label)
         )
+        _archived_node(registry, **extra)
 
-        result = _restore(registry, NODE, "entity-public", clearance="public")
+        hidden = self._restore_shape(registry, NODE, "public")
+        missing = self._missing_shape(registry, "public")
 
-        assert result.status is CommandStatus.SUCCESS, result.message
-        payload = _restored_payload(registry)
-        assert payload["skipped_ids"] == [NODE]
-        assert payload["restored_ids"] == ["entity-public"]
+        assert hidden == missing
+        assert hidden["payload"]["skipped_ids"] == ["<id>"]
         assert _node_state(registry) == ARCHIVED_STATE
 
     def test_a_hidden_precedent_is_skipped_before_its_history_is_read(
@@ -1848,3 +1874,32 @@ class TestRestoreNodeClearance:
 
         assert result.status is CommandStatus.SUCCESS, result.message
         assert not is_archived(_metadata(registry, PRECEDENT))
+
+    @pytest.mark.parametrize("clearance", ["internal", "confidential"])
+    def test_a_hidden_precedent_tombstone_row_reads_as_missing(
+        self, registry: StoreRegistry, clearance: str
+    ) -> None:
+        """A redaction tombstone is refused by id (``target_redacted``) to a
+        caller who may read it. A precedent's tombstone row is unlabelled, so
+        only its node's label can hide it, and that check must come first or
+        the refusal reveals a precedent the caller cannot read."""
+        _archived_node(
+            registry,
+            PRECEDENT,
+            node_type="precedent",
+            sensitivity="restricted",
+            with_history=True,
+        )
+        tombstone = {
+            **retention_handlers_module.archived_lifecycle("x"),
+            "deprecation_reason": REDACTION_TOMBSTONE_REASON,
+        }
+        registry.knowledge.document_store.put(PRECEDENT, "", {LIFECYCLE_KEY: tombstone})
+
+        cleared = _restore(registry, PRECEDENT, clearance="restricted")
+        assert cleared.status is CommandStatus.REJECTED
+        assert _restored_payload(registry)["refused_ids"] == [PRECEDENT]
+
+        hidden = self._restore_shape(registry, PRECEDENT, clearance)
+        assert hidden == self._missing_shape(registry, clearance)
+        assert hidden["payload"]["refused_ids"] == []
