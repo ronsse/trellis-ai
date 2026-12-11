@@ -154,7 +154,8 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
 #: A quote around the name or the value may be escaped with up to three
 #: backslashes (#1370), so a serialized payload in a log line or a transcript
 #: (``{\"access_token\":\"...\"}``, and once more escaped) is matched like
-#: the plain JSON form.
+#: the plain JSON form. A third level of serialization (a quote after seven
+#: backslashes) is still not matched.
 #:
 #: No repeated group may sit in front of the keyword: an earlier
 #: ``(?:[A-Za-z0-9]+[_-])*`` prefix backtracked quadratically, so one long
@@ -374,33 +375,74 @@ def _has_widened_key_value(text: str) -> bool:
     keyword alone in any case (``apiKey``, ``authToken``, ``clientSecret``)
     is matched, and so is a Capitalised keyword after a camelCase prefix
     (``accessToken``, ``githubToken``, ``myApiKey``, #1370); a camelCase
-    ``...Token`` name gets the same cursor and UUID rules as its snake form,
+    ``...Token`` name gets cursor and UUID rules like its snake form's,
     judged by its last hump (``nextPageToken`` is a cursor, ``clientToken``
-    keeps a UUID exempt, ``accessToken`` does not).
+    keeps a UUID exempt, ``accessToken`` does not). The hump must be a whole
+    cursor word read within the 16-character look back, so a lowercase run
+    before it (``xxxcontinuationToken``) or a hump the look back cuts off is
+    not a cursor: the camel form exempts less, never more.
     """
-    for match in _KEY_VALUE_WIDENED_RE.finditer(text):
-        value = _unwrap_uuid(match.group("value").rstrip(_VALUE_TRIM))
-        if not _VALUE_SHAPE_RE.fullmatch(value):
-            continue
-        if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
-            continue
-        if _is_built_of_words(value, _VALUE_WORD_RE):
-            continue
-        if any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES):
-            continue
-        camel = match.group("camel")
-        keyword = camel if camel is not None else match.group("keyword")
-        if keyword.lower() == "token":
-            # A bounded look back, so a long line costs no more than a short one.
-            before = text[max(0, match.start() - 16) : match.start()]
-            if _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(
-                value
-            ) and not _OAUTH_TOKEN_PREFIX_RE.search(before):
-                continue
-            if _is_cursor_token_name(before, camel=camel is not None):
-                continue
-        return True
+    # A value runs to the next space or quote, so it can swallow a later pair
+    # on the same line (``?pageToken=x&access_token=...``). When a match is
+    # not a hit, the search resumes just after its name, not after its value,
+    # so a pair inside that value is still judged (#1370). Every match that a
+    # resume from the end of the value would find is still found: a value
+    # ends at a space, a quote or the end of the text, so no name straddles
+    # that end. Matches that start inside the first match's value share its
+    # value run, so each costs up to that run again; after
+    # _MAX_NESTED_MATCHES of them the search jumps to the first match's end,
+    # where a resume after the value would have gone, and the scan stays
+    # linear.
+    pos = 0
+    region_end = 0
+    nested = 0
+    while (match := _KEY_VALUE_WIDENED_RE.search(text, pos)) is not None:
+        if _is_widened_hit(text, match):
+            return True
+        if match.start() >= region_end:
+            region_end, nested = match.end(), 0
+        else:
+            nested += 1
+        name = "camel" if match.group("camel") is not None else "keyword"
+        pos = match.end(name)
+        if nested >= _MAX_NESTED_MATCHES:
+            pos = max(pos, region_end)
     return False
+
+
+#: How many matches starting inside one match's value are judged before the
+#: search skips to that value's end (:func:`_has_widened_key_value`).
+_MAX_NESTED_MATCHES = 16
+
+
+def _is_widened_hit(text: str, match: re.Match[str]) -> bool:
+    """``True`` iff one :data:`_KEY_VALUE_WIDENED_RE` *match* is a hit."""
+    value = _unwrap_uuid(match.group("value").rstrip(_VALUE_TRIM))
+    if not _is_credential_value(value):
+        return False
+    camel = match.group("camel")
+    keyword = camel if camel is not None else match.group("keyword")
+    if keyword.lower() == "token":
+        # A bounded look back, so a long line costs no more than a short one.
+        before = text[max(0, match.start() - 16) : match.start()]
+        if _NON_CREDENTIAL_TOKEN_UUID_RE.fullmatch(
+            value
+        ) and not _OAUTH_TOKEN_PREFIX_RE.search(before):
+            return False
+        if _is_cursor_token_name(before, camel=camel is not None):
+            return False
+    return True
+
+
+def _is_credential_value(value: str) -> bool:
+    """``True`` iff *value* passes every value rule of the widened shapes."""
+    if not _VALUE_SHAPE_RE.fullmatch(value):
+        return False
+    if _VALUE_REFERENCE_RE.fullmatch(value) or _NO_LETTER_RE.fullmatch(value):
+        return False
+    if _is_built_of_words(value, _VALUE_WORD_RE):
+        return False
+    return not any(shape.fullmatch(value) for shape in _NON_SECRET_VALUE_SHAPES)
 
 
 def _unwrap_uuid(value: str) -> str:

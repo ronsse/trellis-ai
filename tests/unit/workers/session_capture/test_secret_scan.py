@@ -979,7 +979,7 @@ def test_a_double_braced_or_parenthesised_uuid_credential_is_caught(
         f'"client_token": "({{{_UUID_1370}}})"',
         f'"next_token": "{{{{{_UUID_1370}}}}}"',
         # Only a whole UUID is unwrapped.
-        '"password": "({' + "Xk9pQ2" + "mLw" + '})"',
+        '"password": "({' + _RANDOM_1370 + '})"',
         f'"api_key": "(({_UUID_1370}-q7))"',
     ],
     ids=[
@@ -1035,3 +1035,80 @@ def test_scan_time_is_linear_on_the_1370_shapes(text: str) -> None:
     started = time.perf_counter()
     secret_scan.scan(text)
     assert time.perf_counter() - started < 2.0
+
+
+# -- #1370 round 2: a pair inside an earlier pair's value ---------------------
+
+
+def _mixed_1370(length: int) -> str:
+    """A random value with a lowercase letter, an uppercase letter and a digit."""
+    while True:
+        value = "".join(_RNG_1370.choice(_ALNUM) for _ in range(length))
+        if (
+            any(c.islower() for c in value)
+            and any(c.isupper() for c in value)
+            and any(c.isdigit() for c in value)
+        ):
+            return value
+
+
+_HEX40_1370 = "".join(_RNG_1370.choice("0123456789abcdef") for _ in range(40))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "?pageToken=" + "window" + "&access_token=" + _mixed_1370(8),
+        "?pageToken=" + "window" + "&db_password=" + _mixed_1370(10),
+        "userToken=" + "window" + ',db_password="' + _mixed_1370(12) + '"',
+        "nextToken=" + "window" + ",github_token='" + _HEX40_1370 + "'",
+        # The snake form was masked the same way before #1370.
+        "?page_token=" + "window" + "&db_password=" + _mixed_1370(10),
+        "?next_token=" + "window" + "&x_api_key=" + _mixed_1370(10),
+    ],
+    ids=[
+        "camel_cursor_then_access_token",
+        "camel_cursor_then_db_password",
+        "camel_word_then_db_password",
+        "camel_cursor_then_github_token",
+        "snake_cursor_then_db_password",
+        "snake_cursor_then_api_key",
+    ],
+)
+def test_a_pair_inside_an_earlier_values_run_is_still_judged(line: str) -> None:
+    # The first name's value runs over ``&`` or ``,`` into the second pair
+    # and is exempt (a cursor, or not credential-shaped); the search resumes
+    # after the first name, so the second pair is judged on its own.
+    assert _KV in secret_scan.scan(line)
+
+
+def test_an_exempt_first_pair_still_hides_nothing_after_many_nested_names() -> None:
+    # Up to the nesting cap, every name inside the run is judged; the pair
+    # sits after fifteen cursor pairs on one unbroken run.
+    line = "?" + "page_token=window&" * 15 + "db_password=" + _mixed_1370(10)
+    assert _KV in secret_scan.scan(line)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["aToken=", "pageToken=", "page_token=x&", "next_token=", "dbPassword=."],
+    ids=[
+        "camel_token_assign",
+        "camel_cursor_assign",
+        "snake_cursor_pairs",
+        "snake_cursor_assign",
+        "camel_password_dot",
+    ],
+)
+def test_resuming_after_the_name_stays_linear(unit: str) -> None:
+    # Every match here starts inside the first one's value; without the cap on
+    # nested matches each would rescan the rest of the line.
+    def timed(length: int) -> float:
+        text = (unit * (length // len(unit) + 1))[:length]
+        started = time.perf_counter()
+        secret_scan.scan(text)
+        return time.perf_counter() - started
+
+    small, large = timed(100_000), timed(400_000)
+    assert large < 2.0
+    assert large < 10 * small + 0.2
