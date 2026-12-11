@@ -315,13 +315,21 @@ def _refuse_label_mismatch(
     live = [sid for sid, gone in _started_successors(registry, started_ids) if not gone]
     # With an own successor beside them (possible when the stamp names a
     # mismatched one), the re-run finishes with that one, not a new one.
+    # An archived own one must be restored first, or the re-run refuses it
+    # as successor_archived.
     own = _own_successor(registry, proposal, target=target, started_ids=started_ids)
-    rerun = (
-        f"re-run apply, which then writes a new successor under "
-        f"{proposal.target_id}'s label"
-        if own is None
-        else "re-run apply to finish the correction"
-    )
+    if own is None:
+        finish = (
+            f"{_archive_advice(ids)} and re-run apply, which then writes a new "
+            f"successor under {proposal.target_id}'s label"
+        )
+    elif is_archived(own[1].get("metadata")):
+        finish = (
+            f"restore {own[0]}, {_archive_advice(ids)} and re-run apply to "
+            "finish the correction"
+        )
+    else:
+        finish = f"{_archive_advice(ids)} and re-run apply to finish the correction"
     held = ", ".join(f"{sid} ({label})" for sid, label in labels.items())
     verb = "holds" if len(ids) == 1 else "each hold"
     msg = (
@@ -331,7 +339,7 @@ def _refuse_label_mismatch(
         f"{'it' if len(ids) == 1 else 'them'} and will not write the text again "
         f"beside {'it' if len(ids) == 1 else 'them'}. "
         f"{_written_and_served(registry, proposal, live)}. The proposal stays "
-        f"pending: {_archive_advice(ids)} and {rerun}, or reject the "
+        f"pending: {finish}, or reject the "
         f"proposal and {_archive_advice(live)} to withdraw it"
     )
     raise _RefusedError(
@@ -590,16 +598,10 @@ def _require_applicable(
         finish = f"remove the cause, {_archive_advice(mismatched)} and re-run apply"
         note = " (it then writes a new successor)"
     elif successor_id is None:
+        # No live successor is label-mismatched (that is the branch above),
+        # and an archived one that is not own never blocks the new one.
         finish = "remove the cause and re-run apply"
-        if live:
-            # An archived successor that is not own never blocks the new one.
-            note = (
-                " (it writes a new successor unless one of these still holds "
-                "the corrected text under a label below the target's, which it "
-                "then reports as successor_label_mismatch)"
-            )
-        else:
-            note = " (it writes a new successor)"
+        note = " (it writes a new successor)"
     elif successor_id in live:
         finish = "remove the cause and re-run apply"
     else:

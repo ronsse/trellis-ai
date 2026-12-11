@@ -1325,9 +1325,7 @@ class TestAnApplyAfterAnInterruptedOne:
         for message in (body["message"], plain(text.output)):
             assert (
                 "remove the cause and re-run apply to finish the correction "
-                "(it writes a new successor unless one of these still holds the "
-                "corrected text under a label below the target's, which it then "
-                "reports as successor_label_mismatch), then "
+                "(it writes a new successor), then "
                 f"{_archive_each('doc-s1', 'doc-s2')}, which finishing leaves "
                 f"served beside the superseded {TARGET}"
             ) in message
@@ -2198,6 +2196,101 @@ class TestALabelMismatchedSuccessor:
         docs.put(TARGET, T_TEXT, _confidential_meta())
         _archive_by_cli(monkeypatch, registry, "doc-sa")
         self._assert_finishes_with_one(registry, pid, ["doc-sa"])
+
+    def test_an_archived_own_successor_is_restored_before_the_rerun(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stamped by a lowered successor, with the own one archived.
+
+        Archiving the lowered one alone would leave the re-run refusing as
+        successor_archived, so the advice restores the own one first; followed
+        to the end, it finishes with that one.
+        """
+        from trellis_cli import curate as curate_cli
+
+        pid = _lose_the_verdict(monkeypatch, registry)
+        docs = registry.knowledge.document_store
+        stamped = declared_successor(docs.get(TARGET)["metadata"])
+        assert stamped is not None
+        proposal = corrections_mod._require_proposal(registry, pid)
+        corrections_mod._record_apply_started(registry, proposal, "doc-own")
+        docs.put("doc-own", X_TEXT, _confidential_meta())
+        _archive_by_cli(monkeypatch, registry, "doc-own")
+        _relabel_target_higher(registry)
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "successor_label_mismatch"
+        assert body["mismatched_successor_ids"] == [stamped]
+        assert body["live_successor_ids"] == [stamped]
+        for message in (body["message"], plain(text.output)):
+            assert (
+                f"pending: restore doc-own, {_archive_one(stamped)} and re-run "
+                "apply to finish the correction, or reject"
+            ) in message
+        monkeypatch.setattr(curate_cli, "_get_registry", lambda: registry)
+        restored = runner.invoke(
+            app,
+            [
+                "curate",
+                "restore",
+                "--item-id",
+                "doc-own",
+                "--reason",
+                "finish the correction",
+                "--format",
+                "json",
+            ],
+        )
+        assert restored.exit_code == EXIT_OK, restored.output
+        _archive_by_cli(monkeypatch, registry, stamped)
+        result = _run("apply", pid, "--format", "json")
+        assert result.exit_code == EXIT_OK, result.output
+        assert json.loads(result.output)["successor_id"] == "doc-own"
+        assert _live_holders(registry) == ["doc-own"]
+        own = docs.get("doc-own")
+        assert own["metadata"][DATA_CLASSIFICATION_KEY] == _confidential()
+        assert declared_successor(docs.get(TARGET)["metadata"]) == "doc-own"
+        assert _status(pid) == "applied"
+
+    def test_an_archived_lowered_successor_is_not_in_the_finish_advice(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Only a live label-mismatched successor is archived before the re-run.
+
+        An archived one no longer blocks the new successor, so the finish route
+        stays "remove the cause and re-run apply", and only the live edited
+        successor is left to archive after finishing.
+        """
+        pid = _propose(registry)
+        proposal = corrections_mod._require_proposal(registry, pid)
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        corrections_mod._record_apply_started(registry, proposal, "doc-low")
+        docs.put(
+            "doc-low",
+            X_TEXT,
+            {
+                DATA_CLASSIFICATION_KEY: {"sensitivity": "public"},
+                LIFECYCLE_KEY: archived,
+            },
+        )
+        corrections_mod._record_apply_started(registry, proposal, "doc-edited")
+        docs.put("doc-edited", f"{X_TEXT} (edited by hand)", _confidential_meta())
+        docs.put(TARGET, T_TEXT, {**_confidential_meta(), LIFECYCLE_KEY: archived})
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "target_archived"
+        assert body["successor_id"] is None
+        assert body["live_successor_ids"] == ["doc-edited"]
+        for message in (body["message"], plain(text.output)):
+            assert (
+                "remove the cause and re-run apply to finish the correction (it "
+                f"writes a new successor), then {_archive_one('doc-edited')}, "
+                f"which finishing leaves served beside the superseded {TARGET}"
+            ) in message
+            assert "archive doc-low" not in message
 
 
 def _confidential_meta() -> dict[str, Any]:
