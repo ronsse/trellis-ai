@@ -65,9 +65,9 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import structlog
 import yaml
@@ -1360,13 +1360,50 @@ def _case_kind(call: Mapping[str, Any]) -> str:
 
 
 @dataclass
-class _GoldPlacement:
-    """What deriving an incremental case kind's gold did."""
+class _CasePlacement:
+    """What placement did to one incremental case's gold rows."""
 
     prior_only_excluded: int = 0
-    unlocated_excluded: int = 0
     unplaceable_kept: int = 0
-    transcripts_unavailable: int = 0
+    unavailable: bool = False
+    #: Rows found in neither part. Left out of the gold, but still offered to
+    #: the matcher (:func:`_gold_match`), so a candidate that matches one is
+    #: left out of precision rather than scored as a miss.
+    unlocated: list[GoldMemory] = field(default_factory=list)
+
+
+@dataclass
+class _GoldPlacement:
+    """What deriving an incremental case kind's gold did, per case id."""
+
+    cases: dict[str, _CasePlacement] = field(default_factory=dict)
+
+    def over(self, case_ids: Iterable[str]) -> _GoldPlacement:
+        """The placement of *case_ids* alone (one arm's completed cases)."""
+        wanted = set(case_ids)
+        return _GoldPlacement(
+            {cid: case for cid, case in self.cases.items() if cid in wanted}
+        )
+
+    def unlocated_rows(self) -> dict[str, list[GoldMemory]]:
+        """The unlocated rows, keyed by incremental case id."""
+        return {cid: case.unlocated for cid, case in self.cases.items()}
+
+    @property
+    def prior_only_excluded(self) -> int:
+        return sum(case.prior_only_excluded for case in self.cases.values())
+
+    @property
+    def unlocated_excluded(self) -> int:
+        return sum(len(case.unlocated) for case in self.cases.values())
+
+    @property
+    def unplaceable_kept(self) -> int:
+        return sum(case.unplaceable_kept for case in self.cases.values())
+
+    @property
+    def transcripts_unavailable(self) -> int:
+        return sum(1 for case in self.cases.values() if case.unavailable)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1375,9 +1412,15 @@ class _GoldPlacement:
                 "(case-folded, punctuation dropped); a row whose evidence is "
                 "found in the whole prior part and not in the new part is the "
                 "prior part's and is left out; a row whose evidence is found in "
-                "neither part cannot be located and is left out; a row with no "
+                "neither part cannot be located and is left out, and a "
+                "candidate the matcher pairs with it leaves both denominators "
+                "(candidates_paired_with_unlocated_excluded); a row with no "
                 f"evidence or evidence under {MIN_EVIDENCE_CHARS} chars cannot "
                 "be placed and is kept"
+            ),
+            "scope": (
+                "the transcripts this arm completed, so gold_rows plus the two "
+                "excluded counts is their gold rows before exclusion"
             ),
             "gold_rows_prior_only_excluded": self.prior_only_excluded,
             "gold_rows_unlocated_excluded": self.unlocated_excluded,
@@ -1417,8 +1460,11 @@ def incremental_gold(
     Evidence is compared after :func:`normalise_text`, as :func:`_match_score`
     compares it. A row is the new part's when its evidence is found there;
     it is left out when found only in the prior part (the prior part's), and
-    left out when found in neither (it cannot be located, so it is counted
-    rather than scored either way). Rows that cannot be placed (no or
+    left out when found in neither (it cannot be located). An unlocated row
+    is kept on the placement record, because the matcher still pairs
+    candidates with it: a candidate that restates it is then left out of
+    precision and counted, rather than scored as a miss for a fact the gold
+    set holds (#1356). Rows that cannot be placed (no or
     too-short evidence) are kept, so a repeat that matches one by wording
     still counts as a hit: give gold rows evidence. The split is read from a
     recorded call row; without *transcripts_dir*, or when the transcript no
@@ -1436,47 +1482,66 @@ def incremental_gold(
     placement = _GoldPlacement()
     derived: dict[str, list[GoldMemory]] = {}
     for transcript_id, rows in gold.items():
+        case_id = incremental_case_id(transcript_id)
         kept = list(rows)
         recorded = splits.get(transcript_id)
         if recorded is not None:
+            case = placement.cases[case_id] = _CasePlacement()
             parts = (
                 None
                 if transcripts_dir is None
                 else _parts_at(transcripts_dir / transcript_id, *recorded)
             )
             if parts is None:
-                placement.transcripts_unavailable += 1
+                case.unavailable = True
             else:
                 prior, new = (normalise_text(part) for part in parts)
                 kept = []
                 for row in rows:
                     needle = normalise_text(row.evidence)
                     if len(needle) < MIN_EVIDENCE_CHARS:
-                        placement.unplaceable_kept += 1
+                        case.unplaceable_kept += 1
                     elif needle not in new:
                         if needle in prior:
-                            placement.prior_only_excluded += 1
+                            case.prior_only_excluded += 1
                         else:
-                            placement.unlocated_excluded += 1
+                            case.unlocated.append(row)
                         continue
                     kept.append(row)
-        derived[incremental_case_id(transcript_id)] = kept
+        derived[case_id] = kept
     return derived, placement
+
+
+class _GoldMatch(NamedTuple):
+    """What :func:`_gold_match` found over a set of transcripts."""
+
+    matched: int
+    accepted: int
+    gold_rows: int
+    unmatched_candidates: list[Mapping[str, Any]]
+    unmatched_gold: list[dict[str, Any]]
+    #: Accepted candidates paired with an excluded (unlocated) row: in
+    #: neither denominator, and not in ``accepted``.
+    paired_with_excluded: int
 
 
 def _gold_match(
     candidates: Sequence[Mapping[str, Any]],
     gold: Mapping[str, list[GoldMemory]],
     transcript_ids: Iterable[str],
-) -> tuple[int, int, int, list[Mapping[str, Any]], list[dict[str, Any]]]:
+    excluded: Mapping[str, list[GoldMemory]] | None = None,
+) -> _GoldMatch:
     """Match accepted candidates to gold over *transcript_ids*.
 
-    Returns ``(matched, accepted, gold_rows, unmatched_candidates,
-    unmatched_gold)``.
+    *excluded* holds rows left out of the gold that the matcher still pairs
+    with (an incremental case's unlocated rows, :func:`incremental_gold`).
+    They are matched in the same greedy pass, after the kept rows, so a tie
+    goes to a kept row. A candidate paired with one leaves the precision
+    denominator and is counted; an excluded row is never a recall miss.
     """
     unmatched_candidates: list[Mapping[str, Any]] = []
     unmatched_gold: list[dict[str, Any]] = []
-    matched = accepted_total = gold_total = 0
+    matched = accepted_total = gold_total = paired_excluded = 0
     for transcript_id in sorted(transcript_ids):
         rows = [
             c
@@ -1484,13 +1549,23 @@ def _gold_match(
             if c.get("accepted") and str(c["transcript_id"]) == transcript_id
         ]
         refs = list(gold.get(transcript_id, []))
-        pairs, lone_candidates, lone_gold = match_gold(rows, refs)
-        matched += len(pairs)
-        accepted_total += len(rows)
+        extra = list((excluded or {}).get(transcript_id, []))
+        pairs, lone_candidates, lone_gold = match_gold(rows, refs + extra)
+        dropped = sum(1 for _, g_index in pairs if g_index >= len(refs))
+        paired_excluded += dropped
+        matched += len(pairs) - dropped
+        accepted_total += len(rows) - dropped
         gold_total += len(refs)
         unmatched_candidates.extend(rows[i] for i in lone_candidates)
-        unmatched_gold.extend(refs[i].model_dump() for i in lone_gold)
-    return matched, accepted_total, gold_total, unmatched_candidates, unmatched_gold
+        unmatched_gold.extend(refs[i].model_dump() for i in lone_gold if i < len(refs))
+    return _GoldMatch(
+        matched,
+        accepted_total,
+        gold_total,
+        unmatched_candidates,
+        unmatched_gold,
+        paired_excluded,
+    )
 
 
 def _gold_block(
@@ -1501,7 +1576,9 @@ def _gold_block(
     out_dir: Path,
     *,
     file_suffix: str = "",
+    placement: _GoldPlacement | None = None,
 ) -> dict[str, Any]:
+    """One arm's gold scores; *placement* marks an incremental case kind."""
     recorded = {str(c["transcript_id"]) for c in calls}
     completed = {str(c["transcript_id"]) for c in calls if _completed(c)}
     # A transcript the judge never answered on is not a miss: its gold rows
@@ -1514,18 +1591,25 @@ def _gold_block(
         label = _outcome_label(call)
         not_judged[label] = not_judged.get(label, 0) + 1
         not_judged_gold_rows += len(gold.get(str(call["transcript_id"]), []))
-    matched, accepted_total, gold_total, lone_candidates, lone_gold = _gold_match(
-        candidates, gold, completed
+    found = _gold_match(
+        candidates,
+        gold,
+        completed,
+        None if placement is None else placement.unlocated_rows(),
     )
+    matched, accepted_total, gold_total = found.matched, found.accepted, found.gold_rows
     for name, payload in (
-        (f"unmatched-candidates-{arm.name}{file_suffix}.jsonl", lone_candidates),
-        (f"unmatched-gold-{arm.name}{file_suffix}.jsonl", lone_gold),
+        (
+            f"unmatched-candidates-{arm.name}{file_suffix}.jsonl",
+            found.unmatched_candidates,
+        ),
+        (f"unmatched-gold-{arm.name}{file_suffix}.jsonl", found.unmatched_gold),
     ):
         write_private(
             out_dir / name,
             "".join(json.dumps(row, sort_keys=True) + "\n" for row in payload),
         )
-    return {
+    block: dict[str, Any] = {
         "matcher": (
             "greedy one-to-one over accepted candidates: evidence-quote "
             f"containment (contained side >= {MIN_EVIDENCE_CHARS} chars), else "
@@ -1539,6 +1623,10 @@ def _gold_block(
         "precision": _rate(matched, accepted_total),
         "recall": _rate(matched, gold_total),
     }
+    if placement is not None:
+        block["candidates_paired_with_unlocated_excluded"] = found.paired_with_excluded
+        block["placement"] = placement.over(completed).as_dict()
+    return block
 
 
 def _intersection_block(
@@ -1546,8 +1634,12 @@ def _intersection_block(
     calls_by_arm: Mapping[str, list[dict[str, Any]]],
     candidates_by_arm: Mapping[str, list[dict[str, Any]]],
     gold: Mapping[str, list[GoldMemory]],
+    placement: _GoldPlacement | None = None,
 ) -> dict[str, Any]:
-    """Precision and recall per arm over the transcripts every arm completed."""
+    """Precision and recall per arm over the transcripts every arm completed.
+
+    *placement* marks an incremental case kind, as in :func:`_gold_block`.
+    """
     shared: set[str] | None = None
     idle: list[str] = []
     for arm in arms:
@@ -1560,15 +1652,22 @@ def _intersection_block(
     common = shared or set()
     per_arm: dict[str, Any] = {}
     for arm in arms:
-        matched, accepted_total, gold_total, _, _ = _gold_match(
-            candidates_by_arm[arm.name], gold, common
+        found = _gold_match(
+            candidates_by_arm[arm.name],
+            gold,
+            common,
+            None if placement is None else placement.unlocated_rows(),
         )
         per_arm[arm.name] = {
-            "matched": matched,
-            "gold_rows": gold_total,
-            "precision": _rate(matched, accepted_total),
-            "recall": _rate(matched, gold_total),
+            "matched": found.matched,
+            "gold_rows": found.gold_rows,
+            "precision": _rate(found.matched, found.accepted),
+            "recall": _rate(found.matched, found.gold_rows),
         }
+        if placement is not None:
+            per_arm[arm.name]["candidates_paired_with_unlocated_excluded"] = (
+                found.paired_with_excluded
+            )
     block: dict[str, Any] = {"transcripts": len(common), "arms": per_arm}
     if not common:
         block["reason"] = (
@@ -1664,8 +1763,8 @@ def write_summaries(
                     derived,
                     out_dir,
                     file_suffix="-" + CASE_KIND_INCREMENTAL,
+                    placement=placement,
                 )
-                block["gold"]["placement"] = placement.as_dict()
             summary[CASE_KIND_INCREMENTAL] = block
         write_private(
             out_dir / f"summary-{arm.name}.json",
@@ -1679,7 +1778,7 @@ def write_summaries(
         )
         if any_incremental:
             report["incremental_intersection"] = _intersection_block(
-                arms, *by_kind[CASE_KIND_INCREMENTAL], derived
+                arms, *by_kind[CASE_KIND_INCREMENTAL], derived, placement
             )
     return report
 
