@@ -350,6 +350,88 @@ class TestMalformedDistillObservability:
         assert any("2 malformed distillation" in note for note in malformed.notes)
         assert not any("malformed distillation" in note for note in clean.notes)
 
+    @staticmethod
+    def _malformed_note(report: Any) -> str:
+        notes = [n for n in report.notes if "malformed distillation" in n]
+        assert len(notes) == 1
+        return notes[0]
+
+    def test_first_judgements_only_are_watermarked(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log, sessions_judge_malformed=2, sessions_judge_malformed_on_rejudge=0
+        )
+        report = summarize_capture_coverage(log, days=7)
+        note = self._malformed_note(report)
+        assert note.startswith("2 malformed distillation response(s): ")
+        assert "2 on a first judgement were judged empty and watermarked" in note
+        assert "re-judgement" not in note
+        assert "predate" not in note
+        assert report.funnel.sessions_judge_malformed_on_rejudge == 0
+        assert report.funnel.sessions_judge_malformed_unsplit == 0
+
+    def test_rejudgements_only_are_retried_not_watermarked(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log, sessions_judge_malformed=3, sessions_judge_malformed_on_rejudge=3
+        )
+        report = summarize_capture_coverage(log, days=7)
+        note = self._malformed_note(report)
+        assert (
+            "3 on a re-judgement were left un-watermarked and are asked again "
+            "at the next sweep"
+        ) in note
+        assert "first judgement" not in note
+        assert "judged empty and watermarked" not in note
+        assert report.funnel.sessions_judge_malformed_on_rejudge == 3
+
+    def test_mixed_sweeps_split_the_count(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log, sessions_judge_malformed=3, sessions_judge_malformed_on_rejudge=1
+        )
+        _emit_sweep(
+            log, sessions_judge_malformed=2, sessions_judge_malformed_on_rejudge=2
+        )
+        report = summarize_capture_coverage(log, days=7)
+        note = self._malformed_note(report)
+        assert note.startswith("5 malformed distillation response(s): ")
+        assert "2 on a first judgement were judged empty and watermarked" in note
+        assert "3 on a re-judgement were left un-watermarked" in note
+        assert "predate" not in note
+
+    @pytest.mark.parametrize("legacy", ["absent", "none"])
+    def test_a_legacy_sweep_says_nothing_about_the_watermark(
+        self, tmp_path: Path, legacy: str
+    ) -> None:
+        """A sweep without the rejudge count did not record which path it took."""
+        log = SQLiteEventLog(tmp_path / "events.db")
+        overrides: dict[str, Any] = {"sessions_judge_malformed": 2}
+        if legacy == "none":
+            overrides["sessions_judge_malformed_on_rejudge"] = None
+        _emit_sweep(log, **overrides)
+        report = summarize_capture_coverage(log, days=7)
+        note = self._malformed_note(report)
+        assert (
+            "2 malformed distillation response(s): 2 came from sweeps that "
+            "predate the first/re-judgement split; inspect"
+        ) in note
+        assert "watermarked" not in note
+        assert report.funnel.sessions_judge_malformed_unsplit == 2
+
+    def test_a_legacy_sweep_beside_a_split_one(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(log, sessions_judge_malformed=4)
+        _emit_sweep(
+            log, sessions_judge_malformed=1, sessions_judge_malformed_on_rejudge=0
+        )
+        note = self._malformed_note(summarize_capture_coverage(log, days=7))
+        assert "1 on a first judgement were judged empty and watermarked" in note
+        assert "4 came from sweeps that predate" in note
+        assert "re-judgement were" not in note
+
 
 class TestErroredSessionObservability:
     def test_errored_sessions_are_summed_and_named_in_a_note(
@@ -758,7 +840,7 @@ def _emit_sweep_at(event_log: SQLiteEventLog, at: datetime, **overrides: Any) ->
     )
 
 
-#: The newest sweep sent 9 sessions to the judge and every call failed.
+#: The newest sweep could not judge any of its 9 sessions.
 _OUTAGE = {
     "sessions_parsed": 9,
     "sessions_triggered": 0,
@@ -993,7 +1075,7 @@ class TestJudgeOutageCauses:
         assert report.judge_outage is True
         assert report.judge_outage_cause == cause
         assert report.state == "degraded"
-        assert "every call failed" in report.degraded_reason
+        assert "could not judge any of its" in report.degraded_reason
 
     def test_two_transient_failures_are_an_outage(self, tmp_path: Path) -> None:
         """The single-session exemption is exactly one session wide."""
@@ -1025,8 +1107,10 @@ class TestJudgeOutageCauses:
         assert report.judge_outage is True
         assert report.judge_outage_cause == cause
         assert report.state == "degraded"
-        assert "sent 43 session(s)" in report.degraded_reason
-        assert "40 call(s) failed while 3 were answered" in report.degraded_reason
+        assert (
+            "could not judge 40 of 43 session(s), while 3 were answered"
+            in report.degraded_reason
+        )
         assert f"dominant cause: {cause}, 40 of 40" in report.degraded_reason
         # The window's rate is still real and still reported.
         assert report.capture_rate == pytest.approx(19 / 23, abs=1e-4)
@@ -1090,8 +1174,7 @@ class TestJudgeOutageCounts:
         report = summarize_capture_coverage(event_log, days=7)
         assert report.judge_outage is True
         reason = report.degraded_reason or ""
-        assert "sent 43 session(s)" in reason
-        assert "40 call(s) failed while 3 were answered" in reason
+        assert "could not judge 40 of 43 session(s), while 3 were answered" in reason
         assert "at least" not in reason
 
     def test_a_rejudge_malformed_reply_adds_to_the_answered(
@@ -1107,8 +1190,7 @@ class TestJudgeOutageCounts:
             sessions_judge_unavailable_by_reason={"billing": 40},
         )
         reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
-        assert "sent 44 session(s)" in reason
-        assert "40 call(s) failed while 4 were answered" in reason
+        assert "could not judge 40 of 44 session(s), while 4 were answered" in reason
 
     def test_a_sweep_without_the_rejudge_count_gives_a_lower_bound(
         self, tmp_path: Path
@@ -1124,8 +1206,10 @@ class TestJudgeOutageCounts:
         report = summarize_capture_coverage(event_log, days=7)
         assert report.judge_outage is True
         reason = report.degraded_reason or ""
-        assert "sent at least 43 session(s)" in reason
-        assert "40 call(s) failed while at least 3 were answered" in reason
+        assert (
+            "could not judge 40 of at least 43 session(s), "
+            "while at least 3 were answered"
+        ) in reason
 
     @pytest.mark.parametrize("other", ["bad_request", "timeout", "overloaded"])
     @pytest.mark.parametrize("persistent", ["billing", "auth"])
@@ -1168,9 +1252,48 @@ class TestJudgeOutageCounts:
             sessions_judge_unavailable_by_reason={cause: 1},
         )
         reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
-        assert "every call failed" in reason
+        assert "could not judge any of its" in reason
         assert f"A {cause} failure does not clear on retry" in reason
         assert "retried on the next sweep" not in reason
+
+    def test_unsent_sessions_are_not_called_sent_in_a_total_outage(
+        self, tmp_path: Path
+    ) -> None:
+        """``no_client`` and ``prompt_too_large`` sessions never reached the judge."""
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=4,
+            sessions_triggered=0,
+            sessions_judge_unavailable=4,
+            sessions_judge_unavailable_by_reason={
+                "billing": 2,
+                "no_client": 1,
+                "prompt_too_large": 1,
+            },
+        )
+        reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
+        assert "could not judge any of its 4 session(s)" in reason
+        assert "sent" not in reason
+        assert "call" not in reason
+
+    def test_unsent_sessions_are_not_called_sent_in_a_partial_outage(
+        self, tmp_path: Path
+    ) -> None:
+        event_log = _after_a_good_sweep(
+            tmp_path,
+            sessions_parsed=6,
+            sessions_triggered=2,
+            sessions_judge_unavailable=4,
+            sessions_judge_unavailable_by_reason={
+                "billing": 2,
+                "no_client": 1,
+                "prompt_too_large": 1,
+            },
+        )
+        reason = summarize_capture_coverage(event_log, days=7).degraded_reason or ""
+        assert "could not judge 4 of 6 session(s), while 2 were answered" in reason
+        assert "sent" not in reason
+        assert "call" not in reason
 
     def test_a_total_transient_outage_says_it_is_retried(self, tmp_path: Path) -> None:
         event_log = _after_a_good_sweep(

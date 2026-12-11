@@ -462,9 +462,12 @@ class CaptureReport:
     #: ``sessions_judge_unavailable``. Capture health names its largest entry
     #: when a sweep loses every session to the judge.
     sessions_judge_unavailable_by_reason: dict[str, int] = field(default_factory=dict)
-    #: Sessions whose judge responded but did not return a candidate array.
-    #: They remain judged and are watermarked, preserving the retry posture,
-    #: but are distinct from a valid empty judgment.
+    #: Sessions whose judge responded but did not return a candidate array,
+    #: distinct from a valid empty judgment. A first judgement's is judged
+    #: empty and watermarked; a re-judgement's (also in
+    #: :attr:`sessions_judge_malformed_on_rejudge`) is left un-watermarked and
+    #: asked again at the next sweep, until the retry limit moves the cursor
+    #: (:attr:`sessions_judge_malformed_gave_up`).
     sessions_judge_malformed: int = 0
     #: The part of :attr:`sessions_judge_malformed` from sessions judged
     #: before (an incremental or reset judgement). Only these are *not* also
