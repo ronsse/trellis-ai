@@ -472,9 +472,10 @@ class CaptureReport:
     sessions_judge_malformed: int = 0
     #: The part of :attr:`sessions_judge_malformed` from sessions judged
     #: before (an incremental or reset judgement). Only these are *not* also
-    #: in ``sessions_triggered``: a never-judged session's malformed reply is
-    #: watermarked and counted in both. Sessions the judge answered are
-    #: therefore ``sessions_triggered + sessions_judge_malformed_on_rejudge``.
+    #: in ``sessions_triggered``: a full judgement's (no recorded progress)
+    #: malformed reply is watermarked and counted in both. Sessions the judge
+    #: answered are therefore
+    #: ``sessions_triggered + sessions_judge_malformed_on_rejudge``.
     sessions_judge_malformed_on_rejudge: int = 0
     #: Sessions judged before whose reply failed to parse on enough consecutive
     #: sweeps that the cursor moved anyway; their unread turns wait for the

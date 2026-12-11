@@ -376,8 +376,8 @@ def _dominant_cause(payload: Mapping[str, Any]) -> tuple[str, int] | None:
 def _answered(payload: Mapping[str, Any]) -> tuple[int, bool]:
     """``(sessions the judge answered, whether that count is exact)``.
 
-    A never-judged session's malformed reply is counted in both
-    ``sessions_triggered`` and ``sessions_judge_malformed``; a malformed reply
+    A full judgement's (no recorded progress) malformed reply is counted in
+    both ``sessions_triggered`` and ``sessions_judge_malformed``; a malformed reply
     on a session judged before is counted only in the latter, and also in
     ``sessions_judge_malformed_on_rejudge``. Answered is triggered plus that
     rejudge count. A sweep from before the rejudge count is exact only when
@@ -641,8 +641,9 @@ def _malformed_note(funnel: CaptureFunnel) -> str:
         )
     if funnel.sessions_judge_malformed_gave_up > 0:
         parts.append(
-            f"{funnel.sessions_judge_malformed_gave_up} of these hit the retry "
-            "limit and are not asked again until their file changes"
+            f"{funnel.sessions_judge_malformed_gave_up} of the re-judged (or "
+            "pre-split) replies hit the retry limit; their cursor was recorded "
+            "and they are not asked again until their file changes"
         )
     return (
         f"{funnel.sessions_judge_malformed} malformed distillation "

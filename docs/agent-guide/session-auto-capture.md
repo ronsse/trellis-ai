@@ -522,40 +522,41 @@ only the third is a defect in the pipeline. See
 [`capture_coverage.py`](../../src/trellis/ops/capture_coverage.py).
 
 **Judge outage.** When the most recent non-dry-run sweep in the window could
-not judge at least one session and judged none (`sessions_judge_unavailable`
-> 0 with no session triggered or answered malformed), the section reads
-`state: degraded` with `judge_outage: true`, `judge_outage_cause` (the largest
+not judge at least one session and judged none (`sessions_judge_unavailable` >
+0 with no session triggered or answered malformed), the section reads `state:
+degraded` with `judge_outage: true`, `judge_outage_cause` (the largest
 `sessions_judge_unavailable_by_reason` count) and a `degraded_reason` naming
 the sweep, the count and a hint for the cause; `trellis analyze health` then
 reports `status: warn`. The window's `capture_rate` is still computed beside
 it, because earlier sweeps' judged sessions are real, but a rate kept up by
 them no longer hides a judge that stopped answering. A sweep from before the
-per-reason counts says the cause was not recorded. Two refinements follow
-from which causes fix themselves. A sweep that could not judge exactly **one**
+per-reason counts says the cause was not recorded. Two refinements follow from
+which causes fix themselves. A sweep that could not judge exactly **one**
 session and judged none is an outage only when the cause is `billing` or
 `auth`: a single timeout clears on the next sweep's retry, and because the
-unjudged session stays un-watermarked, a cause that persists meets a second session as soon as one
-more arrives. Every other cause counts as transient here, `bad_request`
-included even though a retired model id (a 404) never clears: a single such
-failure is let pass for one sweep, and it warns once a sweep loses two or more
-sessions to it when nothing was judged. A **partial** outage (some sessions
-judged, some not) is an outage, reported in that same sweep, when the dominant
-cause is `billing` or `auth`, since neither fixes itself, including when it is
-the largest cause but not the only one; a tie between a persistent and another
-cause goes to the persistent one. The `degraded_reason` then gives both counts,
-and for a `billing` or `auth` outage, total or partial, says the failure does
-not clear on retry. Sessions answered are `sessions_triggered` plus
-`sessions_judge_malformed_on_rejudge`, since a never-judged session's malformed
-reply is already in `sessions_triggered`; for a sweep from before that count,
-with both triggered and malformed sessions, the counts read "at least". The
-reason says the sweep could not judge those sessions, not that it sent them:
-`no_client` and `prompt_too_large` sessions are counted there but never reached
-the judge. Any other partial outage is not degraded: the status stays `ok`, the
-funnel carries the summed by-reason counts and a note says how many sessions
-were left unjudged, since those sessions are retried on the next sweep. A
-sweep with no unjudged session (`sessions_judge_unavailable == 0`) is not an
-outage either; one whose unjudged sessions never reached the judge (two
-`no_client` sessions, say) can be.
+unjudged session stays un-watermarked, a cause that persists meets a second
+session as soon as one more arrives. Every other cause counts as transient
+here, `bad_request` included even though a retired model id (a 404) never
+clears: a single such failure is let pass for one sweep, and it warns once a
+sweep loses two or more sessions to it when nothing was judged. A **partial**
+outage (some sessions judged, some not) is an outage, reported in that same
+sweep, when the dominant cause is `billing` or `auth`, since neither fixes
+itself, including when it is the largest cause but not the only one; a tie
+between a persistent and another cause goes to the persistent one. The
+`degraded_reason` then gives both counts, and for a `billing` or `auth` outage,
+total or partial, says the failure does not clear on retry. Sessions answered
+are `sessions_triggered` plus `sessions_judge_malformed_on_rejudge`, since a
+full judgement's (no recorded progress) malformed reply is already in
+`sessions_triggered`; for a sweep from before that count, with both triggered
+and malformed sessions, the counts read "at least". The reason says the sweep
+could not judge those sessions, not that it sent them: `no_client` and
+`prompt_too_large` sessions are counted there but never reached the judge. Any
+other partial outage is not degraded: the status stays `ok`, the funnel carries
+the summed by-reason counts and a note says how many sessions were left
+unjudged, since those sessions are retried on the next sweep. A sweep with no
+unjudged session (`sessions_judge_unavailable == 0`) is not an outage either;
+one whose unjudged sessions never reached the judge (two `no_client` sessions,
+say) can be.
 
 `CORPUS_SYNCED` does not answer this and cannot: it is emitted by the write
 seam, so a sweep that judged forty sessions and kept none emits nothing and is

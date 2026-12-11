@@ -366,7 +366,9 @@ class TestMalformedDistillObservability:
     )
     _UNSPLIT = "came from sweeps that predate the full/re-judgement split"
     _GAVE_UP = (
-        "of these hit the retry limit and are not asked again until their file changes"
+        "of the re-judged (or pre-split) replies hit the retry limit; their "
+        "cursor was recorded and they are not asked again until their file "
+        "changes"
     )
 
     def test_full_judgements_only_are_watermarked(self, tmp_path: Path) -> None:
@@ -474,6 +476,48 @@ class TestMalformedDistillObservability:
         report = summarize_capture_coverage(log, days=7)
         assert report.funnel.sessions_judge_malformed_gave_up == 0
         assert "retry limit" not in self._malformed_note(report)
+
+    def test_gave_up_is_bounded_by_the_rejudge_count(self, tmp_path: Path) -> None:
+        """Only a re-judgement can hit the retry limit, so its count bounds it."""
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log,
+            sessions_judge_malformed=3,
+            sessions_judge_malformed_on_rejudge=1,
+            sessions_judge_malformed_gave_up=2,
+        )
+        report = summarize_capture_coverage(log, days=7)
+        assert report.funnel.sessions_judge_malformed_on_rejudge == 1
+        assert report.funnel.sessions_judge_malformed_gave_up == 1
+        assert self._malformed_note(report) == (
+            f"3 malformed distillation response(s): 2 {self._FULL}; "
+            f"1 {self._REJUDGE}; 1 {self._GAVE_UP}; "
+            "inspect distill_response_malformed warnings"
+        )
+
+    def test_negative_counts_add_nothing(self, tmp_path: Path) -> None:
+        """A negative split or gave-up count cannot subtract from the parts."""
+        log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(
+            log,
+            sessions_judge_malformed=2,
+            sessions_judge_malformed_on_rejudge=-3,
+            sessions_judge_malformed_gave_up=-1,
+        )
+        _emit_sweep(
+            log,
+            sessions_judge_malformed=2,
+            sessions_judge_malformed_on_rejudge=2,
+            sessions_judge_malformed_gave_up=1,
+        )
+        report = summarize_capture_coverage(log, days=7)
+        assert report.funnel.sessions_judge_malformed_on_rejudge == 2
+        assert report.funnel.sessions_judge_malformed_gave_up == 1
+        assert self._malformed_note(report) == (
+            f"4 malformed distillation response(s): 2 {self._FULL}; "
+            f"2 {self._REJUDGE}; 1 {self._GAVE_UP}; "
+            "inspect distill_response_malformed warnings"
+        )
 
     def test_a_corrupt_split_is_clamped_to_the_sweep_total(
         self, tmp_path: Path

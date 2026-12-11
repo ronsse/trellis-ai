@@ -1165,7 +1165,8 @@ def _capture_session(
     With ``retry_malformed`` (a session judged on an earlier sweep), a reply
     that does not parse also returns ``None``: counted as malformed, nothing
     read, so neither progress nor cursor moves and the next sweep asks again.
-    A never-judged session keeps the long-standing posture: watermarked, and
+    A full judgement (no recorded progress) keeps the long-standing posture:
+    watermarked, and
     (see :func:`_judged_progress`) no progress recorded.
 
     ``dry_run`` reaches ``adjudicate`` so the verdict events are withheld too
@@ -1218,8 +1219,8 @@ def _capture_session(
             parse_error=distill_result.parse_error,
         )
         if retry_malformed:
-            # Not counted in ``sessions_triggered`` below, unlike a
-            # never-judged session's malformed reply, which is.
+            # Not counted in ``sessions_triggered`` below, unlike a full
+            # judgement's (no recorded progress) malformed reply, which is.
             report.sessions_judge_malformed_on_rejudge += 1
             return None
 
