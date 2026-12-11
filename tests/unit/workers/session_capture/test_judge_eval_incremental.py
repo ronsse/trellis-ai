@@ -7,6 +7,7 @@ transcript, candidate and endpoint is synthetic; no client talks to a network.
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 from collections.abc import Callable
@@ -608,10 +609,61 @@ def test_skipped_exceeds_context_does_not_count_a_timeout(tmp_path: Path) -> Non
     assert summary["skipped_exceeds_context"] == 1
 
 
+def assert_no_literal_copy(source: str) -> None:
+    """*source* reads the too-large reason from distill and never spells it.
+
+    An identity check (``is``) cannot see a literal copy: CPython interns
+    short identifier-like strings, so a re-typed ``"prompt_too_large"`` is
+    the same object as production's (#1356 N6). Read the source instead.
+    """
+    tree = ast.parse(source)
+    literal = distill.UNAVAILABLE_PROMPT_TOO_LARGE
+    copies = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and node.value == literal
+    ]
+    assert copies == [], f"a literal copy of {literal!r} on lines {copies}"
+    bound = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Name) and t.id == "UNAVAILABLE_PROMPT_TOO_LARGE"
+            for t in node.targets
+        )
+    ]
+    assert len(bound) == 1
+    assert ast.unparse(bound[0]) == "distill.UNAVAILABLE_PROMPT_TOO_LARGE"
+
+
+_JUDGE_EVAL_SOURCE = Path(judge_eval.__file__).read_text(encoding="utf-8")
+
+
 def test_the_too_large_reason_is_productions_own() -> None:
-    assert judge_eval.UNAVAILABLE_PROMPT_TOO_LARGE is (
-        distill.UNAVAILABLE_PROMPT_TOO_LARGE
-    )
+    assert_no_literal_copy(_JUDGE_EVAL_SOURCE)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # The binding re-typed as a literal: interned, so `is` still passes.
+        (
+            "UNAVAILABLE_PROMPT_TOO_LARGE = distill.UNAVAILABLE_PROMPT_TOO_LARGE",
+            'UNAVAILABLE_PROMPT_TOO_LARGE = "prompt_too_large"',
+        ),
+        # The binding kept, but one comparison re-typed beside it.
+        (
+            'if c.get("unavailable_reason") == UNAVAILABLE_PROMPT_TOO_LARGE',
+            'if c.get("unavailable_reason") == "prompt_too_large"',
+        ),
+    ],
+)
+def test_the_literal_copy_guard_catches_a_retyped_reason(old: str, new: str) -> None:
+    assert _JUDGE_EVAL_SOURCE.count(old) == 1
+    defective = _JUDGE_EVAL_SOURCE.replace(old, new)
+    with pytest.raises(AssertionError):
+        assert_no_literal_copy(defective)
 
 
 # ---------------------------------------------------------------------------
@@ -847,3 +899,253 @@ def test_the_skip_guard_catches_a_judge_that_sends_it_anyway(
     assert len(client.calls) == 2
     with pytest.raises(AssertionError):
         assert_skip_is_counted_and_excluded(summary)
+
+
+# ---------------------------------------------------------------------------
+# A candidate paired with an unlocated gold row (#1356)
+# ---------------------------------------------------------------------------
+
+# A command's output: salient text drops tool I/O, so placement can never find
+# a gold row quoting it, even though the fact is in the new turns.
+_TOOL_OUTPUT = "certificate quuxbar expires in 87 days rotation window open"
+
+
+def _two_part_with_tool_output(session_id: str) -> list[dict[str, Any]]:
+    """:func:`_two_part`, with a tool call and its output in the new part."""
+    records = _two_part(session_id)
+    records.insert(
+        3,
+        assistant_turn(
+            "checking the certificate", "Bash", session_id=session_id, use_id="t-cert"
+        ),
+    )
+    records.insert(
+        4,
+        {
+            "type": "user",
+            "uuid": "u-fake-tool-output-1356",
+            "sessionId": session_id,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t-cert",
+                        "content": [{"type": "text", "text": _TOOL_OUTPUT}],
+                        "is_error": False,
+                    }
+                ],
+            },
+        },
+    )
+    return records
+
+
+def _tool_output_gold(transcript_id: str = "s1.jsonl") -> GoldMemory:
+    """The issue's gold row: the new candidate's wording, evidence quoting a
+    command's output."""
+    return GoldMemory(
+        transcript_id=transcript_id,
+        text=f"{_NEW_CANDIDATE['title']} {_NEW_CANDIDATE['memory']}",
+        evidence=_TOOL_OUTPUT,
+    )
+
+
+def test_a_candidate_paired_with_an_unlocated_row_leaves_precision(
+    tmp_path: Path,
+) -> None:
+    # The reproduction from #1356: the same candidate on the same transcript
+    # is a perfect score as a full case, and was precision 0.0 as an
+    # incremental one, because its gold row was excluded and it was not.
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(transcripts / "s1.jsonl", _two_part_with_tool_output("s-1356"))
+    assert _TOOL_OUTPUT not in parse_session(transcripts / "s1.jsonl").salient_text
+    report = run_eval(
+        transcripts,
+        [_arm("a")],
+        out,
+        client_factory=_factory(UsageClient([candidates_json(_NEW_CANDIDATE)])),
+        local_of=_remote,
+        gold={"s1.jsonl": [_tool_output_gold()]},
+        case_kinds=(CASE_KIND_FULL, CASE_KIND_INCREMENTAL),
+    )
+    full = report["arms"]["a"]["gold"]
+    assert (full["precision"], full["recall"]) == (1.0, 1.0)
+    assert "candidates_paired_with_unlocated_excluded" not in full
+
+    block = report["arms"]["a"][CASE_KIND_INCREMENTAL]
+    assert block["candidates_accepted"] == 1
+    gold = block["gold"]
+    assert gold["placement"]["gold_rows_unlocated_excluded"] == 1
+    assert gold["gold_rows"] == 0
+    assert gold["candidates_paired_with_unlocated_excluded"] == 1
+    assert gold["matched"] == 0
+    # Neither denominator has anything left: unscored, not a miss.
+    assert gold["precision"] is None
+    assert gold["recall"] is None
+    assert (out / "unmatched-candidates-a-incremental.jsonl").read_text() == ""
+    assert (out / "unmatched-gold-a-incremental.jsonl").read_text() == ""
+    inter = report["incremental_intersection"]["arms"]["a"]
+    assert inter["candidates_paired_with_unlocated_excluded"] == 1
+    assert inter["precision"] is None
+
+
+def _match(
+    candidates: list[dict[str, Any]],
+    kept: list[GoldMemory],
+    unlocated: list[GoldMemory],
+) -> Any:
+    rows = [{**c, "accepted": True, "transcript_id": _INC_ID} for c in candidates]
+    return judge_eval._gold_match(
+        rows, {_INC_ID: kept}, [_INC_ID], {_INC_ID: unlocated}
+    )
+
+
+def test_two_candidates_and_one_unlocated_row_pair_one_to_one() -> None:
+    # Decision: one-to-one, as the full case scores it. The first candidate
+    # takes the unlocated row and leaves both denominators; the second has
+    # nothing left to pair with and is a precision miss, exactly as the
+    # second of two restatements of one gold row is in a full case.
+    reworded = {**_NEW_CANDIDATE, "title": "Quuxbar signing certificate rotation due"}
+    found = _match([_NEW_CANDIDATE, reworded], [], [_tool_output_gold(_INC_ID)])
+    assert found.paired_with_excluded == 1
+    assert (found.matched, found.accepted, found.gold_rows) == (0, 1, 0)
+    assert found.unmatched_candidates == [
+        {**reworded, "accepted": True, "transcript_id": _INC_ID}
+    ]
+    assert found.unmatched_gold == []
+
+
+def test_a_tie_between_a_kept_and_an_unlocated_row_goes_to_the_kept_row() -> None:
+    # Decision: the kept rows come first in the one greedy pass, so on an
+    # equal score the candidate is a hit on the located row, not dropped.
+    located = GoldMemory(
+        transcript_id=_INC_ID, text=_NEW_CANDIDATE["memory"], evidence=_NEW_QUOTE
+    )
+    unlocated = _tool_output_gold(_INC_ID)
+    assert judge_eval._match_score(_NEW_CANDIDATE, located) == 1.0
+    assert judge_eval._match_score(_NEW_CANDIDATE, unlocated) == 1.0
+    found = _match([_NEW_CANDIDATE], [located], [unlocated])
+    assert found.paired_with_excluded == 0
+    assert (found.matched, found.accepted, found.gold_rows) == (1, 1, 1)
+    # The unlocated row it left unpaired is excluded, never a recall miss.
+    assert found.unmatched_gold == []
+
+
+def test_a_better_score_on_the_unlocated_row_takes_the_candidate() -> None:
+    # Decision: otherwise the best score wins, as in a full case, so a
+    # candidate that is plainly the unlocated row's leaves precision and the
+    # weaker located row stays a recall miss.
+    located = GoldMemory(
+        transcript_id=_INC_ID,
+        text=_NEW_CANDIDATE["memory"],
+        evidence=_NEW_QUOTE,
+    )
+    unlocated = _tool_output_gold(_INC_ID)
+    candidate = {**_NEW_CANDIDATE, "evidence": "a paraphrase quoted nowhere"}
+    located_score = judge_eval._match_score(candidate, located)
+    assert located_score is not None
+    assert located_score < 1.0
+    assert judge_eval._match_score(candidate, unlocated) == 1.0
+    found = _match([candidate], [located], [unlocated])
+    assert found.paired_with_excluded == 1
+    assert (found.matched, found.accepted, found.gold_rows) == (0, 0, 1)
+    assert [row["evidence"] for row in found.unmatched_gold] == [_NEW_QUOTE]
+
+
+def test_placement_counters_cover_only_the_arms_completed_transcripts(
+    tmp_path: Path,
+) -> None:
+    # The counters were global, so per arm they did not add back to the gold
+    # rows before exclusion. They are now per arm, over what it completed.
+    other = "s2.jsonl" + judge_eval.INCREMENTAL_CASE_SUFFIX
+    row = _tool_output_gold(_INC_ID)
+    placement = judge_eval._GoldPlacement(
+        {
+            _INC_ID: judge_eval._CasePlacement(prior_only_excluded=1, unlocated=[row]),
+            other: judge_eval._CasePlacement(
+                prior_only_excluded=2, unlocated=[row, row], unavailable=False
+            ),
+        }
+    )
+    derived = {_INC_ID: [row], other: []}
+    calls = [
+        {"transcript_id": _INC_ID, "outcome": distill.DistillOutcome.EMPTY.value},
+        {
+            "transcript_id": other,
+            "outcome": distill.DistillOutcome.UNAVAILABLE.value,
+            "unavailable_reason": "timeout",
+        },
+    ]
+    block = judge_eval._gold_block(
+        _arm("a"), calls, [], derived, tmp_path, placement=placement
+    )
+    counts = block["placement"]
+    assert counts["gold_rows_prior_only_excluded"] == 1
+    assert counts["gold_rows_unlocated_excluded"] == 1
+    # One kept, one prior-only, one unlocated: the completed transcript's three.
+    assert (
+        block["gold_rows"]
+        + counts["gold_rows_prior_only_excluded"]
+        + counts["gold_rows_unlocated_excluded"]
+    ) == 3
+    assert placement.unlocated_excluded == 3
+
+
+def test_placement_normalises_the_transcript_not_only_the_gold(
+    tmp_path: Path,
+) -> None:
+    # #1356 N1: the transcript, not the gold row, differs in case and
+    # punctuation. Without normalising the parts, a lowercase needle is never
+    # found in real text and every row with long evidence reads unlocated.
+    records = _two_part("sess-caps")
+    records[3] = assistant_turn(
+        "Policy says: Rotate the Quuxbar signing-certificate, every ninety days!",
+        session_id="sess-caps",
+    )
+    kept, placement = _placed(tmp_path, records, ("t", _NEW_QUOTE))
+    assert [row.evidence for row in kept] == [_NEW_QUOTE]
+    assert placement.unlocated_excluded == 0
+
+
+def test_an_empty_transcript_is_skipped_as_empty_not_as_too_short(
+    tmp_path: Path,
+) -> None:
+    # The runner's is_empty short-circuit is not equivalent to its removal:
+    # without it an empty transcript reaches the splitter and is recorded as
+    # too few turns, a different outcome from the full case's.
+    transcripts, out = _dirs(tmp_path)
+    write_transcript(
+        transcripts / "empty.jsonl",
+        [
+            {
+                "type": "user",
+                "uuid": "u-fake-empty-1356",
+                "sessionId": "sess-empty",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t-x",
+                            "content": [{"type": "text", "text": "output only"}],
+                            "is_error": False,
+                        }
+                    ],
+                },
+            }
+        ],
+    )
+    assert parse_session(transcripts / "empty.jsonl").is_empty
+    client = UsageClient([candidates_json(_NEW_CANDIDATE)])
+    run_eval(
+        transcripts,
+        [_arm("a")],
+        out,
+        client_factory=_factory(client),
+        local_of=_remote,
+        case_kinds=(CASE_KIND_INCREMENTAL,),
+    )
+    assert client.calls == []
+    (call,) = _rows(out / judge_eval.CALLS_FILE)
+    assert call["outcome"] == judge_eval.OUTCOME_SKIPPED_EMPTY
