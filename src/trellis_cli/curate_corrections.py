@@ -37,7 +37,8 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   apply lists the live successors too and warns about any it left served.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
-  warning (``live_successor_ids``): rejecting does not withdraw it. A store
+  warning (``live_successor_ids``): rejecting does not withdraw it, and the
+  warning names ``trellis curate archive``, which does. A store
   error while reading those successors is a ``successor_read_failed``
   refusal (``EXIT_STORE``, or the code a ``TrellisError`` maps to) and the
   proposal stays pending; only an ``EXIT_STORE`` one is advised to re-run
@@ -284,10 +285,7 @@ def _refuse_archived(
     withdraw = "reject it to withdraw the correction"
     if live:
         state += f", and {_served_state(registry, proposal, live)}"
-        withdraw += (
-            f" and {_archive_advice(live)} directly in the document store "
-            f"({NO_SINGLE_ARCHIVE_COMMAND})"
-        )
+        withdraw += f" and {_archive_advice(live)}"
     msg = (
         f"{state}. The proposal stays pending: {withdraw}, or restore "
         f"{successor_id} and re-run apply to finish it"
@@ -316,9 +314,14 @@ _UNCARRIED_TAG_FIELDS = ("signal_quality", "importance_scored_at")
 #: Directory under the stores directory holding ``apply`` lock files.
 _LOCK_DIRNAME = "locks"
 
-#: No governed command archives one document by id: ``curate prune`` archives
-#: by criteria and ``curate restore`` only un-archives.
-NO_SINGLE_ARCHIVE_COMMAND = "no governed command archives a single document today"
+#: The governed command that archives one document by id (#1358).
+ARCHIVE_COMMAND = "trellis curate archive"
+
+#: What archiving a successor does to the target it superseded.
+ARCHIVE_CLEARS_STAMP = (
+    "Archiving a successor also clears a superseded stamp that names it, so "
+    "the document it replaced is served again"
+)
 
 
 def _carried_metadata(target_metadata: dict[str, Any]) -> dict[str, Any]:
@@ -474,8 +477,7 @@ def _require_applicable(
             f"{_written_and_served(registry, proposal, live)}. The proposal "
             f"stays pending: {finish} to finish the correction{note}"
             f"{_leftover_advice(proposal, others)}, or reject the "
-            f"proposal and {_archive_advice(live)} directly in the document "
-            f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
+            f"proposal and {_archive_advice(live)} to withdraw it"
         )
     else:
         archived_ids = [sid for sid, _ in earlier]
@@ -543,10 +545,7 @@ def _require_resumable(
         if live:
             # Other earlier applies left successors that are still served.
             state += f", and {_served_state(registry, proposal, live)}"
-            withdraw += (
-                f" and {_archive_advice(live)} directly in the document store "
-                f"({NO_SINGLE_ARCHIVE_COMMAND})"
-            )
+            withdraw += f" and {_archive_advice(live)}"
         state += (
             f". The proposal stays pending: {withdraw}, or remove the cause, "
             f"restore {successor_id} and re-run apply to finish it"
@@ -558,8 +557,7 @@ def _require_resumable(
             f"{_written_and_served(registry, proposal, live)}. The proposal "
             "stays pending: remove the cause and re-run apply to finish the "
             f"correction{_leftover_advice(proposal, others)}, or reject the "
-            f"proposal and {_archive_advice(live)} directly in the document "
-            f"store to withdraw it ({NO_SINGLE_ARCHIVE_COMMAND})"
+            f"proposal and {_archive_advice(live)} to withdraw it"
         )
     msg = f"cannot finish {proposal.proposal_id}: {check}. {state}"
     raise _RefusedError(
@@ -633,8 +631,7 @@ def _record_applied(
         written["warning"] = (
             f"earlier applies also left {', '.join(others)}, which {verb} served "
             f"beside the superseded {proposal.target_id}: "
-            f"{_archive_advice(others)} directly in the document store "
-            f"({NO_SINGLE_ARCHIVE_COMMAND})"
+            f"{_archive_advice(others)}"
         )
     return written
 
@@ -908,10 +905,13 @@ def _left_live(live: list[str]) -> str:
 
 
 def _archive_advice(live: list[str]) -> str:
-    """``archive X``, or ``archive each of X, Y``: every live successor."""
+    """How to archive every live successor, naming the governed command."""
     if len(live) == 1:
-        return f"archive {live[0]}"
-    return f"archive each of {', '.join(live)}"
+        return f"archive {live[0]} with `{ARCHIVE_COMMAND} {live[0]} --reason ...`"
+    return (
+        f"archive each of {', '.join(live)} with "
+        f"`{ARCHIVE_COMMAND} <id> --reason ...`, once per id"
+    )
 
 
 def _leftover_advice(proposal: CorrectionProposal, others: list[str]) -> str:
@@ -923,8 +923,8 @@ def _leftover_advice(proposal: CorrectionProposal, others: list[str]) -> str:
     if not others:
         return ""
     return (
-        f", then {_archive_advice(others)} directly in the document store, "
-        f"which finishing leaves served beside the superseded {proposal.target_id}"
+        f", then {_archive_advice(others)}, which finishing leaves served "
+        f"beside the superseded {proposal.target_id}"
     )
 
 
@@ -953,12 +953,10 @@ def _live_successor_warning(
     registry: StoreRegistry, proposal: CorrectionProposal, live: list[str]
 ) -> str:
     who = "an earlier apply" if len(live) == 1 else "earlier applies"
-    pronoun = "it" if len(live) == 1 else "each of them"
     return (
         f"{who} of {proposal.proposal_id} {_left_live(live)}, and "
         f"{_served_state(registry, proposal, live)}. The reject does not withdraw "
-        f"that: archive {pronoun} directly in the document store "
-        f"({NO_SINGLE_ARCHIVE_COMMAND})"
+        f"that: {_archive_advice(live)}. {ARCHIVE_CLEARS_STAMP}"
     )
 
 

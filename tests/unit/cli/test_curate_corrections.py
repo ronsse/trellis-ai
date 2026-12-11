@@ -373,8 +373,21 @@ class TestTheGateRunsAtTheCliClearance:
         assert set(seen) == {"restricted"}
 
 
-#: The plain statement every withdraw advice carries (nit: no governed command).
-NO_SINGLE_ARCHIVE_COMMAND = "no governed command archives a single document today"
+#: The governed command every withdraw advice names (#1358).
+ARCHIVE_COMMAND = "trellis curate archive"
+
+
+def _archive_one(sid: str) -> str:
+    """The advice to archive one live successor, as the CLI words it."""
+    return f"archive {sid} with `{ARCHIVE_COMMAND} {sid} --reason ...`"
+
+
+def _archive_each(*sids: str) -> str:
+    """The advice to archive several live successors, as the CLI words it."""
+    return (
+        f"archive each of {', '.join(sids)} with "
+        f"`{ARCHIVE_COMMAND} <id> --reason ...`, once per id"
+    )
 
 
 def _apply_started_events(reg: StoreRegistry) -> list[Any]:
@@ -564,7 +577,7 @@ class TestOwnershipComesFromTheEventLog:
             assert "nothing was written" not in message
             assert "An earlier apply left a live successor, and" in message
             assert f"{TARGET} is archived, so {successor} is served" in message
-            assert NO_SINGLE_ARCHIVE_COMMAND in message
+            assert _archive_one(successor) in message
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
 
@@ -627,7 +640,9 @@ class TestOwnershipComesFromTheEventLog:
                 f"{TARGET} is stamped superseded by {successor}, which is served "
                 "in its place."
             ) in message
-            assert f"reject the proposal and archive {successor} directly" in message
+            assert (
+                f"reject the proposal and {_archive_one(successor)} to withdraw it"
+            ) in message
             # Nothing else is live, so finishing needs no further archive.
             assert "which finishing leaves served" not in message
 
@@ -695,11 +710,11 @@ class TestOwnershipComesFromTheEventLog:
                 f"{TARGET} is stamped superseded by {successor}, which is served "
                 "in its place, and doc-other is served beside it."
             ) in message
-            assert f"archive each of {successor}, doc-other directly" in message
-            assert message.count("doc-other") == 3
+            assert _archive_each(successor, "doc-other") in message
+            assert message.count("doc-other") == 4
             assert (
-                "re-run apply to finish the correction, then archive doc-other "
-                "directly in the document store, which finishing leaves served "
+                "re-run apply to finish the correction, then "
+                f"{_archive_one('doc-other')}, which finishing leaves served "
                 f"beside the superseded {TARGET}, or reject"
             ) in message
         assert _applied_events(registry) == []
@@ -734,12 +749,11 @@ class TestOwnershipComesFromTheEventLog:
             assert "has been archived since" in message
             assert f"doc-other is served beside {TARGET}" in message
             assert (
-                "reject it to withdraw the correction and archive doc-other "
-                f"directly in the document store ({NO_SINGLE_ARCHIVE_COMMAND})"
+                f"reject it to withdraw the correction and {_archive_one('doc-other')}"
             ) in message
             assert (
-                f"restore {successor} and re-run apply to finish it, then archive "
-                "doc-other directly in the document store, which finishing leaves "
+                f"restore {successor} and re-run apply to finish it, then "
+                f"{_archive_one('doc-other')}, which finishing leaves "
                 f"served beside the superseded {TARGET}"
             ) in message
 
@@ -772,12 +786,11 @@ class TestOwnershipComesFromTheEventLog:
             assert f"its successor {successor} has been archived since" in message
             assert f"doc-other is served beside {TARGET}" in message
             assert (
-                "reject it to withdraw the correction and archive doc-other "
-                f"directly in the document store ({NO_SINGLE_ARCHIVE_COMMAND})"
+                f"reject it to withdraw the correction and {_archive_one('doc-other')}"
             ) in message
             assert (
-                f"restore {successor} and re-run apply to finish it, then archive "
-                "doc-other directly in the document store, which finishing leaves "
+                f"restore {successor} and re-run apply to finish it, then "
+                f"{_archive_one('doc-other')}, which finishing leaves "
                 f"served beside the superseded {TARGET}"
             ) in message
         assert _applied_events(registry) == []
@@ -808,8 +821,8 @@ class TestOwnershipComesFromTheEventLog:
         for message in (body["message"], plain(text.output)):
             assert "its successor doc-new-archived has been archived" in message
             assert f"doc-old-live is served beside {TARGET}" in message
-            assert "and archive doc-old-live directly in the document" in message
-            assert "then archive doc-old-live directly" in message
+            assert f"and {_archive_one('doc-old-live')}" in message
+            assert f"then {_archive_one('doc-old-live')}" in message
         assert declared_successor(docs.get(TARGET)["metadata"]) is None
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
@@ -871,12 +884,63 @@ class TestARejectAfterAStartedApply:
             f"{TARGET} is stamped superseded by {successor}, which is served in "
             "its place"
         ) in message
-        assert "archive it directly in the document store" in message
-        assert NO_SINGLE_ARCHIVE_COMMAND in message
+        assert f"The reject does not withdraw that: {_archive_one(successor)}" in (
+            message
+        )
+        assert "also clears a superseded stamp that names it" in message
         assert "nothing served changed" not in message
         # Option (a): reject still writes nothing but its verdict.
         assert (docs.count(), docs.get(TARGET), docs.get(successor)) == before
         assert _status(pid) == "rejected"
+
+    def test_archiving_the_successor_withdraws_it_and_serves_the_target(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1358 end to end: interrupted apply, reject, then the advised archive."""
+        from trellis.retrieve.pack_builder import PackBuilder
+        from trellis.retrieve.strategies import KeywordSearch
+        from trellis_cli import curate as curate_cli
+
+        monkeypatch.setattr(curate_cli, "_get_registry", lambda: registry)
+        docs = registry.knowledge.document_store
+        builder = PackBuilder(strategies=[KeywordSearch(docs)])
+
+        def served() -> set[str]:
+            pack = builder.build(intent="settle window", clearance="restricted")
+            return {item.item_id for item in pack.items}
+
+        pid = _lose_the_verdict(monkeypatch, registry)
+        successor = declared_successor(docs.get(TARGET)["metadata"])
+        assert successor is not None
+        assert served() == {successor}
+        assert _run("reject", pid, "--reason", "wrong").exit_code == EXIT_OK
+
+        archived = runner.invoke(
+            app,
+            [
+                "curate",
+                "archive",
+                successor,
+                "--reason",
+                "withdrawn",
+                "--format",
+                "json",
+            ],
+        )
+
+        assert archived.exit_code == EXIT_OK, archived.output
+        body = json.loads(archived.output)
+        assert body["outcome"] == "archived"
+        assert body["unsuperseded_target_ids"] == [TARGET]
+        assert is_archived(docs.get(successor)["metadata"])
+        assert declared_successor(docs.get(TARGET)["metadata"]) is None
+        assert served() == {TARGET}
+        # A new correction of the target is no longer refused as superseded.
+        other = "the settle window on the replacement rig is thirty milliseconds"
+        retry = _run("apply", _propose(registry, other), "--format", "json")
+        assert retry.exit_code == EXIT_OK, retry.output
+        new_successor = json.loads(retry.output)["successor_id"]
+        assert declared_successor(docs.get(TARGET)["metadata"]) == new_successor
 
     def test_an_archived_successor_is_not_named_live(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -925,8 +989,9 @@ class TestARejectAfterAStartedApply:
             " left 2 live successors, and doc-first, doc-second are served beside"
             in body["warning"]
         )
-        assert body["warning"].count("doc-first") == 1
-        assert "archive each of them directly in the document store" in body["warning"]
+        # Once in the served state and once in the archive advice.
+        assert body["warning"].count("doc-first") == 2
+        assert _archive_each("doc-first", "doc-second") in body["warning"]
 
     def test_an_archived_target_is_not_called_servable_beside(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -1138,7 +1203,7 @@ class TestAnApplyAfterAnInterruptedOne:
                 f"An earlier apply left a live successor, and {successor} is "
                 f"served beside {TARGET}"
             ) in message
-            assert NO_SINGLE_ARCHIVE_COMMAND in message
+            assert _archive_one(successor) in message
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
 
@@ -1189,9 +1254,8 @@ class TestAnApplyAfterAnInterruptedOne:
         assert body["live_successor_ids"] == ["doc-s1", "doc-s2"]
         for message in (body["message"], plain(text.output)):
             assert (
-                "re-run apply to finish the correction, then archive doc-s2 "
-                "directly in the document store, which finishing leaves served "
-                f"beside the superseded {TARGET}"
+                f"re-run apply to finish the correction, then {_archive_one('doc-s2')}"
+                f", which finishing leaves served beside the superseded {TARGET}"
             ) in message
             assert "then archive doc-s1" not in message
         docs.put(TARGET, T_TEXT, target["metadata"])
@@ -1232,9 +1296,8 @@ class TestAnApplyAfterAnInterruptedOne:
                 "remove the cause and re-run apply to finish the correction "
                 "(it writes a new successor unless one of these still holds the "
                 "corrected text, which it then reports as content_exists), then "
-                "archive each of doc-s1, doc-s2 "
-                "directly in the document store, which finishing leaves served "
-                f"beside the superseded {TARGET}"
+                f"{_archive_each('doc-s1', 'doc-s2')}, which finishing leaves "
+                f"served beside the superseded {TARGET}"
             ) in message
             assert "restore" not in message
         docs.put(TARGET, T_TEXT, target["metadata"])
@@ -1337,11 +1400,14 @@ class TestAnApplyAfterAnInterruptedOne:
             ) in message
             assert (
                 "remove the cause, restore doc-newest-archived and re-run apply "
-                "to finish the correction, then archive each of doc-old-live, "
-                "doc-newer-live directly in the document store, which finishing "
-                f"leaves served beside the superseded {TARGET}"
+                "to finish the correction, then "
+                f"{_archive_each('doc-old-live', 'doc-newer-live')}, which "
+                f"finishing leaves served beside the superseded {TARGET}"
             ) in message
-            assert "archive each of doc-old-live, doc-newer-live directly" in message
+            assert (
+                "reject the proposal and "
+                f"{_archive_each('doc-old-live', 'doc-newer-live')} to withdraw it"
+            ) in message
 
     def test_with_the_target_missing_the_finish_route_claims_no_successor(
         self, registry: StoreRegistry
@@ -1373,9 +1439,8 @@ class TestAnApplyAfterAnInterruptedOne:
                 f"The proposal stays pending: restore {TARGET} and re-run apply to "
                 "finish the correction (which successor finishing uses can be "
                 "told only once the target is back, and apply will name any "
-                "others to archive then), or reject the proposal and archive "
-                "each of doc-s1, doc-s2 directly in the document store to "
-                "withdraw it"
+                "others to archive then), or reject the proposal and "
+                f"{_archive_each('doc-s1', 'doc-s2')} to withdraw it"
             ) in message
             assert "then archive" not in message
             assert "writes a new successor" not in message
@@ -1387,7 +1452,7 @@ class TestAnApplyAfterAnInterruptedOne:
         assert applied["live_successor_ids"] == ["doc-s1", "doc-s2"]
         assert applied["warning"].startswith(
             "earlier applies also left doc-s1, which is served beside the "
-            f"superseded {TARGET}: archive doc-s1 directly in the document store"
+            f"superseded {TARGET}: {_archive_one('doc-s1')}"
         )
         _follow_the_archive_rule(registry, applied)
         assert _live_started(registry, pid) == ["doc-s2"]

@@ -243,6 +243,15 @@ class EventType(StrEnum):
     #: point and are not sampled.
     RETENTION_RESTORED = "retention.restored"
 
+    #: Emitted by :class:`~trellis.mutate.handlers.RetentionArchiveHandler`
+    #: when one named document is archived (``trellis curate archive``). A
+    #: distinct verb from ``RETENTION_PRUNED``, whose payload describes a
+    #: criteria run. Payload carries the operator's ``reason``, the
+    #: ``doc_id``, its ``outcome`` (``archived`` / ``already_archived``) and
+    #: ``unsuperseded_target_ids``: every document whose superseded stamp
+    #: named this one and was cleared by the same command.
+    RETENTION_ARCHIVED = "retention.archived"
+
     # Feedback
     FEEDBACK_RECORDED = "feedback.recorded"
 
