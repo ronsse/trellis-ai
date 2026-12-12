@@ -434,6 +434,8 @@ class PostgresDocumentStore(PostgresStoreBase, DocumentStore):
                        created_at, updated_at
                 FROM documents
                 WHERE content_hash = %s AND NOT (doc_id = ANY(%s))
+                ORDER BY created_at, doc_id
+                LIMIT 1
                 """,
                 (content_hash, excluded),
             )

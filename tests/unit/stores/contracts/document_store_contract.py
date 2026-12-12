@@ -486,6 +486,52 @@ class DocumentStoreContractTests:
         assert store.get_by_hash(chash, exclude_ids=["d-other"]) is not None
         assert store.get_by_hash(chash, exclude_ids=[]) is not None
 
+    def test_get_by_hash_returns_the_oldest_holder(self, store: DocumentStore) -> None:
+        """Several holders: the oldest, whatever the ids or the query plan.
+
+        ``d2`` is written first, so ``created_at`` and ``doc_id`` order
+        disagree and the test tells them apart (#1389).
+        """
+        store.put("d2", "shared content")
+        store.put("d1", "shared content")
+        store.put("d3", "shared content")
+        chash = store.get("d1")["content_hash"]  # type: ignore[index]
+        assert store.get_by_hash(chash)["doc_id"] == "d2"  # type: ignore[index]
+        found = store.get_by_hash(chash, exclude_ids=["d2"])
+        assert found is not None
+        assert found["doc_id"] == "d1"
+
+    def test_get_by_hash_orders_by_created_at_not_insertion(
+        self, store: DocumentStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The older ``created_at`` wins though it was written second.
+
+        The clock is pinned in the store's own module, as in
+        :meth:`test_list_documents_breaks_a_created_at_tie_by_doc_id`, so
+        insertion order, ``doc_id`` order and ``created_at`` order all
+        disagree and only an ``ORDER BY created_at`` gives ``z-old``.
+        """
+        module = sys.modules[type(store).__module__]
+        clock = {"now": datetime(2026, 1, 2, tzinfo=UTC)}
+        monkeypatch.setattr(module, "utc_now", lambda: clock["now"])
+        store.put("a-new", "shared content")
+        clock["now"] = datetime(2026, 1, 1, tzinfo=UTC)
+        store.put("z-old", "shared content")
+        chash = store.get("a-new")["content_hash"]  # type: ignore[index]
+        assert store.get_by_hash(chash)["doc_id"] == "z-old"  # type: ignore[index]
+
+    def test_get_by_hash_breaks_a_created_at_tie_by_doc_id(
+        self, store: DocumentStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Holders sharing a ``created_at``: the lowest ``doc_id``, not the first."""
+        module = sys.modules[type(store).__module__]
+        pinned = datetime(2026, 1, 1, tzinfo=UTC)
+        monkeypatch.setattr(module, "utc_now", lambda: pinned)
+        store.put("d-b", "shared content")
+        store.put("d-a", "shared content")
+        chash = store.get("d-a")["content_hash"]  # type: ignore[index]
+        assert store.get_by_hash(chash)["doc_id"] == "d-a"  # type: ignore[index]
+
     def test_get_by_hash_after_overwrite_uses_new_content(
         self, store: DocumentStore
     ) -> None:
