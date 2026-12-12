@@ -27,6 +27,7 @@ from trellis.ops.memory_extraction_health import (
     emit_memory_extraction_state,
 )
 from trellis.retrieve.builder_factory import build_pack_builder
+from trellis.retrieve.lifecycle import is_archived
 from trellis.retrieve.pack_builder import PackBuilder
 from trellis.schemas.trace import Trace
 from trellis.stores.base.document import DocumentStore
@@ -415,6 +416,10 @@ def _seed_minhash_index(
 ) -> int:
     """Load up to *max_docs* stored documents into *index*; return rows read.
 
+    **Archived rows are skipped** (:func:`is_archived`, #1391): a save that
+    matched one would be dropped as a duplicate of a row no pack serves.
+    They still count toward ``rows_read``.
+
     **Chunk rows are excluded**, and the reason is measured rather than
     assumed. The obvious worry — a chunk is a near-duplicate of its parent
     by construction, so seeding both would have the parent reject itself —
@@ -467,6 +472,11 @@ def _seed_minhash_index(
                 continue
             seen.add(doc_id)
             fresh += 1
+            # An archived row is not served, so a save that matched it would
+            # be dropped as a duplicate of nothing (#1391). It still counts as
+            # read: the bound is a ceiling on cost.
+            if is_archived(doc.get("metadata")):
+                continue
             index.add(doc_id, doc["content"])
         rows_read += len(page)
         if len(page) < requested:
