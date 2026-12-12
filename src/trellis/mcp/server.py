@@ -63,7 +63,7 @@ import structlog
 from trellis.core.error_sanitize import sanitize_error_message
 from trellis.core.write_provenance import get_write_provenance
 from trellis.errors import TrellisError
-from trellis.logging import configure_stderr_logging
+from trellis.logging import configure_stderr_logging, uvicorn_log_config
 from trellis.mcp.app import mcp
 from trellis.mcp.auth import (
     TRANSPORT_HTTP,
@@ -544,6 +544,23 @@ def _configure_http_auth(settings: HttpSettings) -> None:
 _EXIT_TRELLIS_ERROR = 5
 
 
+def _uvicorn_config() -> dict[str, Any]:
+    """The ``uvicorn_config`` the http transport passes to ``mcp.run``.
+
+    uvicorn's default logging with the driver-text filter on every handler
+    (#1384, :func:`trellis.logging.uvicorn_log_config`). fastmcp sets
+    ``log_level`` from its settings only when neither key is given, so it is
+    passed here with the value fastmcp would have used, keeping uvicorn's
+    levels as they were.
+    """
+    import fastmcp  # noqa: PLC0415
+
+    return {
+        "log_config": uvicorn_log_config(),
+        "log_level": fastmcp.settings.log_level.lower(),
+    }
+
+
 def main() -> None:
     """Run the Trellis MCP server over the configured transport.
 
@@ -600,6 +617,7 @@ def main() -> None:
                 path=settings.path,
                 stateless_http=True,
                 show_banner=False,
+                uvicorn_config=_uvicorn_config(),
             )
         else:
             _install_shutdown_signal_handlers()
