@@ -86,10 +86,13 @@ def ensure_evidence_document(
     from trellis.mutate.evidence_ingest import (  # noqa: PLC0415
         build_evidence_ingest_command,
     )
+    from trellis.retrieve.lifecycle import live_document_by_hash  # noqa: PLC0415
 
     chash = content_hash(content)
 
-    existing = registry.knowledge.document_store.get_by_hash(chash)
+    # An archived holder is not served, so pointing a graph node at it would
+    # hide the evidence: only a live holder dedups (#1389).
+    existing = live_document_by_hash(registry.knowledge.document_store, chash)
     if existing is not None:
         existing_id: str = existing["doc_id"]
         logger.debug("evidence_document_dedup", doc_id=existing_id, content_hash=chash)

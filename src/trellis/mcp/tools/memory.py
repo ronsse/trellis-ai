@@ -65,6 +65,7 @@ from trellis.mutate import (
     build_evidence_ingest_command,
 )
 from trellis.retrieve.embed_ingest_hook import run_embed_on_ingest
+from trellis.retrieve.lifecycle import live_document_by_hash
 from trellis.retrieve.sensitivity import (
     OverwriteRefusedError,
     refuse_overwrite,
@@ -423,8 +424,10 @@ def save_memory(
     # both pass the checks and both persist. The returns for an existing
     # exact or fuzzy match release the lock on the way out.
     with _save_memory_lock:
-        # Dedup stage 1: exact content hash match.
-        existing = registry.knowledge.document_store.get_by_hash(chash)
+        # Dedup stage 1: exact content hash match. Only a live holder counts:
+        # an archived one is not served, so "already exists" would drop the
+        # memory for good (#1389).
+        existing = live_document_by_hash(registry.knowledge.document_store, chash)
         # A match above the caller's clearance is no match: answering "already
         # exists" would confirm a guess about content they may not read (#194).
         if existing is not None and not _match_readable(registry, existing["doc_id"]):
@@ -944,7 +947,7 @@ def _save_memory_reconciled(
 
     # -- Phase A: gather under the lock --------------------------------------
     with _save_memory_lock:
-        existing = document_store.get_by_hash(chash)
+        existing = live_document_by_hash(document_store, chash)
         if existing is not None and not _match_readable(registry, existing["doc_id"]):
             existing = None
         if existing is not None:
@@ -1001,7 +1004,7 @@ def _save_memory_reconciled(
 
     # -- Phase C: re-verify + commit under the lock --------------------------
     with _save_memory_lock:
-        raced = document_store.get_by_hash(chash)
+        raced = live_document_by_hash(document_store, chash)
         if raced is not None:
             # A concurrent writer stored identical content while we judged —
             # the deterministic dedup wins; drop our now-duplicate write.

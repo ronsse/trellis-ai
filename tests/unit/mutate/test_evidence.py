@@ -9,13 +9,16 @@ resolves to the same document rather than double-creating.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tests.unit.retrieve.test_sensitivity import label
 from trellis.core.hashing import content_hash
 from trellis.errors import MutationError
-from trellis.mutate import ensure_evidence_document
+from trellis.mutate import build_curate_executor, ensure_evidence_document
+from trellis.mutate.commands import Command, CommandStatus, Operation
+from trellis.retrieve.lifecycle import is_archived
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 
@@ -97,3 +100,90 @@ class TestEnsureEvidenceDocument:
             clearance="restricted",
         )
         assert registry.knowledge.document_store.get(doc_id) is not None
+
+
+def _archive(registry: StoreRegistry, doc_id: str) -> None:
+    """Archive one document the way ``trellis curate archive`` does."""
+    result = build_curate_executor(registry, clearance="restricted").execute(
+        Command(
+            operation=Operation.RETENTION_ARCHIVE,
+            args={"doc_id": doc_id, "reason": "withdrawn"},
+            target_id=doc_id,
+            target_type="document",
+            requested_by="test:archive",
+        )
+    )
+    assert result.status is CommandStatus.SUCCESS, result.message
+
+
+def _doc(registry: StoreRegistry, doc_id: str) -> dict[str, Any]:
+    doc = registry.knowledge.document_store.get(doc_id)
+    assert doc is not None
+    return doc
+
+
+class TestArchivedHolders:
+    """#1389: only a live holder of the text dedups an evidence document."""
+
+    BODY = "invented evidence: the nightly export writes to the cold tier"
+
+    def test_an_archived_only_holder_gets_a_new_live_document(
+        self, registry: StoreRegistry
+    ) -> None:
+        first = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+        _archive(registry, first)
+
+        second = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+
+        assert second != first
+        assert not is_archived(_doc(registry, second)["metadata"])
+        assert is_archived(_doc(registry, first)["metadata"])
+        assert registry.knowledge.document_store.count() == 2
+
+    def test_archived_older_live_newer_lands_on_the_live_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        store = registry.knowledge.document_store
+        store.put("doc-arch", self.BODY)
+        _archive(registry, "doc-arch")
+        store.put("doc-live", self.BODY)
+
+        resolved = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+
+        assert resolved == "doc-live"
+        assert store.count() == 2
+
+    def test_live_older_archived_newer_lands_on_the_live_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        store = registry.knowledge.document_store
+        store.put("doc-live", self.BODY)
+        store.put("doc-arch", self.BODY)
+        _archive(registry, "doc-arch")
+
+        resolved = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+
+        assert resolved == "doc-live"
+        assert store.count() == 2
+
+    def test_many_archived_holders_the_second_call_dedups_onto_the_first(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Round 1 of #1390: no bound, or every call past it adds a duplicate."""
+        store = registry.knowledge.document_store
+        for i in range(20):
+            store.put(f"doc-arch-{i:02d}", self.BODY)
+            _archive(registry, f"doc-arch-{i:02d}")
+
+        first = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+        second = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+
+        assert not first.startswith("doc-arch-")
+        assert second == first
+        assert store.count() == 21
+
+    def test_a_live_only_holder_dedups_as_before(self, registry: StoreRegistry) -> None:
+        first = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+        second = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+        assert second == first
+        assert registry.knowledge.document_store.count() == 1

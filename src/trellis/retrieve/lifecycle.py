@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from trellis.schemas.pack import PackItem
+    from trellis.stores.base.document import DocumentStore
 
 logger = structlog.get_logger(__name__)
 
@@ -171,6 +172,56 @@ def exclude_archived(items: Iterable[PackItem]) -> list[PackItem]:
     if withheld:
         logger.debug("archived_items_excluded", dropped=len(withheld))
     return kept
+
+
+def live_document_by_hash(
+    document_store: DocumentStore,
+    content_hash: str,
+) -> dict[str, Any] | None:
+    """The first holder of ``content_hash`` that is not archived, or ``None``.
+
+    For exact-text dedup decisions (#1389): a match that retrieval will not
+    serve is no match, so an archived-only holder reads as absent and the
+    caller stores a new row, and where both an archived and a live row hold
+    the text the live one wins. "Archived" is :func:`is_archived`, the
+    predicate the collect seam withholds on.
+
+    Archived holders are stepped past with ``get_by_hash``'s keyword-only
+    ``exclude_ids``, passed only when there is something to exclude, so a
+    plugin store whose ``get_by_hash`` predates it keeps working until a
+    text it holds is archived.
+
+    The walk has no bound. Each step excludes one more id from a finite
+    store, so it terminates, and a bound would be wrong rather than merely
+    slow: archived holders are usually older than the live one, so a walk
+    that gave up early would never reach it and every save of the text
+    would store another duplicate.
+
+    Termination rests on the store honouring ``exclude_ids``. A store that
+    answers an id it was told to exclude would loop forever, so a repeated
+    id ends the walk with a warning and reads as no live holder: the caller
+    stores a new row, which is a duplicate, never a hang.
+    """
+    excluded: list[str] = []
+    seen: set[str] = set()
+    while True:
+        row = (
+            document_store.get_by_hash(content_hash, exclude_ids=excluded)
+            if excluded
+            else document_store.get_by_hash(content_hash)
+        )
+        if row is None or not is_archived(row.get("metadata")):
+            return row
+        doc_id = str(row["doc_id"])
+        if doc_id in seen:
+            logger.warning(
+                "live_document_by_hash_exclude_ids_ignored",
+                content_hash=content_hash,
+                archived_holders=len(excluded),
+            )
+            return None
+        seen.add(doc_id)
+        excluded.append(doc_id)
 
 
 def declared_successor(metadata: dict[str, Any] | None) -> str | None:
@@ -290,6 +341,7 @@ __all__ = [
     "exclude_archived",
     "is_archived",
     "is_demoted",
+    "live_document_by_hash",
     "partition_archived",
     "partition_demoted",
     "partition_superseded",
