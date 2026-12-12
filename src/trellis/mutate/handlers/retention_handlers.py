@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from trellis.core.document_write import is_redaction_tombstone, put_document
+from trellis.core.hashing import content_hash
 from trellis.core.precedent_document import is_promoted_precedent_document
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.errors import ValidationError
@@ -693,14 +694,44 @@ def _sibling_advice(kind: str, archive: str) -> str:
             "then restore it"
         )
     if kind == "rejected":
+        # The code restores a rejected correction's successor once no sibling
+        # is live; it then supersedes nothing and is served beside the target.
         return (
-            "The correction was rejected, so its successors are withdrawn, not "
-            "restored; leave this one archived"
+            "The correction was rejected, so nothing marks this one as replacing "
+            "the target: restored, it is served beside it. Restore refuses it "
+            f"only while another successor is live; to serve it instead, archive "
+            f"{archive} first, then restore it"
         )
     return (
         "Settle the correction instead: trellis curate corrections apply "
         "finishes it with a live successor, and reject leaves this one archived"
     )
+
+
+def _finisher_advice(finisher: dict[str, Any] | None, *, named: bool) -> str:
+    """What to do instead of restoring a successor the correction replaced.
+
+    The finisher is read at any label, like every successor here. Archived,
+    restoring it is the way back: restore puts back the stamp its archival
+    cleared, and no third holder of the text is written.
+    ``save_memory(supersedes=)`` is offered only once the finisher is gone:
+    beside an archived finisher it writes a third holder, and the finisher's
+    later restore is then refused (``retention_restore_successor_text_live``).
+    """
+    if finisher is None:
+        return (
+            "The successor it was applied with no longer exists; to serve the "
+            "corrected text, save it as a new memory with save_memory("
+            "content=<the text>, supersedes=<the document it replaces>)"
+        )
+    which = str(finisher["doc_id"]) if named else "the proposal's finishing successor"
+    if is_archived(finisher.get("metadata")):
+        hint = "" if named else " (an operator at restricted clearance sees which)"
+        return (
+            f"To serve the corrected text again, restore {which}{hint} instead, "
+            "which also puts back a superseded stamp its archival cleared"
+        )
+    return f"Nothing needs restoring: {which} is live and serves the corrected text"
 
 
 def _sibling_refusal_named(
@@ -804,12 +835,14 @@ class RetentionRestoreHandler:
     can be un-archived into a ``current`` row with no content or no node
     (#957).
 
-    Two more cover a correction successor (#1380,
-    :meth:`_refuse_superseded_successor`), neither with an override flag:
+    Three more cover a correction successor (#1380,
+    :meth:`_refuse_superseded_successor`), none with an override flag:
     ``retention_restore_superseded_successor`` for a successor of an applied
-    proposal other than the one apply finished with, always, and
+    proposal other than the one apply finished with, always;
     ``retention_restore_sibling_successor_live`` for any other successor
-    while another successor of the same proposal is live.
+    while another successor of the same proposal is live; and
+    ``retention_restore_successor_text_live`` for any successor while another
+    live document holds its text.
 
     **A restored document gets back the superseded stamps its archival
     cleared** (``retention.archive``, #1372). The stamps are read from the
@@ -978,10 +1011,10 @@ class RetentionRestoreHandler:
                 msg, errors=[msg], code="retention_restore_redaction_tombstone"
             )
 
-    def _refuse_superseded_successor(self, item_id: str) -> None:
+    def _refuse_superseded_successor(self, item_id: str, doc: dict[str, Any]) -> None:
         """Refuse to restore a correction successor beside another (#1380).
 
-        Two rules, read from the correction's own events
+        Two rules read from the correction's own events
         (:func:`~trellis.feedback.corrections.successor_roles`, the ownership
         record ``apply`` decides by, so they hold whether or not an
         interrupted apply ever stamped the target):
@@ -997,6 +1030,13 @@ class RetentionRestoreHandler:
           Liveness is read now, so an earlier item of the same batch counts
           and batch order cannot matter.
 
+        A third, judged once the document is known to be a successor:
+
+        * ``retention_restore_successor_text_live``: any successor is refused
+          while another live document, of whatever origin, holds the same
+          text (:meth:`_refuse_successor_text_live`). Only a correction
+          successor is judged; identical corpus files are legitimate (#1392).
+
         Successors are read at any label, since a duplicate served to anyone
         is the defect. Below ``restricted`` the refusal names neither the
         proposal nor another successor, which the caller may not be able to
@@ -1007,7 +1047,8 @@ class RetentionRestoreHandler:
 
         named = self._clearance == "restricted"
         docs = self._registry.knowledge.document_store
-        for role in successor_roles(self._registry.operational.event_log, item_id):
+        roles = successor_roles(self._registry.operational.event_log, item_id)
+        for role in roles:
             pid = role.proposal_id
             if role.finished_id is not None and role.finished_id != item_id:
                 which = (
@@ -1020,9 +1061,8 @@ class RetentionRestoreHandler:
                     f"retention.restore will not un-archive {item_id}: {which}, "
                     "not with it, and a successor a correction did not finish "
                     "with is never restored, since it would serve a second copy "
-                    "of the corrected text. To serve different text, save it as "
-                    "a new memory with save_memory(content=<the text>, "
-                    "supersedes=<the document it replaces>)"
+                    "of the corrected text. "
+                    + _finisher_advice(docs.get(role.finished_id), named=named)
                 )
                 raise ValidationError(
                     msg, errors=[msg], code="retention_restore_superseded_successor"
@@ -1044,6 +1084,74 @@ class RetentionRestoreHandler:
             raise ValidationError(
                 msg, errors=[msg], code="retention_restore_sibling_successor_live"
             )
+        if roles:
+            self._refuse_successor_text_live(item_id, doc, named=named)
+
+    def _refuse_successor_text_live(
+        self, item_id: str, doc: dict[str, Any], *, named: bool
+    ) -> None:
+        """Refuse a successor whose text another live document holds (#1380).
+
+        Exact-text dedup now skips archived rows (#1389), so following the
+        old ``save_memory(supersedes=)`` advice for an archived successor
+        writes a new live holder; restoring the archived one beside it would
+        serve the corrected text twice. Every holder of the text is walked
+        with ``get_by_hash``'s ``exclude_ids`` (passed only when non-empty,
+        the #1378 convention). ``item_id`` itself is archived until this
+        restore writes, so it never counts as live. A store whose
+        ``get_by_hash`` predates ``exclude_ids`` raises ``TypeError`` once
+        the walk needs it: the walk stops there and judges the holders it
+        has, logging that it could not see further.
+        """
+        digest = content_hash(str(doc.get("content") or ""))
+        docs = self._registry.knowledge.document_store
+        excluded: list[str] = []
+        live: list[str] = []
+        while True:
+            try:
+                row = (
+                    docs.get_by_hash(digest, exclude_ids=excluded)
+                    if excluded
+                    else docs.get_by_hash(digest)
+                )
+            except TypeError:
+                logger.warning(
+                    "restore_successor_text_walk_unsupported",
+                    holders_seen=len(excluded),
+                )
+                break
+            if row is None:
+                break
+            row_id = str(row["doc_id"])
+            if row_id in excluded:
+                logger.warning(
+                    "restore_successor_text_exclude_ids_ignored",
+                    holders_seen=len(excluded),
+                )
+                break
+            excluded.append(row_id)
+            if row_id != item_id and not is_archived(row.get("metadata")):
+                live.append(row_id)
+        if not live:
+            return
+        held = (
+            f"live document(s) {', '.join(live)} already hold the same text"
+            if named
+            else f"{len(live)} other live document(s) already hold the same text"
+        )
+        msg = (
+            f"retention.restore will not un-archive {item_id}: it is a "
+            f"correction successor, and {held}, so restoring it would serve the "
+            "corrected text twice. Leave it archived"
+            + (
+                ""
+                if named
+                else "; an operator at restricted clearance sees which documents"
+            )
+        )
+        raise ValidationError(
+            msg, errors=[msg], code="retention_restore_successor_text_live"
+        )
 
     def _restore(self, item_id: str, command: Command, restamps: _RestampLog) -> bool:
         """Un-archive one item. Returns False if it was not archived.
@@ -1077,7 +1185,7 @@ class RetentionRestoreHandler:
             if not isinstance(record, dict) or record.get("state") != ARCHIVED_STATE:
                 return False
             self._refuse_unrestorable_row(item_id, doc)
-            self._refuse_superseded_successor(item_id)
+            self._refuse_superseded_successor(item_id, doc)
             metadata[LIFECYCLE_KEY] = current
             # Metadata-only, and unmasked (#406). Restore exists to make the
             # item servable again, so unlike the archive it undoes there is
