@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from trellis.classify.dedup.minhash import MinHashIndex
+from trellis.core import secret_scan
 from trellis.core.hashing import content_hash
 from trellis.core.reserved_doc_ids import is_trace_summary_doc_id
 from trellis.core.text_safety import contains_nul_or_lone_surrogate
@@ -315,15 +316,13 @@ def _secret_refusal(
 
     Only the class names reach the message, never the matched text.
     """
-    from trellis_workers.session_capture.secret_scan import scan  # noqa: PLC0415
-
     fields = (
         ("corrected_content", corrected),
         ("reason", reason),
         ("evidence_uri", evidence_uri or ""),
     )
     for field, text in fields:
-        classes = scan(text)
+        classes = secret_scan.scan(text)
         if classes:
             return _refused(
                 "secret_detected",

@@ -23,9 +23,11 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   its whole run, and a second process that cannot take it is refused
   (``apply_in_progress``) before reading anything. The lock decides only who
   may run now, never which document is the successor. The successor carries
-  the target's ``title``, ``uri``, ``domain`` and ``content_tags`` (less its
-  ``signal_quality`` and ``importance_scored_at``, which judged the old text)
-  beside its label.
+  the target's ``title``, ``uri`` and ``domain`` (the top-level key and
+  ``content_tags.domain``) beside its label; its other ``content_tags`` are
+  derived from the corrected text by the classify-on-write call a new
+  ``save_memory`` gets, never copied from the target (#1318). A proposal's
+  ``evidence_uri`` is recorded as ``correction_evidence_uri``.
   An apply that a re-run check refuses after an earlier, interrupted apply
   (a resume, or one whose successor was never stamped or lost its stamp)
   names the target, since the earlier run's writes stay, every successor an
@@ -439,15 +441,15 @@ def _refuse_archived(
     )
 
 
-#: Target metadata keys the successor carries over, so the corrected memory
-#: ranks and filters as the one it replaces. The label is copied separately
-#: (``DATA_CLASSIFICATION_KEY``) and lifecycle, shadow tags and importance
-#: scores are not copied at all.
+#: Target metadata keys the successor carries over. The label is copied
+#: separately (``DATA_CLASSIFICATION_KEY``), and lifecycle, shadow tags and
+#: importance scores are not copied at all.
 _CARRIED_KEYS = ("title", "uri", "domain")
 
-#: ``content_tags`` fields that are a verdict on the target's old text rather
-#: than a property of its subject: a ``noise`` grade must not hide the fix.
-_UNCARRIED_TAG_FIELDS = ("signal_quality", "importance_scored_at")
+#: Successor metadata key holding the proposal's ``evidence_uri``, when it has
+#: one. ``uri`` stays the target's: it cites the source, this cites what shows
+#: the correction is right.
+CORRECTION_EVIDENCE_URI_KEY = "correction_evidence_uri"
 
 #: Directory under the stores directory holding ``apply`` lock files.
 _LOCK_DIRNAME = "locks"
@@ -462,15 +464,52 @@ ARCHIVE_CLEARS_STAMP = (
 )
 
 
-def _carried_metadata(target_metadata: dict[str, Any]) -> dict[str, Any]:
-    """The target's title, uri, domain and content tags, for its successor."""
-    carried = {k: target_metadata[k] for k in _CARRIED_KEYS if k in target_metadata}
+def _target_tag_domain(target_metadata: dict[str, Any]) -> list[str]:
+    """The target's ``content_tags.domain``, or empty when it has none."""
     tags = target_metadata.get("content_tags")
-    if isinstance(tags, dict):
-        carried["content_tags"] = {
-            k: v for k, v in tags.items() if k not in _UNCARRIED_TAG_FIELDS
-        }
-    return carried
+    domain = tags.get("domain") if isinstance(tags, dict) else None
+    if not isinstance(domain, list):
+        return []
+    return [d for d in domain if isinstance(d, str)]
+
+
+def _successor_metadata(
+    registry: StoreRegistry,
+    target_metadata: dict[str, Any],
+    proposal: CorrectionProposal,
+    successor_id: str,
+) -> dict[str, Any]:
+    """The successor's title, uri, domain and tags, beside its correction notes.
+
+    ``title``, ``uri`` and ``domain`` are the target's. The ``content_tags``
+    facets are derived from the corrected text by the classify-on-write call a
+    new ``save_memory`` gets (:func:`classify_metadata_on_write`, under the
+    same flag), so a correction that changes what the item is about is not
+    left wearing the old text's tags, its ``classified_*`` stamps or its
+    importance. Only ``content_tags.domain`` is the target's: a domain names a
+    project or system, not a property of the text, and classify-on-write never
+    derives one. The ingest handler's own classify-on-write then finds
+    ``content_tags`` present and leaves them.
+    """
+    from trellis.classify.ingest import classify_metadata_on_write  # noqa: PLC0415
+
+    carried = {k: target_metadata[k] for k in _CARRIED_KEYS if k in target_metadata}
+    metadata = classify_metadata_on_write(
+        carried,
+        proposal.corrected_content,
+        doc_id=successor_id,
+        registry=registry,
+    )
+    domain = _target_tag_domain(target_metadata)
+    if domain:
+        tags = metadata.get("content_tags")
+        derived = dict(tags) if isinstance(tags, dict) else {}
+        metadata = {**metadata, "content_tags": {**derived, "domain": domain}}
+    metadata["correction_of"] = proposal.target_id
+    metadata["correction_proposal_id"] = proposal.proposal_id
+    if proposal.evidence_uri:
+        metadata[CORRECTION_EVIDENCE_URI_KEY] = proposal.evidence_uri
+    return metadata
 
 
 def _lock_path(registry: StoreRegistry, proposal_id: str) -> Path:
@@ -912,11 +951,9 @@ def _apply_locked(
         # The metadata keys are a note for people; ownership is the event
         # just recorded, never these keys.
         target_metadata = target.get("metadata") or {}
-        metadata: dict[str, Any] = {
-            **_carried_metadata(target_metadata),
-            "correction_of": proposal.target_id,
-            "correction_proposal_id": proposal_id,
-        }
+        metadata = _successor_metadata(
+            registry, target_metadata, proposal, successor_id
+        )
         label = target_metadata.get(DATA_CLASSIFICATION_KEY)
         if label is not None:
             metadata[DATA_CLASSIFICATION_KEY] = label
