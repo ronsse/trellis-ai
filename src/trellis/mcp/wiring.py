@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import structlog
@@ -408,17 +409,28 @@ def _build_alias_resolver(registry: StoreRegistry) -> Any:
 _MINHASH_SEED_PAGE_SIZE = 500
 
 
+@dataclass
+class SeedTally:
+    """Distinct rows a seed walk saw, split by whether they were archived."""
+
+    live: int = 0
+    archived: int = 0
+
+
 def _seed_minhash_index(
     index: Any,
     document_store: DocumentStore,
     *,
     max_docs: int,
+    tally: SeedTally | None = None,
 ) -> int:
     """Load up to *max_docs* stored documents into *index*; return rows read.
 
     **Archived rows are skipped** (:func:`is_archived`, #1391): a save that
     matched one would be dropped as a duplicate of a row no pack serves.
-    They still count toward ``rows_read``.
+    They still count toward ``rows_read`` and toward the stall check's
+    ``fresh``, and *tally*, when given, counts the distinct ones apart from
+    the live ones (#1396).
 
     **Chunk rows are excluded**, and the reason is measured rather than
     assumed. The obvious worry — a chunk is a near-duplicate of its parent
@@ -476,7 +488,11 @@ def _seed_minhash_index(
             # be dropped as a duplicate of nothing (#1391). It still counts as
             # read: the bound is a ceiling on cost.
             if is_archived(doc.get("metadata")):
+                if tally is not None:
+                    tally.archived += 1
                 continue
+            if tally is not None:
+                tally.live += 1
             index.add(doc_id, doc["content"])
         rows_read += len(page)
         if len(page) < requested:
@@ -587,8 +603,9 @@ def _get_minhash_index(registry: StoreRegistry) -> Any:
         document_store = registry.knowledge.document_store
         max_docs = resolve_write_behaviour(registry).minhash_seed_max_docs
         started = time.perf_counter()
+        tally = SeedTally()
         rows_read = (
-            _seed_minhash_index(index, document_store, max_docs=max_docs)
+            _seed_minhash_index(index, document_store, max_docs=max_docs, tally=tally)
             if max_docs > 0
             else 0
         )
@@ -609,7 +626,17 @@ def _get_minhash_index(registry: StoreRegistry) -> Any:
             # install and most of the test suite, and a warning that fires
             # there is noise nobody reads.
             stored = document_store.count(include_chunks=False)
-            if stored > 0:
+            if max_docs > 0 and tally.live == 0 and tally.archived > 0:
+                # Every row the walk read was archived: nothing is missing
+                # from the index, so this is not the #402 defect (#1396).
+                # ``count`` includes archived rows, so it cannot tell.
+                logger.info(
+                    "minhash_index_seed_all_archived",
+                    rows_read=rows_read,
+                    archived_rows=tally.archived,
+                    stored_documents=stored,
+                )
+            elif stored > 0:
                 _warn_index_holds_nothing(
                     stored=stored, rows_read=rows_read, max_docs=max_docs
                 )

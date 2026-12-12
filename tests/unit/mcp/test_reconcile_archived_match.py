@@ -1,0 +1,344 @@
+"""The reconcile tier and the seed walk ignore archived MinHash matches (#1396).
+
+#1395 made the deterministic stage 2 skip archived and deleted near-matches.
+The reconcile tier (``TRELLIS_ENABLE_RECONCILE_ON_WRITE``) read only the top
+match, so an archived one reached the label check, which refused the save,
+and the judge, while a live lower-ranked match was never judged. The seed
+walk's empty-index warning read an all-archived store as the #402 defect.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from mcp.shared.exceptions import MCPError
+
+import trellis.mcp.auth as auth_mod
+import trellis.mcp.server as server_mod
+import trellis.mcp.tools.memory as memory_tools_mod
+import trellis.mcp.wiring as wiring_mod
+from tests.unit.mcp.conftest import unwrap_tool
+from trellis.classify.dedup.minhash import MinHashIndex
+from trellis.core.write_config import MINHASH_SEED_MAX_DOCS_ENV
+from trellis.mcp.reconcile import (
+    ReconcileCandidate,
+    ReconcileDecision,
+    ReconcileOutcome,
+    mark_document_superseded,
+)
+from trellis.mutate import build_curate_executor
+from trellis.mutate.commands import Command, CommandStatus, Operation
+from trellis.retrieve.lifecycle import is_archived
+from trellis.schemas.classification import lifecycle_state_of, sensitivity_of
+from trellis.stores.registry import StoreRegistry
+
+save_memory = unwrap_tool(server_mod.save_memory)
+
+# Invented near-duplicates: each pair clears the 0.85 MinHash threshold and
+# none is byte-identical to another, so stage 1 never answers for them.
+_TEXT = (
+    "invented runbook note: the staging object bucket rotates its access "
+    "keys every ninety days and the rotation job pages the storage rota"
+)
+_NEAR = _TEXT.replace("ninety days", "ninety-one days")
+_NEAR_B = _TEXT.replace("ninety days", "ninety-two days")
+
+
+def _doc_id(reply: str) -> str:
+    return reply.splitlines()[0].rsplit(":", 1)[-1].strip()
+
+
+def _archive(reg: StoreRegistry, doc_id: str) -> None:
+    """Archive one document the way ``trellis curate archive`` does."""
+    result = build_curate_executor(reg, clearance="restricted").execute(
+        Command(
+            operation=Operation.RETENTION_ARCHIVE,
+            args={"doc_id": doc_id, "reason": "withdrawn"},
+            target_id=doc_id,
+            target_type="document",
+            requested_by="test:archive",
+        )
+    )
+    assert result.status is CommandStatus.SUCCESS, result.message
+
+
+def _index(reg: StoreRegistry) -> MinHashIndex:
+    index = wiring_mod._get_minhash_index(reg)
+    assert isinstance(index, MinHashIndex)
+    return index
+
+
+def _indexed(reg: StoreRegistry, doc_id: str) -> bool:
+    return doc_id in _index(reg)._signatures
+
+
+class _JudgeSpy:
+    """Stands in for ``judge_reconcile`` and records each candidate it sees."""
+
+    def __init__(self) -> None:
+        self.candidates: list[ReconcileCandidate] = []
+
+    def __call__(
+        self, _client: Any, *, candidate: ReconcileCandidate, **_kw: Any
+    ) -> ReconcileOutcome:
+        self.candidates.append(candidate)
+        return ReconcileOutcome(
+            decision=ReconcileDecision.ADD, confidence=0.9, model_id="invented-judge"
+        )
+
+
+@pytest.fixture
+def judge(monkeypatch: pytest.MonkeyPatch) -> _JudgeSpy:
+    """The reconcile tier on, a client that builds, and a recording judge."""
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    monkeypatch.setattr(
+        memory_tools_mod, "_build_llm_client", lambda _registry, _consumer: object()
+    )
+    spy = _JudgeSpy()
+    monkeypatch.setattr(memory_tools_mod, "judge_reconcile", spy)
+    return spy
+
+
+class TestReconcileTier:
+    def test_the_issue_repro_stores_rather_than_refusing(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A restricted caller re-saves an archived text at a higher label."""
+        # Enforcement off reads as the trusted-local ``restricted`` clearance;
+        # the autouse auth fixture restores it.
+        auth_mod.set_auth_enforced(enforced=False)
+        assert server_mod.current_clearance() == "restricted"
+        monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+        monkeypatch.setattr(
+            memory_tools_mod, "_build_llm_client", lambda _registry, _consumer: None
+        )
+        first = _doc_id(save_memory(_TEXT, sensitivity="internal"))
+        _archive(temp_registry, first)
+
+        reply = save_memory(_NEAR, sensitivity="confidential")
+
+        assert reply.startswith("Memory saved:"), reply
+        new = _doc_id(reply)
+        assert new != first
+        stored = temp_registry.knowledge.document_store.get(new)
+        assert stored is not None
+        assert not is_archived(stored["metadata"])
+        assert sensitivity_of(stored["metadata"]) == "confidential"
+        assert not _indexed(temp_registry, first)
+
+    def test_the_judge_sees_the_live_candidate_behind_an_archived_one(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        store = temp_registry.knowledge.document_store
+        index = _index(temp_registry)
+        # The archived row is the best match (identical text), the live one
+        # is second.
+        store.put("doc-arch", _NEAR)
+        index.add("doc-arch", _NEAR)
+        _archive(temp_registry, "doc-arch")
+        store.put("doc-live", _TEXT)
+        index.add("doc-live", _TEXT)
+        assert [d for d, _ in index.query(_NEAR)] == ["doc-arch", "doc-live"]
+
+        reply = save_memory(_NEAR)
+
+        assert reply.startswith("Memory saved:"), reply
+        assert [c.doc_id for c in judge.candidates] == ["doc-live"]
+        assert judge.candidates[0].content == _TEXT
+        assert not _indexed(temp_registry, "doc-arch")
+
+    def test_archived_only_candidates_store_without_a_judge_call(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        first = _doc_id(save_memory(_TEXT))
+        second = _doc_id(save_memory(_NEAR_B))
+        assert judge.candidates  # the live pair was judged
+        judge.candidates.clear()
+        _archive(temp_registry, first)
+        _archive(temp_registry, second)
+
+        reply = save_memory(_NEAR)
+
+        assert judge.candidates == []
+        assert reply.startswith("Memory saved:"), reply
+        new = _doc_id(reply)
+        assert new not in (first, second)
+        stored = temp_registry.knowledge.document_store.get(new)
+        assert stored is not None
+        assert not is_archived(stored["metadata"])
+
+    def test_a_deleted_candidate_is_skipped_too(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        store = temp_registry.knowledge.document_store
+        first = _doc_id(save_memory(_TEXT))
+        assert store.delete(first)
+
+        reply = save_memory(_NEAR)
+
+        assert judge.candidates == []
+        assert reply.startswith("Memory saved:"), reply
+        assert not _indexed(temp_registry, first)
+
+    def test_a_store_error_on_the_candidate_read_fails_the_save(
+        self,
+        temp_registry: StoreRegistry,
+        judge: _JudgeSpy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        store = temp_registry.knowledge.document_store
+        first = _doc_id(save_memory(_TEXT))
+        real_get = store.get
+
+        def _get(doc_id: str, *args: Any, **kwargs: Any) -> Any:
+            if doc_id == first:
+                msg = "invented store outage"
+                raise RuntimeError(msg)
+            return real_get(doc_id, *args, **kwargs)
+
+        monkeypatch.setattr(store, "get", _get)
+
+        with pytest.raises(MCPError, match="fuzzy dedup query failed"):
+            save_memory(_NEAR)
+        assert judge.candidates == []
+        assert store.count() == 1
+        assert _indexed(temp_registry, first)
+
+
+class TestSupersededMatchIsLive:
+    def test_a_superseded_match_still_fuzzy_dedups(
+        self, temp_registry: StoreRegistry
+    ) -> None:
+        """Superseded is a lifecycle state, not a withdrawal: stage 2 keeps it."""
+        store = temp_registry.knowledge.document_store
+        old = _doc_id(save_memory(_TEXT))
+        store.put("doc-successor", "an invented, unrelated successor note")
+        assert (
+            mark_document_superseded(
+                store, old_doc_id=old, new_doc_id="doc-successor", vector_store=None
+            )
+            is None
+        )
+        superseded = store.get(old)
+        assert superseded is not None
+        assert lifecycle_state_of(superseded["metadata"]) == "superseded"
+
+        reply = save_memory(_NEAR)
+
+        assert reply.startswith("Fuzzy duplicate"), reply
+        assert _doc_id(reply) == old
+        assert _indexed(temp_registry, old)
+
+
+class _ListingStore:
+    """A document listing in a fixed, tie-free ``created_at DESC`` order."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    def list_documents(
+        self, *, limit: int, offset: int, include_chunks: bool
+    ) -> list[dict[str, Any]]:
+        assert include_chunks is False
+        return self._rows[offset : offset + limit]
+
+
+_ARCHIVED = {"lifecycle": {"state": "archived"}}
+
+
+class TestSeedWalkPages:
+    def test_a_full_newest_page_of_archived_rows_still_counts_as_fresh(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Counted as fresh, the archived page does not end the walk as stalled."""
+        monkeypatch.setattr(wiring_mod, "_MINHASH_SEED_PAGE_SIZE", 2)
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            wiring_mod.logger, "warning", lambda event, **_kw: warnings.append(event)
+        )
+        store = _ListingStore(
+            [
+                {"doc_id": "arch-1", "content": _NEAR, "metadata": _ARCHIVED},
+                {"doc_id": "arch-2", "content": _NEAR_B, "metadata": _ARCHIVED},
+                {"doc_id": "live-1", "content": _TEXT, "metadata": {}},
+                {"doc_id": "live-2", "content": "an invented, unrelated live note"},
+            ]
+        )
+        index = MinHashIndex()
+        tally = wiring_mod.SeedTally()
+
+        rows_read = wiring_mod._seed_minhash_index(
+            index, store, max_docs=100, tally=tally
+        )
+
+        assert rows_read == 4
+        assert set(index._signatures) == {"live-1", "live-2"}
+        assert (tally.live, tally.archived) == (2, 2)
+        assert "minhash_seed_walk_stalled" not in warnings
+
+
+@pytest.fixture
+def _fresh_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wiring_mod, "_minhash_index", None)
+
+
+@pytest.mark.usefixtures("_fresh_index")
+class TestSeedWarning:
+    def _record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        recorded: list[tuple[str, str, dict[str, Any]]] = []
+        for level in ("warning", "info"):
+            monkeypatch.setattr(
+                wiring_mod.logger,
+                level,
+                lambda event, _level=level, **kw: recorded.append((_level, event, kw)),
+            )
+        return recorded
+
+    def test_an_all_archived_store_is_not_reported_as_an_empty_seed(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = temp_registry.knowledge.document_store
+        store.put("doc-a", _TEXT)
+        store.put("doc-b", "an invented, unrelated note about rota handover")
+        _archive(temp_registry, "doc-a")
+        _archive(temp_registry, "doc-b")
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "500")
+        recorded = self._record(monkeypatch)
+
+        index = server_mod._get_minhash_index(temp_registry)
+
+        assert index.size == 0
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_empty" not in events
+        (fields,) = [
+            kw
+            for level, event, kw in recorded
+            if event == "minhash_index_seed_all_archived"
+        ]
+        assert [
+            level
+            for level, event, _kw in recorded
+            if event == "minhash_index_seed_all_archived"
+        ] == ["info"]
+        assert fields["archived_rows"] == 2
+        assert fields["rows_read"] == 2
+
+    def test_a_genuinely_empty_seed_still_warns(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Live rows below the entropy filter: seeding ran and indexed nothing."""
+        store = temp_registry.knowledge.document_store
+        store.put("tiny-a", "ab")
+        store.put("tiny-b", "cd")
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "500")
+        recorded = self._record(monkeypatch)
+
+        index = server_mod._get_minhash_index(temp_registry)
+
+        assert index.size == 0
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_empty" in events
+        assert "minhash_index_seed_all_archived" not in events
