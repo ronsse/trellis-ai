@@ -649,6 +649,9 @@ def test_the_derived_builder_set_is_exactly_the_real_ones() -> None:
         # tests/unit/cli/test_curate_corrections.py: launches a lock-holding
         # child with the pinned env inline and yields the process.
         "_held_by_another_process",
+        # tests/unit/cli/test_crash_traceback_withholding.py: runs the console
+        # entry in a child with the pinned env inline and returns the result.
+        "_run_entry",
     }
 
 

@@ -1000,6 +1000,10 @@ def test_the_conditional_exit_helper_roster_is_exactly_the_private_may_exiters()
         # (same exit on both formats) and returns the scope otherwise.
         "ingest": ["_explicit_scope_or_fail"],
         "ingest_corpus": ["_parse_tags"],
+        # ``_BoundaryGroup._invoke_typed`` is the old ``invoke`` body (#1387):
+        # it exits through the ``_render_*_failure`` helpers on a typed
+        # boundary failure and returns the command's result otherwise.
+        "main": ["_invoke_typed"],
         "policy": ["_exit_if_degraded", "_refuse_stale"],
         "stores": ["_get_registry"],
         "worker": [

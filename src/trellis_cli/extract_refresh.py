@@ -46,6 +46,7 @@ from trellis.extract.dispatcher import ExtractionDispatcher
 from trellis.extract.registry import ExtractorRegistry
 from trellis.extract.sources import SourceEntry, load_sources
 from trellis.extract.trace_ingest_hook import extract_trace_batch
+from trellis.logging import configure_stderr_logging
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import CommandResult, CommandStatus
 from trellis.schemas.extraction import ExtractionResult
@@ -909,5 +910,17 @@ def traces(  # noqa: PLR0912 - per-format failure report, as in refresh
         raise typer.Exit(code=refusal_exit_code(refusal))
 
 
-if __name__ == "__main__":  # pragma: no cover
+def _main() -> None:
+    """``python -m trellis_cli.extract_refresh``: configure logging, then run.
+
+    Under ``trellis extract`` the root callback configures logging. Run on
+    its own, nothing did, so structlog rendered its default rich traceback,
+    locals included, past the withholding of a ``StoreDriverError``'s driver
+    text (#1387).
+    """
+    configure_stderr_logging()
     extract_app()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    _main()

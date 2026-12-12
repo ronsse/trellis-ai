@@ -53,6 +53,7 @@ import typer
 from pydantic import ValidationError as PydanticValidationError
 from rich.markup import escape
 from typer.core import TyperGroup
+from typer.exceptions import TyperException
 
 from trellis.core.error_sanitize import (
     describe_validation_error,
@@ -60,7 +61,7 @@ from trellis.core.error_sanitize import (
     sanitized_error_payload,
 )
 from trellis.errors import TrellisError
-from trellis.logging import configure_stderr_logging
+from trellis.logging import configure_stderr_logging, write_withheld_crash
 from trellis.retrieve.pack_builder import PackAssemblyError
 from trellis_cli.admin import admin_app
 from trellis_cli.analyze import analyze_app
@@ -348,9 +349,30 @@ class _BoundaryGroup(TyperGroup):
     pack``: ``analyze pack-quality`` builds a pack too, and a per-command
     ``except`` would have fixed one of the two and left the other to be
     found again.
+
+    An untyped crash whose traceback prints a ``StoreDriverError`` is
+    caught here too (#1387): typer's pretty exceptions print every
+    exception's message, the driver's text included, even with
+    ``show_locals`` off, and ``Typer.__call__`` re-installs typer's
+    ``sys.excepthook`` on every call, so no hook installed before ``app()``
+    survives. The withheld plain traceback is written to stderr instead and
+    the command exits ``1``, the code an uncaught exception exits with. Any
+    other crash propagates unchanged to typer's rendering.
     """
 
     def invoke(self, ctx: Any) -> Any:
+        try:
+            return self._invoke_typed(ctx)
+        except (typer.Exit, typer.Abort, TyperException):
+            # Click's own control flow; a ``raise typer.Exit`` inside an
+            # ``except StoreDriverError`` carries that error as context.
+            raise
+        except Exception as exc:
+            if not write_withheld_crash(exc):
+                raise
+            raise typer.Exit(code=1) from None
+
+    def _invoke_typed(self, ctx: Any) -> Any:
         # ``ctx`` is ``Any`` for the reason ``_raw_subcommand_args`` gives:
         # the vendored click context is private to Typer, and annotating
         # the public ``click.Context`` here is an LSP violation mypy

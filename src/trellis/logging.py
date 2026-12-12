@@ -21,14 +21,22 @@ not render through get the same withholding from
 :class:`StoreDriverTextFilter`: uvicorn's own handlers through
 :func:`uvicorn_log_config`, and fastmcp's handlers and
 ``logging.lastResort`` through :func:`install_store_driver_filter`.
+
+Tracebacks printed outside logging, by an uncaught crash, use the same
+rendering (#1387): :func:`install_crash_withholding` wraps
+``sys.excepthook`` and ``threading.excepthook`` for the ``trellis-mcp`` and
+``trellis-api`` entry points, and the CLI's root group writes it through
+:func:`write_withheld_crash` before typer's pretty exceptions can print.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import os
 import sys
+import threading
 import traceback
 from typing import TYPE_CHECKING, Any, TextIO, cast
 
@@ -37,10 +45,40 @@ import structlog
 from trellis.errors import StoreDriverError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import TracebackType
+
     from structlog.typing import EventDict, WrappedLogger
 
 #: What a withheld exception message reads as in a rendered traceback.
 WITHHELD_MESSAGE = "<message withheld: below a StoreDriverError>"
+
+#: Shortest withheld text the post-render guard searches a rendering for.
+#: Shorter texts (``""``, ``"boom"``) occur in ordinary traceback text by
+#: chance, so searching for them would only replace good renderings.
+GUARD_MIN_CHARS = 8
+
+#: The line the fail-closed fallback carries when the post-render guard
+#: found withheld text in a finished rendering (#1387).
+GUARD_FIRED_MARKER = (
+    "store-driver-text guard fired: withheld text survived rendering, "
+    "so the traceback was replaced"
+)
+
+#: The ``TracebackException`` fields a ``SyntaxError`` prints its location
+#: and source line from, besides ``msg``.
+_SYNTAX_ERROR_FIELDS: tuple[str, ...] = (
+    "filename",
+    "lineno",
+    "end_lineno",
+    "offset",
+    "end_offset",
+    "text",
+)
+
+#: Set on the hooks :func:`install_crash_withholding` installs, so a second
+#: call does not wrap a hook in itself.
+_CRASH_HOOK_MARK = "_trellis_withholds_store_driver_text"
 
 #: The ``filters`` key the stdlib filter is registered under in a
 #: ``logging.config.dictConfig`` mapping (:func:`uvicorn_log_config`).
@@ -98,19 +136,67 @@ def _printed_children(
     return children
 
 
-def _withhold(te: traceback.TracebackException) -> bool:
+def _withhold(te: traceback.TracebackException, exc: BaseException) -> bool:
     """Replace *te*'s message and notes with :data:`WITHHELD_MESSAGE`.
 
     ``_str`` is the message ``TracebackException.format_exception_only``
-    prints on 3.11 to 3.13. Returns ``False`` when it is missing, so the
-    caller can fail closed rather than print a message it could not
-    replace.
+    prints on 3.11 to 3.13. A ``SyntaxError`` (or subclass) does not print
+    ``_str``: its text is built from ``msg``, ``filename``, ``lineno``,
+    ``text`` and the offsets (#1387), so ``msg`` becomes the placeholder and
+    the location and source-line fields are cleared, which prints the bare
+    ``SyntaxError: <placeholder>`` line. Returns ``False`` when a field it
+    must replace is missing, so the caller can fail closed rather than print
+    a message it could not replace.
     """
     if not hasattr(te, "_str"):
         return False
     te._str = WITHHELD_MESSAGE
     te.__notes__ = None
+    if isinstance(exc, SyntaxError):
+        if not hasattr(te, "msg"):
+            return False
+        te.msg = WITHHELD_MESSAGE
+        for field in _SYNTAX_ERROR_FIELDS:
+            if hasattr(te, field):
+                setattr(te, field, None)
     return True
+
+
+def _withheld_texts(exc: BaseException) -> list[str]:
+    """What the post-render guard must not find for a withheld *exc*.
+
+    Its ``str()``, and for a ``SyntaxError`` its ``msg`` and source ``text``
+    (``str()`` of one adds a location suffix that never prints verbatim).
+    Its ``filename`` is left out: the same file can print as an ordinary
+    frame. Texts shorter than :data:`GUARD_MIN_CHARS` once stripped are
+    left out too. A ``str()`` that raises is skipped, as the traceback
+    module itself prints a placeholder for it.
+    """
+    candidates: list[object] = []
+    # A ``str()`` that raises prints as a placeholder, so there is no text.
+    with contextlib.suppress(Exception):
+        candidates.append(str(exc))
+    if isinstance(exc, SyntaxError):
+        candidates.extend((exc.msg, exc.text))
+    return [
+        text
+        for text in (c.strip() for c in candidates if isinstance(c, str))
+        if len(text) >= GUARD_MIN_CHARS
+    ]
+
+
+def _survives_rendering(rendering: str, withheld: list[BaseException]) -> bool:
+    """Whether any withheld exception's text still appears in *rendering*.
+
+    The post-render guard (#1387). ``_withhold`` replaces the fields the
+    traceback module prints from today; a future Python that printed a
+    message from somewhere else would leave it in the output, and only a
+    check of the finished text notices. Texts under :data:`GUARD_MIN_CHARS`
+    characters are not searched for. A message that is also a literal on
+    the printed ``raise`` line trips it as well; that costs the frames, not
+    the secret, since a source literal is not one.
+    """
+    return any(text in rendering for exc in withheld for text in _withheld_texts(exc))
 
 
 def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | None:
@@ -135,6 +221,13 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
     ``None`` there, and the driver text prints unwithheld. A renderer that
     builds its tree differently is not covered by this rule.
 
+    Fails closed to the one line ``<class>: <placeholder>`` when a field
+    :func:`_withhold` must replace is missing, and, with
+    :data:`GUARD_FIRED_MARKER` on a second line, when the post-render guard
+    (:func:`_survives_rendering`) finds a withheld exception's text in the
+    finished rendering. Every path that uses this walk (the structlog
+    processor, the stdlib filter and the crash hooks) gets both.
+
     Scoping: what prints *above* the ``StoreDriverError`` is kept, by design.
     That includes a raw driver error raised while handling one (it is the
     outer exception, not below it) and notes added to the
@@ -143,7 +236,7 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
     # ``compact=True`` as ``traceback.print_exception`` builds it; see above.
     top = traceback.TracebackException.from_exception(exc, compact=True)
     first: StoreDriverError | None = None
-    to_withhold: list[traceback.TracebackException] = []
+    to_withhold: list[tuple[traceback.TracebackException, BaseException]] = []
     # Iterative, top first: a chain can be longer than the recursion limit.
     stack: list[tuple[traceback.TracebackException, BaseException, bool]] = [
         (top, exc, False)
@@ -151,7 +244,7 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
     while stack:
         te, current, below = stack.pop()
         if below:
-            to_withhold.append(te)
+            to_withhold.append((te, current))
         is_driver_error = isinstance(current, StoreDriverError)
         if is_driver_error and first is None:
             first = cast("StoreDriverError", current)
@@ -161,10 +254,15 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
         )
     if first is None:
         return None
-    if not all(_withhold(te) for te in to_withhold):
+    fallback = f"{type(exc).__qualname__}: {WITHHELD_MESSAGE}"
+    if not all(_withhold(te, current) for te, current in to_withhold):
         # Fail closed: no message at all rather than one left unreplaced.
-        return f"{type(exc).__qualname__}: {WITHHELD_MESSAGE}", first
-    return "".join(top.format()).removesuffix("\n"), first
+        return fallback, first
+    rendering = "".join(top.format()).removesuffix("\n")
+    if _survives_rendering(rendering, [current for _, current in to_withhold]):
+        # Fail closed after the fact, and say so (#1387).
+        return f"{fallback}\n{GUARD_FIRED_MARKER}", first
+    return rendering, first
 
 
 def withhold_store_driver_text(
@@ -243,6 +341,98 @@ class StoreDriverTextFilter(logging.Filter):
             record.exc_text = withheld[0]
             record.exc_info = (None, None, None)
         return True
+
+
+def write_withheld_crash(exc: BaseException, *, header: str = "") -> bool:
+    """Print *exc*'s withheld traceback to stderr if it prints a ``StoreDriverError``.
+
+    For a crash traceback printed outside logging (#1387). When nothing the
+    traceback prints for *exc* is a ``StoreDriverError`` this writes nothing
+    and returns ``False``, so the caller prints the traceback as it always
+    did. Otherwise it writes *header*, then the rendering
+    :func:`withhold_store_driver_text` logs (``traceback.print_exception``'s
+    text with each message below the ``StoreDriverError`` withheld), and
+    returns ``True``.
+    """
+    withheld = _withheld_rendering(exc)
+    if withheld is None:
+        return False
+    stream = _current_stderr()
+    if stream is not None:
+        stream.write(f"{header}{withheld[0]}\n")
+        stream.flush()
+    return True
+
+
+def _write_crash_fallback(exc_type: type[BaseException]) -> None:
+    """The line a crash hook prints when rendering itself raised: no text."""
+    stream = _current_stderr()
+    if stream is not None:
+        stream.write(
+            f"{exc_type.__qualname__}: <traceback withheld: rendering failed>\n"
+        )
+        stream.flush()
+
+
+def _withholding_excepthook(
+    previous: Callable[[type[BaseException], BaseException, TracebackType | None], Any],
+) -> Callable[[type[BaseException], BaseException, TracebackType | None], None]:
+    def hook(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        tb: TracebackType | None,
+    ) -> None:
+        try:
+            handled = write_withheld_crash(exc_value)
+        except Exception:  # a hook that raises prints the chain raw
+            _write_crash_fallback(exc_type)
+            return
+        if not handled:
+            previous(exc_type, exc_value, tb)
+
+    setattr(hook, _CRASH_HOOK_MARK, True)
+    return hook
+
+
+def _withholding_threading_excepthook(
+    previous: Callable[[threading.ExceptHookArgs], Any],
+) -> Callable[[threading.ExceptHookArgs], None]:
+    def hook(args: threading.ExceptHookArgs) -> None:
+        exc_value = args.exc_value
+        if args.exc_type is SystemExit or exc_value is None:
+            previous(args)
+            return
+        name = args.thread.name if args.thread is not None else threading.get_ident()
+        try:
+            handled = write_withheld_crash(
+                exc_value, header=f"Exception in thread {name}:\n"
+            )
+        except Exception:  # a hook that raises prints the chain raw
+            _write_crash_fallback(args.exc_type)
+            return
+        if not handled:
+            previous(args)
+
+    setattr(hook, _CRASH_HOOK_MARK, True)
+    return hook
+
+
+def install_crash_withholding() -> None:
+    """Withhold driver text from uncaught crash tracebacks (#1387).
+
+    Wraps ``sys.excepthook`` and ``threading.excepthook``: a crash whose
+    traceback prints a ``StoreDriverError`` is written by
+    :func:`write_withheld_crash`, and any other goes to the hook that was
+    installed before, so its output is unchanged. Idempotent. Call it where
+    a process starts (the ``trellis-mcp`` and ``trellis-api`` console-script
+    functions), not at import of a library module. The CLI does not use it:
+    typer replaces ``sys.excepthook`` on every call, so the root group
+    withholds there instead.
+    """
+    if not getattr(sys.excepthook, _CRASH_HOOK_MARK, False):
+        sys.excepthook = _withholding_excepthook(sys.excepthook)
+    if not getattr(threading.excepthook, _CRASH_HOOK_MARK, False):
+        threading.excepthook = _withholding_threading_excepthook(threading.excepthook)
 
 
 def _attach_filter(handler: logging.Handler) -> None:
@@ -444,11 +634,15 @@ def configure_stderr_logging() -> None:
 
 
 __all__ = [
+    "GUARD_FIRED_MARKER",
+    "GUARD_MIN_CHARS",
     "WITHHELD_MESSAGE",
     "StoreDriverTextFilter",
     "configure_stderr_logging",
+    "install_crash_withholding",
     "install_store_driver_filter",
     "lazy_stderr_stream",
     "uvicorn_log_config",
     "withhold_store_driver_text",
+    "write_withheld_crash",
 ]

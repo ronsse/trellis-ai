@@ -568,7 +568,7 @@ def test_a_missing_message_attribute_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """If a Python version drops ``_str``, print no message rather than one."""
-    monkeypatch.setattr(trellis_logging_mod, "_withhold", lambda _te: False)
+    monkeypatch.setattr(trellis_logging_mod, "_withhold", lambda _te, _exc: False)
     out = _rendered(_caught_store_driver_error())
     assert out == f"StoreDriverError: {WITHHELD_MESSAGE}"
 
