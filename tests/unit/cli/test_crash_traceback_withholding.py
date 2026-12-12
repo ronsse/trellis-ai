@@ -107,6 +107,29 @@ def test_typer_exit_with_a_store_driver_error_context_is_left_alone(
     assert "Traceback" not in result.output
 
 
+def test_a_click_usage_error_with_a_store_driver_error_context_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``BadParameter`` raised while handling one keeps click's usage error."""
+    import typer
+
+    def _bad_parameter_inside_handler() -> NoReturn:
+        try:
+            _raise_chained_from_driver_error()
+        except RuntimeError:
+            msg = "bad value 3f1a"
+            # Implicit context, so the printed chain holds the driver error.
+            raise typer.BadParameter(msg)  # noqa: B904
+
+    monkeypatch.setattr(core_base, "get_version", _bad_parameter_inside_handler)
+    result = runner.invoke(app, ["admin", "version"])
+    out = plain(result.output)
+    assert result.exit_code == 2
+    assert "Invalid value: bad value 3f1a" in out
+    assert "Traceback" not in out
+    assert WITHHELD_MESSAGE not in out
+
+
 _ENTRY = textwrap.dedent(
     """
     import sys

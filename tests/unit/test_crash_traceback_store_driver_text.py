@@ -4,13 +4,15 @@
 covers what that left open, all through the same walk
 (``trellis.logging._withheld_rendering``):
 
-- the crash hooks the ``trellis-mcp`` and ``trellis-api`` entry functions
-  install (``sys.excepthook`` and ``threading.excepthook``);
+- the crash hooks the ``trellis-mcp``, ``trellis-api`` and
+  ``trellis-session-capture`` entry functions install (``sys.excepthook``
+  and ``threading.excepthook``);
 - a ``SyntaxError`` below a ``StoreDriverError``, whose printed text comes
   from its own fields rather than its message;
 - the post-render guard, which replaces a rendering that still holds a
   withheld exception's text;
-- ``python -m trellis_cli.extract_refresh`` configuring logging first.
+- ``python -m trellis_cli.extract_refresh`` configuring logging first and
+  withholding its own crashes.
 
 The CLI's crash path is in ``tests/unit/cli/test_crash_traceback_withholding.py``.
 """
@@ -205,6 +207,171 @@ def test_the_guard_ignores_texts_under_its_threshold() -> None:
     assert f"OSError: {WITHHELD_MESSAGE}" in out
 
 
+def _withhold_all_but_text(
+    te: traceback.TracebackException, _exc: BaseException
+) -> bool:
+    """A defective withholding that leaves a ``SyntaxError``'s source line."""
+    te._str = WITHHELD_MESSAGE
+    if hasattr(te, "msg"):
+        te.msg = WITHHELD_MESSAGE
+        for field in ("filename", "lineno", "end_lineno", "offset", "end_offset"):
+            setattr(te, field, None)
+    return True
+
+
+def test_the_guard_searches_for_a_syntax_errors_source_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only ``text`` is left to leak here, so only the ``text`` check catches it."""
+    monkeypatch.setattr(trellis_logging_mod, "_withhold", _withhold_all_but_text)
+    exc = _crash_over(_raise_syntax_error)
+    out = str(withhold_store_driver_text(None, "error", {"exc_info": exc})["exception"])
+    assert GUARD_FIRED_MARKER in out
+    assert _PASSWORD not in out
+
+
+@pytest.mark.parametrize(
+    ("message", "fires"),
+    [
+        pytest.param("Qz7#Kp2!", True, id="exactly-the-threshold"),
+        pytest.param("Qz7#Kp2", False, id="one-under"),
+    ],
+)
+def test_the_guard_threshold_is_inclusive_at_eight_characters(
+    monkeypatch: pytest.MonkeyPatch, message: str, *, fires: bool
+) -> None:
+    monkeypatch.setattr(trellis_logging_mod, "_withhold", _withhold_nothing)
+
+    def _raise() -> NoReturn:
+        raise ConnectionError(message)
+
+    exc = _crash_over(_raise)
+    out = str(withhold_store_driver_text(None, "error", {"exc_info": exc})["exception"])
+    assert (GUARD_FIRED_MARKER in out) is fires
+
+
+def _raise_a_fixed_message() -> NoReturn:
+    # A literal on purpose: it prints on the raise line, as psycopg's do.
+    raise ConnectionError("the connection is closed")  # noqa: EM101, TRY003
+
+
+def test_a_fixed_message_on_its_own_raise_line_does_not_fire_the_guard() -> None:
+    """A driver's literal ``raise`` line is source text, not a leak (#1387 round 1)."""
+    exc = _crash_over(_raise_a_fixed_message)
+    out = str(withhold_store_driver_text(None, "error", {"exc_info": exc})["exception"])
+    assert GUARD_FIRED_MARKER not in out
+    assert 'raise ConnectionError("the connection is closed")' in out
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in out
+
+
+def test_the_guard_still_fires_when_that_fixed_message_prints_as_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipping the ``raise`` line skips only that line, not the text."""
+    monkeypatch.setattr(trellis_logging_mod, "_withhold", _withhold_nothing)
+    exc = _crash_over(_raise_a_fixed_message)
+    out = str(withhold_store_driver_text(None, "error", {"exc_info": exc})["exception"])
+    assert out == f"RuntimeError: {WITHHELD_MESSAGE}\n{GUARD_FIRED_MARKER}"
+
+
+def test_a_closed_psycopg_cursor_keeps_its_frames() -> None:
+    """psycopg raises fixed messages from lines that print as frames."""
+    psycopg = pytest.importorskip("psycopg")
+    from trellis.stores.driver_errors import store_error_from_driver
+
+    # No server: a connection that failed to connect is enough for a cursor.
+    pg = psycopg.pq.PGconn.connect(b"host=/nonexistent-trellis-test dbname=x")
+    cursor = psycopg.Cursor(psycopg.Connection(pg))
+    cursor.close()
+    try:
+        try:
+            cursor.fetchone()
+        except psycopg.Error as driver:
+            raise store_error_from_driver(
+                driver, driver=psycopg, store="trace", operation="get"
+            ) from driver
+    except StoreDriverError as wrapped:
+        exc = wrapped
+    out = str(withhold_store_driver_text(None, "error", {"exc_info": exc})["exception"])
+    assert GUARD_FIRED_MARKER not in out
+    assert "Traceback (most recent call last)" in out
+    assert "the cursor is closed" in out  # on the printed raise line only
+    assert f"InterfaceError: {WITHHELD_MESSAGE}" in out
+
+
+def _grouped_crash(message: str) -> BaseException:
+    """A group holding a ``StoreDriverError`` over an ``OSError(message)``."""
+
+    def _raise() -> NoReturn:
+        raise OSError(message)
+
+    return _grouped_crash_over(_raise)
+
+
+def _grouped_crash_over(raise_driver_text: Any) -> BaseException:
+    """A group holding a ``StoreDriverError`` over *raise_driver_text*."""
+    try:
+        try:
+            raise_driver_text()
+        except Exception as driver:
+            raise _driver_error(driver) from driver
+    except StoreDriverError as wrapped:
+        try:
+            msg = "tg"
+            raise ExceptionGroup(msg, [wrapped, KeyError("k")])  # noqa: TRY301
+        except ExceptionGroup as group:
+            return group
+    msg = "unreachable"
+    raise AssertionError(msg)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(f"connection to {_DSN} failed", id="single-line"),
+        pytest.param(
+            f"connection failed: {_DSN}\n\tIs the server running?", id="multi-line"
+        ),
+    ],
+)
+def test_the_guard_reads_through_an_exception_group_prefix(
+    monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    """A group member prints each line of its message behind ``    | ``."""
+    monkeypatch.setattr(trellis_logging_mod, "_withhold", _withhold_nothing)
+    out = str(
+        withhold_store_driver_text(
+            None, "error", {"exc_info": _grouped_crash(message)}
+        )["exception"]
+    )
+    assert GUARD_FIRED_MARKER in out
+    assert _PASSWORD not in out
+
+
+def test_a_fixed_message_on_a_grouped_raise_line_does_not_fire_the_guard() -> None:
+    """A group member's frame lines print behind ``    | `` too."""
+    out = str(
+        withhold_store_driver_text(
+            None, "error", {"exc_info": _grouped_crash_over(_raise_a_fixed_message)}
+        )["exception"]
+    )
+    assert GUARD_FIRED_MARKER not in out
+    assert '|     raise ConnectionError("the connection is closed")' in out
+
+
+def test_a_grouped_multi_line_message_is_withheld_without_the_guard() -> None:
+    out = str(
+        withhold_store_driver_text(
+            None,
+            "error",
+            {"exc_info": _grouped_crash(f"connection failed: {_DSN}\n\tmore")},
+        )["exception"]
+    )
+    assert _PASSWORD not in out
+    assert GUARD_FIRED_MARKER not in out
+    assert f"OSError: {WITHHELD_MESSAGE}" in out
+
+
 # ---------------------------------------------------------------------------
 # The crash hooks
 # ---------------------------------------------------------------------------
@@ -254,6 +421,22 @@ def test_the_api_console_entry_installs_the_hook(
     monkeypatch.setattr(api_app, "main", _stop)
     with pytest.raises(_Stop):
         api_app.console_main()
+    _assert_hook_withholds(capsys)
+
+
+@pytest.mark.usefixtures("_restore_hooks")
+def test_the_session_capture_entry_installs_the_hook(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from trellis_workers.session_capture import __main__ as capture_main
+
+    def _stop(_argv: list[str]) -> NoReturn:
+        raise _Stop
+
+    # The sweep is the first call after the hooks; it never runs.
+    monkeypatch.setattr(capture_main, "_sweep_main", _stop)
+    with pytest.raises(_Stop):
+        capture_main.main([])
     _assert_hook_withholds(capsys)
 
 
@@ -329,6 +512,7 @@ def test_a_hook_whose_rendering_fails_prints_no_text(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("_restore_hooks")
 def test_extract_refresh_main_configures_logging_before_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -343,6 +527,7 @@ def test_extract_refresh_main_configures_logging_before_running(
     assert calls == ["logging", "app"]
 
 
+@pytest.mark.usefixtures("_restore_hooks")
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
 def test_the_module_entry_runs_main(monkeypatch: pytest.MonkeyPatch) -> None:
     """``__main__`` goes through ``_main``: logging is configured, no store needed."""
@@ -356,3 +541,41 @@ def test_the_module_entry_runs_main(monkeypatch: pytest.MonkeyPatch) -> None:
         runpy.run_module("trellis_cli.extract_refresh", run_name="__main__")
     assert exit_info.value.code == 0
     assert calls == ["logging"]
+
+
+@pytest.mark.usefixtures("_restore_hooks")
+def test_extract_refresh_main_withholds_its_own_crash(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``extract_app`` is the root group here, so no ``_BoundaryGroup`` runs."""
+    from trellis_cli import extract_refresh
+
+    def _crash() -> NoReturn:
+        raise _crash_over(_raise_connection_error)
+
+    monkeypatch.setattr(extract_refresh, "configure_stderr_logging", lambda: None)
+    monkeypatch.setattr(extract_refresh, "extract_app", _crash)
+    with pytest.raises(SystemExit) as exit_info:
+        extract_refresh._main()
+    assert exit_info.value.code == 1
+    err = capsys.readouterr().err
+    _assert_withheld(err)
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in err
+    # Threads get the hook too.
+    _assert_hook_withholds(capsys)
+
+
+@pytest.mark.usefixtures("_restore_hooks")
+def test_extract_refresh_main_leaves_an_ordinary_crash_to_typer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from trellis_cli import extract_refresh
+
+    def _crash() -> NoReturn:
+        raise RuntimeError(_ORDINARY)
+
+    monkeypatch.setattr(extract_refresh, "configure_stderr_logging", lambda: None)
+    monkeypatch.setattr(extract_refresh, "extract_app", _crash)
+    with pytest.raises(RuntimeError, match=_ORDINARY):
+        extract_refresh._main()
+    assert capsys.readouterr().err == ""

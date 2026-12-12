@@ -996,6 +996,9 @@ def test_the_conditional_exit_helper_roster_is_exactly_the_private_may_exiters()
         # ``_finish`` exits below its format branch on a non-OK code and
         # ``_refused_output`` always passes one; both return on EXIT_OK.
         "curate_corrections": ["_finish", "_refused_output"],
+        # ``python -m trellis_cli.extract_refresh``: exits 1 on a crash whose
+        # chain prints a ``StoreDriverError`` and returns otherwise (#1387).
+        "extract_refresh": ["_main"],
         # Refuses a --unity-catalog-scope that names nothing through ``_fail``
         # (same exit on both formats) and returns the scope otherwise.
         "ingest": ["_explicit_scope_or_fail"],

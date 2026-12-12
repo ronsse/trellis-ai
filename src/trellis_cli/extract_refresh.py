@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,11 @@ from trellis.extract.dispatcher import ExtractionDispatcher
 from trellis.extract.registry import ExtractorRegistry
 from trellis.extract.sources import SourceEntry, load_sources
 from trellis.extract.trace_ingest_hook import extract_trace_batch
-from trellis.logging import configure_stderr_logging
+from trellis.logging import (
+    configure_stderr_logging,
+    install_crash_withholding,
+    write_withheld_crash,
+)
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import CommandResult, CommandStatus
 from trellis.schemas.extraction import ExtractionResult
@@ -917,9 +922,22 @@ def _main() -> None:
     its own, nothing did, so structlog rendered its default rich traceback,
     locals included, past the withholding of a ``StoreDriverError``'s driver
     text (#1387).
+
+    ``extract_app`` is the root group here, so the CLI's ``_BoundaryGroup``
+    never sees a crash, and ``Typer.__call__`` re-installs typer's own
+    ``sys.excepthook`` on every call, replacing any hook installed before
+    it. So a crash whose chain prints a ``StoreDriverError`` is caught here,
+    printed withheld, and exits ``1``; every other crash propagates to
+    typer's rendering. The hooks are installed as well, for threads.
     """
+    install_crash_withholding()
     configure_stderr_logging()
-    extract_app()
+    try:
+        extract_app()
+    except Exception as exc:
+        if not write_withheld_crash(exc):
+            raise
+        sys.exit(1)
 
 
 if __name__ == "__main__":  # pragma: no cover

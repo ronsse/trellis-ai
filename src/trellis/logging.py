@@ -168,9 +168,13 @@ def _withheld_texts(exc: BaseException) -> list[str]:
     Its ``str()``, and for a ``SyntaxError`` its ``msg`` and source ``text``
     (``str()`` of one adds a location suffix that never prints verbatim).
     Its ``filename`` is left out: the same file can print as an ordinary
-    frame. Texts shorter than :data:`GUARD_MIN_CHARS` once stripped are
-    left out too. A ``str()`` that raises is skipped, as the traceback
-    module itself prints a placeholder for it.
+    frame. A ``str()`` that raises is skipped, as the traceback module
+    itself prints a placeholder for it.
+
+    Returned one line at a time, each normalized by :func:`_guard_line`,
+    because an exception-group member prints every line of its message
+    behind a ``|`` prefix, so a multi-line text never appears verbatim.
+    Lines shorter than :data:`GUARD_MIN_CHARS` once normalized are left out.
     """
     candidates: list[object] = []
     # A ``str()`` that raises prints as a placeholder, so there is no text.
@@ -179,24 +183,68 @@ def _withheld_texts(exc: BaseException) -> list[str]:
     if isinstance(exc, SyntaxError):
         candidates.extend((exc.msg, exc.text))
     return [
-        text
-        for text in (c.strip() for c in candidates if isinstance(c, str))
-        if len(text) >= GUARD_MIN_CHARS
+        line
+        for c in candidates
+        if isinstance(c, str)
+        for line in (_guard_line(raw) for raw in c.splitlines())
+        if len(line) >= GUARD_MIN_CHARS
     ]
 
 
-def _survives_rendering(rendering: str, withheld: list[BaseException]) -> bool:
+def _guard_line(line: str) -> str:
+    """*line* without surrounding whitespace or an exception-group prefix.
+
+    A group member's lines print behind ``    | `` (one ``|`` per nesting
+    level), so leading whitespace and ``|`` are both stripped.
+    """
+    return line.lstrip(" \t|").strip()
+
+
+def _frame_source_lines(te: traceback.TracebackException) -> set[str]:
+    """The source lines *te*'s frames print, normalized by :func:`_guard_line`.
+
+    ``FrameSummary.line`` is the first line of the statement. Python 3.13
+    prints every line of a multi-line statement and keeps them in
+    ``_original_lines``, which is read when present.
+    """
+    lines: set[str] = set()
+    for frame in te.stack:
+        source = getattr(frame, "_original_lines", None) or frame.line or ""
+        lines.update(_guard_line(raw) for raw in source.splitlines())
+    lines.discard("")
+    return lines
+
+
+def _survives_rendering(
+    rendering: str, withheld: list[BaseException], frame_lines: set[str]
+) -> bool:
     """Whether any withheld exception's text still appears in *rendering*.
 
     The post-render guard (#1387). ``_withhold`` replaces the fields the
     traceback module prints from today; a future Python that printed a
     message from somewhere else would leave it in the output, and only a
-    check of the finished text notices. Texts under :data:`GUARD_MIN_CHARS`
-    characters are not searched for. A message that is also a literal on
-    the printed ``raise`` line trips it as well; that costs the frames, not
-    the secret, since a source literal is not one.
+    check of the finished text notices.
+
+    The check is line by line, both sides normalized by :func:`_guard_line`.
+    A rendered line equal to a printed frame source line (*frame_lines*) is
+    skipped: a driver that raises a fixed message, as psycopg's
+    ``raise e.InterfaceError("the cursor is closed")`` does, prints that
+    message on its own ``raise`` line, which is source text and no secret.
+    Each line of a withheld text is searched for on its own, and a line
+    shorter than :data:`GUARD_MIN_CHARS` (8) characters is not searched for:
+    texts such as ``""`` or ``"boom"`` occur in ordinary traceback text by
+    chance, so searching for them would only replace good renderings.
     """
-    return any(text in rendering for exc in withheld for text in _withheld_texts(exc))
+    needles = {text for exc in withheld for text in _withheld_texts(exc)}
+    if not needles:
+        return False
+    for raw in rendering.splitlines():
+        line = _guard_line(raw)
+        if line in frame_lines:
+            continue
+        if any(needle in line for needle in needles):
+            return True
+    return False
 
 
 def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | None:
@@ -237,12 +285,14 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
     top = traceback.TracebackException.from_exception(exc, compact=True)
     first: StoreDriverError | None = None
     to_withhold: list[tuple[traceback.TracebackException, BaseException]] = []
+    frame_lines: set[str] = set()
     # Iterative, top first: a chain can be longer than the recursion limit.
     stack: list[tuple[traceback.TracebackException, BaseException, bool]] = [
         (top, exc, False)
     ]
     while stack:
         te, current, below = stack.pop()
+        frame_lines |= _frame_source_lines(te)
         if below:
             to_withhold.append((te, current))
         is_driver_error = isinstance(current, StoreDriverError)
@@ -259,7 +309,9 @@ def _withheld_rendering(exc: BaseException) -> tuple[str, StoreDriverError] | No
         # Fail closed: no message at all rather than one left unreplaced.
         return fallback, first
     rendering = "".join(top.format()).removesuffix("\n")
-    if _survives_rendering(rendering, [current for _, current in to_withhold]):
+    if _survives_rendering(
+        rendering, [current for _, current in to_withhold], frame_lines
+    ):
         # Fail closed after the fact, and say so (#1387).
         return f"{fallback}\n{GUARD_FIRED_MARKER}", first
     return rendering, first
