@@ -1118,15 +1118,30 @@ the holder is not archived (`Lifecycle.state == "archived"`, the same
 `trellis.retrieve.lifecycle.is_archived` test retrieval withholds on). A text
 held only by archived rows is stored as a new, served row instead of answering
 `Memory already exists: <archived id>`; where an archived and a live row both
-hold it, the live one is the answer. The lookup steps past at most 16 archived
-holders, then stores a new row and logs `live_document_by_hash_bound_reached`.
+hold it, the live one is the answer. The lookup steps past every archived
+holder, with no bound: archived holders are usually older than the live one,
+so a walk that gave up early would store a fresh duplicate on every save.
 The same rule applies to the reconcile-on-write tier's exact checks, to
 `save_knowledge`'s evidence document (`ensure_evidence_document`) and to the
-`supersedes=` plan that predicts it. Stage 2 does **not** apply it yet: a row
-the same process wrote (or seeded) and an operator later archived is still in
-the MinHash index and answers `Fuzzy duplicate (similarity 100%)`. The
-built-in document stores return the oldest holder of a hash (`created_at`, then
-`doc_id`), so the answer does not depend on the query plan.
+`supersedes=` plan that predicts it, so `supersedes=` on an entity whose
+archived evidence document holds the same text now writes fresh evidence and
+leaves the archived document as it is, where it used to be refused with "an
+entity cannot supersede itself". The built-in document stores return the
+oldest holder of a hash (`created_at`, then `doc_id`), so the answer does not
+depend on the query plan.
+
+Stage 2 does **not** apply the rule (#1391). The MinHash index never drops a
+row when it is archived, and the seed walk in `trellis/mcp/wiring.py` does not
+filter archived rows either. In the usual production setup, a long-lived HTTP
+server with archiving run from the CLI in another process, an archived text is
+therefore still in the index and a re-save answers `Fuzzy duplicate (similarity
+100%)` instead of storing a new row.
+
+Restoring an archived document does not check for a live holder of the same
+text. Save X (row A), archive A, save X again (row B), restore A: two live rows
+hold X. `get_context` serves one of them (B; A is withheld under
+`semantic_dedup`), and a later save of X answers `Memory already exists: <A>`,
+the oldest live holder.
 
 `TRELLIS_MINHASH_SEED_MAX_DOCS=<n>` loads the newest `n` whole documents into
 the index the first time it is built. Chunk rows are excluded — a chunk is not

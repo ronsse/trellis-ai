@@ -102,18 +102,21 @@ class TestLiveDocumentByHash:
             ["doc-arch-0", "doc-arch-1", "doc-arch-2"],
         ]
 
-    def test_the_bound_stops_the_walk_and_reads_as_absent(
-        self, store: SQLiteDocumentStore
-    ) -> None:
-        for i in range(3):
-            store.put(f"doc-arch-{i}", TEXT, ARCHIVED)
+    def test_the_walk_has_no_bound(self, store: SQLiteDocumentStore) -> None:
+        """Round 1 of #1390: a bound stranded the newer live holder.
+
+        Archived holders are older than the live one and ``get_by_hash``
+        answers the oldest first, so a walk that stopped after N archived
+        rows never reached the live row and every save stored a duplicate.
+        """
+        for i in range(20):
+            store.put(f"doc-arch-{i:02d}", TEXT, ARCHIVED)
         store.put("doc-live", TEXT)
         counting = _CountingStore(store)
-        assert (
-            live_document_by_hash(counting, CHASH, max_archived=2)  # type: ignore[arg-type]
-            is None
-        )
-        assert len(counting.excludes) == 2
+        found = live_document_by_hash(counting, CHASH)  # type: ignore[arg-type]
+        assert found is not None
+        assert found["doc_id"] == "doc-live"
+        assert len(counting.excludes) == 21
 
     def test_a_malformed_lifecycle_record_reads_as_live(
         self, store: SQLiteDocumentStore

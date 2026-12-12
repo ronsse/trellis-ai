@@ -91,6 +91,73 @@ class TestArchivedOnly:
         assert first not in pack
 
 
+class TestManyArchivedHolders:
+    """Round 1 of #1390: no bound on the walk past archived holders.
+
+    Archived holders are older than any later live one and ``get_by_hash``
+    answers the oldest first, so a walk that gave up after N archived rows
+    never reached the live row and every save stored another duplicate.
+    """
+
+    def test_the_second_save_dedups_onto_the_first(
+        self, temp_registry: StoreRegistry, tier: str
+    ) -> None:
+        store = temp_registry.knowledge.document_store
+        for i in range(20):
+            store.put(f"doc-arch-{i:02d}", _TEXT)
+            _archive(temp_registry, f"doc-arch-{i:02d}")
+
+        first = save_memory(_TEXT)
+        assert first.startswith("Memory saved:"), first
+        live = _doc_id(first)
+        _later_process()
+
+        second = save_memory(_TEXT)
+
+        assert second == f"Memory already exists: {live}"
+        assert store.count() == 21
+
+
+class TestRestoringAnArchivedHolder:
+    """Pins today's behaviour; a later fix has to change it on purpose.
+
+    Save X as A, archive A, save X again as B, then restore A: two live
+    rows hold X. Restore does not check for a live holder of the same
+    text (``retention_handlers.py`` is not changed here). The pack serves
+    one of them, B, withholding A under ``semantic_dedup``, and a later
+    re-save answers with A, the oldest live holder.
+    """
+
+    def test_two_live_holders_the_pack_serves_one(
+        self, temp_registry: StoreRegistry
+    ) -> None:
+        a = _doc_id(save_memory(_TEXT))
+        _archive(temp_registry, a)
+        _later_process()
+        b = _doc_id(save_memory(_TEXT))
+        assert b != a
+        restored = build_curate_executor(temp_registry, clearance="restricted").execute(
+            Command(
+                operation=Operation.RETENTION_RESTORE,
+                args={"item_ids": [a], "reason": "undo"},
+            )
+        )
+        assert restored.status is CommandStatus.SUCCESS, restored.message
+        store = temp_registry.knowledge.document_store
+        for doc_id in (a, b):
+            row = store.get(doc_id)
+            assert row is not None
+            assert not is_archived(row["metadata"])
+
+        pack = get_context(_INTENT)
+
+        assert f"`{b}`" in pack
+        assert f"`{a}`" not in pack
+        _later_process()
+        assert save_memory(_TEXT) == f"Memory already exists: {a}"
+        assert store.count() == 2
+
+
 class TestArchivedAndLive:
     def test_archived_older_live_newer_dedups_onto_the_live_one(
         self, temp_registry: StoreRegistry, tier: str
@@ -173,6 +240,9 @@ class TestTheEntitySupersessionPlan:
         )
 
         # ensure_evidence_document writes a new document for this text, so
-        # the entity does not supersede itself.
+        # the entity does not supersede itself (before #1389 this was refused
+        # with "an entity cannot supersede itself"), and the archived
+        # evidence document is left as it is.
         assert isinstance(plan, supersession.EntityPlan), plan
         assert plan.t_doc == "doc-ev"
+        assert plan.t_doc_skip == "it is archived"

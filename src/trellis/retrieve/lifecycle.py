@@ -174,18 +174,9 @@ def exclude_archived(items: Iterable[PackItem]) -> list[PackItem]:
     return kept
 
 
-#: How many archived holders of one text :func:`live_document_by_hash` steps
-#: past before it stops looking. Each step is one indexed lookup; past the
-#: bound the text is treated as held by no live row, so the caller stores a
-#: new one rather than landing on a row that is not served.
-MAX_ARCHIVED_HASH_HOLDERS = 16
-
-
 def live_document_by_hash(
     document_store: DocumentStore,
     content_hash: str,
-    *,
-    max_archived: int = MAX_ARCHIVED_HASH_HOLDERS,
 ) -> dict[str, Any] | None:
     """The first holder of ``content_hash`` that is not archived, or ``None``.
 
@@ -199,6 +190,12 @@ def live_document_by_hash(
     ``exclude_ids``, passed only when there is something to exclude, so a
     plugin store whose ``get_by_hash`` predates it keeps working until a
     text it holds is archived.
+
+    The walk has no bound. Each step excludes one more id from a finite
+    store, so it terminates, and a bound would be wrong rather than merely
+    slow: archived holders are usually older than the live one, so a walk
+    that gave up early would never reach it and every save of the text
+    would store another duplicate.
     """
     excluded: list[str] = []
     while True:
@@ -210,13 +207,6 @@ def live_document_by_hash(
         if row is None or not is_archived(row.get("metadata")):
             return row
         excluded.append(str(row["doc_id"]))
-        if len(excluded) >= max_archived:
-            logger.warning(
-                "live_document_by_hash_bound_reached",
-                content_hash=content_hash,
-                archived_holders=len(excluded),
-            )
-            return None
 
 
 def declared_successor(metadata: dict[str, Any] | None) -> str | None:
@@ -330,7 +320,6 @@ __all__ = [
     "DEMOTED_REJECTION_REASON",
     "DEMOTED_STATE",
     "EVIDENCE_REF_KEY",
-    "MAX_ARCHIVED_HASH_HOLDERS",
     "SUPERSEDED_REJECTION_REASON",
     "SUPERSEDED_STATE",
     "declared_successor",

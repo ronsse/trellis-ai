@@ -166,6 +166,22 @@ class TestArchivedHolders:
         assert resolved == "doc-live"
         assert store.count() == 2
 
+    def test_many_archived_holders_the_second_call_dedups_onto_the_first(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Round 1 of #1390: no bound, or every call past it adds a duplicate."""
+        store = registry.knowledge.document_store
+        for i in range(20):
+            store.put(f"doc-arch-{i:02d}", self.BODY)
+            _archive(registry, f"doc-arch-{i:02d}")
+
+        first = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+        second = ensure_evidence_document(registry, self.BODY, clearance="restricted")
+
+        assert not first.startswith("doc-arch-")
+        assert second == first
+        assert store.count() == 21
+
     def test_a_live_only_holder_dedups_as_before(self, registry: StoreRegistry) -> None:
         first = ensure_evidence_document(registry, self.BODY, clearance="restricted")
         second = ensure_evidence_document(registry, self.BODY, clearance="restricted")
