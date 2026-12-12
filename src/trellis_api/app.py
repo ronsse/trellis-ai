@@ -469,6 +469,11 @@ def console_main() -> None:
     """
     import sys  # noqa: PLC0415
 
+    from trellis.logging import install_crash_withholding  # noqa: PLC0415
+
+    # An untyped crash below a StoreDriverError prints its traceback with the
+    # driver's text withheld (#1387).
+    install_crash_withholding()
     try:
         main()
     except TrellisError as exc:
