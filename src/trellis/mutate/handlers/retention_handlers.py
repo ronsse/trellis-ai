@@ -52,6 +52,14 @@ logger = structlog.get_logger(__name__)
 
 MAX_RETENTION_REASON_CHARS = 2000
 
+#: Most other holders of a restored document's text that one restore walks
+#: (#1392). The same bound ``content_exists`` puts on its walk, so a batch
+#: restoring many copies of one text costs linear store reads, not quadratic.
+MAX_HASH_HOLDERS = 50
+
+#: Most holder ids one restore message or warning names; the rest are counted.
+MAX_NAMED_HOLDERS = 5
+
 
 def _prune_message(
     report: ResolutionReport,
@@ -708,6 +716,30 @@ def _sibling_advice(kind: str, archive: str) -> str:
     )
 
 
+def _held_phrase(live: list[str], *, truncated: bool, named: bool) -> str:
+    """Who else holds a restored document's text, for a refusal or warning.
+
+    Named lists stop at :data:`MAX_NAMED_HOLDERS` ids and count the rest.
+    ``truncated`` means the walk stopped at :data:`MAX_HASH_HOLDERS` with
+    more holders unchecked, so ``live`` is a lower bound.
+    """
+    if not named:
+        if truncated:
+            return (
+                f"more than {MAX_HASH_HOLDERS} other documents hold the same "
+                f"text, at least {len(live)} of them live"
+            )
+        return f"{len(live)} other live document(s) already hold the same text"
+    shown = ", ".join(live[:MAX_NAMED_HOLDERS])
+    rest = len(live) - MAX_NAMED_HOLDERS
+    if rest > 0:
+        shown += f" and {rest} more"
+    phrase = f"live document(s) {shown} already hold the same text"
+    if truncated:
+        phrase += f", among more than {MAX_HASH_HOLDERS} other documents holding it"
+    return phrase
+
+
 def _finisher_advice(finisher: dict[str, Any] | None, *, named: bool) -> str:
     """What to do instead of restoring a successor the correction replaced.
 
@@ -1103,25 +1135,28 @@ class RetentionRestoreHandler:
 
     def _live_text_holders(
         self, item_id: str, doc: dict[str, Any]
-    ) -> tuple[list[str], bool]:
+    ) -> tuple[list[str], bool, bool]:
         """Other live documents holding ``doc``'s text that the caller may read.
 
-        Every holder of the text is walked with ``get_by_hash``'s
-        ``exclude_ids`` (passed only when non-empty, the #1378 convention).
-        ``item_id`` itself never counts. A holder the caller may not read
-        (:meth:`_row_hidden`, the predicate the restore itself is judged by)
-        is ignored outright, as ``save_memory`` dedup treats one above the
-        caller's clearance as absent (#1397), so neither a refusal nor a
-        warning reveals it. The second value is true when the walk stopped
-        early: a store whose ``get_by_hash`` predates ``exclude_ids`` raises
-        ``TypeError`` once the walk needs it, and the holders seen so far are
-        all that is judged.
+        Holders are walked with ``get_by_hash``'s ``exclude_ids`` (passed
+        only when non-empty, the #1378 convention), at most
+        :data:`MAX_HASH_HOLDERS` of them besides ``item_id``, which never
+        counts. A holder the caller may not read (:meth:`_row_hidden`, the
+        predicate the restore itself is judged by) is ignored outright, as
+        ``save_memory`` dedup treats one above the caller's clearance as
+        absent (#1397), so neither a refusal nor a warning reveals it.
+
+        Returns ``(live, cut_short, truncated)``. ``cut_short``: a store whose
+        ``get_by_hash`` predates ``exclude_ids`` raised ``TypeError`` once the
+        walk needed it. ``truncated``: the walk reached the bound and the
+        store holds at least one more row with the text. Either way the
+        holders seen so far are all that is judged.
         """
         digest = content_hash(str(doc.get("content") or ""))
         docs = self._registry.knowledge.document_store
         excluded: list[str] = []
         live: list[str] = []
-        cut_short = False
+        others = 0
         while True:
             try:
                 row = (
@@ -1134,25 +1169,26 @@ class RetentionRestoreHandler:
                     "restore_successor_text_walk_unsupported",
                     holders_seen=len(excluded),
                 )
-                cut_short = True
-                break
+                return live, True, False
             if row is None:
-                break
+                return live, False, False
             row_id = str(row["doc_id"])
             if row_id in excluded:
                 logger.warning(
                     "restore_successor_text_exclude_ids_ignored",
                     holders_seen=len(excluded),
                 )
-                break
+                return live, False, False
+            if row_id != item_id and others == MAX_HASH_HOLDERS:
+                return live, False, True
             excluded.append(row_id)
-            if (
-                row_id != item_id
-                and not is_archived(row.get("metadata"))
-                and not self._row_hidden(row_id, row)
+            if row_id == item_id:
+                continue
+            others += 1
+            if not is_archived(row.get("metadata")) and not self._row_hidden(
+                row_id, row
             ):
                 live.append(row_id)
-        return live, cut_short
 
     def _refuse_successor_text_live(
         self, item_id: str, doc: dict[str, Any], *, named: bool, command: Command
@@ -1169,7 +1205,7 @@ class RetentionRestoreHandler:
         failing closed would refuse every legitimate finisher restore, and
         says so in the result's warnings as well as the log.
         """
-        live, cut_short = self._live_text_holders(item_id, doc)
+        live, cut_short, truncated = self._live_text_holders(item_id, doc)
         if not live:
             if cut_short:
                 command.metadata.setdefault("handler_warnings", []).append(
@@ -1178,12 +1214,16 @@ class RetentionRestoreHandler:
                     "its text (its get_by_hash takes no exclude_ids), so another "
                     "live document holding the same text may exist unchecked"
                 )
+            elif truncated:
+                command.metadata.setdefault("handler_warnings", []).append(
+                    f"retention.restore: {item_id} is a correction successor and "
+                    f"more than {MAX_HASH_HOLDERS} other documents hold its text; "
+                    f"none of the first {MAX_HASH_HOLDERS} checked is live, so "
+                    "another live document holding the same text may exist "
+                    "unchecked"
+                )
             return
-        held = (
-            f"live document(s) {', '.join(live)} already hold the same text"
-            if named
-            else f"{len(live)} other live document(s) already hold the same text"
-        )
+        held = _held_phrase(live, truncated=truncated, named=named)
         msg = (
             f"retention.restore will not un-archive {item_id}: it is a "
             f"correction successor, and {held}, so restoring it would serve the "
@@ -1210,18 +1250,16 @@ class RetentionRestoreHandler:
         :meth:`_live_text_holders`; readable ones are named at ``restricted``
         and counted below it.
         """
-        live, _ = self._live_text_holders(item_id, doc)
+        live, _, truncated = self._live_text_holders(item_id, doc)
         if not live:
             return
-        held = (
-            f"live document(s) {', '.join(live)} already hold the same text"
-            if self._clearance == "restricted"
-            else f"{len(live)} other live document(s) already hold the same text "
-            "(an operator at restricted clearance sees which)"
+        named = self._clearance == "restricted"
+        held = _held_phrase(live, truncated=truncated, named=named) + (
+            "" if named else " (an operator at restricted clearance sees which)"
         )
         command.metadata.setdefault("handler_warnings", []).append(
-            f"retention.restore: {item_id} was restored, but {held}, so the text "
-            "is now served by more than one live document; pack-level "
+            f"retention.restore: {item_id} was restored, but {held}, so more "
+            "than one live document now holds the text; pack-level "
             "semantic_dedup withholds all but one copy from each pack"
         )
 

@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+import trellis.mutate.handlers.retention_handlers as retention_mod
 import trellis_cli.curate_corrections as corrections_mod
 from tests.cli_output import plain
 from tests.integration._live_server import repo_src_pythonpath
@@ -3500,3 +3501,167 @@ class TestRestoreBesideALiveCopy:
             assert refused["code"] == "retention_restore_successor_text_live"
             assert _live_holders(registry) == ["doc-plain"]
             assert not [w for w in result.warnings if "was restored, but" in w]
+
+
+def _count_hash_reads(monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry) -> list[int]:
+    """Count the document store's ``get_by_hash`` calls from here on."""
+    docs = reg.knowledge.document_store
+    real = docs.get_by_hash
+    calls = [0]
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(docs, "get_by_hash", counted)
+    return calls
+
+
+def _precedent_holder(reg: StoreRegistry, *, node_meta: dict[str, Any]) -> str:
+    """A promoted precedent's row holding X_TEXT, with its graph node."""
+    pid = "precedent://learning/settle-window"
+    reg.knowledge.document_store.put(pid, X_TEXT, {})
+    reg.knowledge.graph_store.upsert_node(
+        pid, "precedent", {"title": "settle window", **node_meta}
+    )
+    return pid
+
+
+class TestRestoreHolderWalkBoundsAndHiding:
+    """#1399 review: the holder walk is bounded, and a hidden holder is
+    ignored by both the warning and rule 3, beside a readable one too."""
+
+    @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
+    def test_the_warning_walk_stops_at_the_bound(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        copies = ["doc-copy-b", "doc-copy-c", "doc-copy-d"]
+        for sid in copies:
+            docs.put(sid, X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", 1)
+        calls = _count_hash_reads(monkeypatch, registry)
+        result, blob = _leak_blob(registry, clearance, ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        # The restored row itself, one other holder, and the probe past it.
+        assert calls[0] <= 3
+        (warning,) = _duplicate_warnings(result)
+        assert "more than 1 other documents hold" in warning
+        assert sum(sid in blob for sid in copies) == (
+            1 if clearance == "restricted" else 0
+        )
+
+    def test_a_named_list_names_at_most_five(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        copies = [f"doc-copy-{i}" for i in range(7)]
+        for sid in copies:
+            docs.put(sid, X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result = _restore_as(registry, "doc-copy-a", "restricted")
+        (warning,) = _duplicate_warnings(result)
+        assert sum(sid in warning for sid in copies) == retention_mod.MAX_NAMED_HOLDERS
+        assert "and 2 more already hold the same text" in warning
+
+    def test_a_bulk_batch_reads_linearly(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fifty archived copies of one text restored in one batch: each item
+        walks at most the bound, so reads grow with the batch, not its square
+        (unbounded, the last item alone walks every earlier copy)."""
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        sids = [f"doc-bp{i:02d}" for i in range(50)]
+        for sid in sids:
+            docs.put(sid, "the same licence boilerplate", {LIFECYCLE_KEY: archived})
+        bound = 5
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", bound)
+        calls = _count_hash_reads(monkeypatch, registry)
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 50 item(s)" in result.message
+        assert calls[0] <= len(sids) * (bound + 2)
+        warnings = _duplicate_warnings(result)
+        assert len(warnings) == len(sids) - 1
+        for warning in warnings:
+            assert sum(sid in warning for sid in sids) <= bound + 1
+
+    def test_rule_three_past_the_bound_restores_with_a_note(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first holder checked is S1, archived; the bound stops the walk
+        before the live copy, so the successor fails open and says so."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        registry.knowledge.document_store.put("doc-s3", X_TEXT, _confidential_meta())
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", 1)
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (note,) = [w for w in result.warnings if "may exist unchecked" in w]
+        assert "more than 1 other documents hold its text" in note
+
+    def test_the_warning_counts_only_the_readable_of_two_holders(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-hidden", X_TEXT, _restricted_meta())
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, _confidential_meta())
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result, blob = _leak_blob(registry, "confidential", ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (warning,) = _duplicate_warnings(result)
+        assert "1 other live document(s) already hold the same text" in warning
+        assert "doc-hidden" not in blob
+
+    def test_rule_three_counts_only_the_readable_of_two_holders(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+        docs.put("doc-hidden", X_TEXT, _restricted_meta())
+        docs.put("doc-s3", X_TEXT, _confidential_meta())
+        result, blob = _leak_blob(registry, "confidential", [s2])
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_successor_text_live"
+        assert (
+            "1 other live document(s) already hold the same text"
+            in (refused["message"])
+        )
+        assert "doc-hidden" not in blob
+
+    @pytest.mark.parametrize("node_hidden", [True, False])
+    def test_a_promoted_precedent_holder_follows_its_node(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        node_hidden: bool,
+    ) -> None:
+        """The row's own label is readable; its graph node decides (the
+        restore's own _row_hidden), so a hidden node hides the holder."""
+        node_meta = (
+            {"data_classification": {"sensitivity": "restricted"}}
+            if node_hidden
+            else {}
+        )
+        pid = _precedent_holder(registry, node_meta=node_meta)
+        registry.knowledge.document_store.put("doc-copy-a", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result, blob = _leak_blob(registry, "confidential", ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        if node_hidden:
+            assert _duplicate_warnings(result) == []
+            assert pid not in blob
+        else:
+            (warning,) = _duplicate_warnings(result)
+            assert "1 other live document(s) already hold the same text" in warning
