@@ -1130,12 +1130,18 @@ entity cannot supersede itself". The built-in document stores return the
 oldest holder of a hash (`created_at`, then `doc_id`), so the answer does not
 depend on the query plan.
 
-Stage 2 does **not** apply the rule (#1391). The MinHash index never drops a
-row when it is archived, and the seed walk in `trellis/mcp/wiring.py` does not
-filter archived rows either. In the usual production setup, a long-lived HTTP
-server with archiving run from the CLI in another process, an archived text is
-therefore still in the index and a re-save answers `Fuzzy duplicate (similarity
-100%)` instead of storing a new row.
+**Stage 2 ignores archived and deleted documents too (#1391).** The MinHash
+index lives in the server process, and archiving runs from the CLI in another
+one, so the index cannot be told when a row is archived. Each near-match is
+therefore read back when it is found, best first: an archived one (the same
+`is_archived` test) or one that no longer exists is no match, is dropped from
+the index, and the next candidate above the threshold is tried. The first live
+one answers `Fuzzy duplicate`, as the top match did before. A store error on
+that read fails the save loudly (`fuzzy dedup query failed`), as a store error
+in stage 1 does. The seed walk in `trellis/mcp/wiring.py` skips archived rows.
+A document evicted from the index stays out of it if it is later restored,
+until the server restarts (and is re-seeded), exactly like any row this process
+did not write.
 
 Restoring an archived document does not check for a live holder of the same
 text. Save X (row A), archive A, save X again (row B), restore A: two live rows
