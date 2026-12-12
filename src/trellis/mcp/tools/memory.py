@@ -65,7 +65,7 @@ from trellis.mutate import (
     build_evidence_ingest_command,
 )
 from trellis.retrieve.embed_ingest_hook import run_embed_on_ingest
-from trellis.retrieve.lifecycle import live_document_by_hash
+from trellis.retrieve.lifecycle import is_archived, live_document_by_hash
 from trellis.retrieve.sensitivity import (
     OverwriteRefusedError,
     refuse_overwrite,
@@ -447,7 +447,9 @@ def save_memory(
         try:
             minhash_index = _get_minhash_index(registry)
             if minhash_index is not None:
-                match = minhash_index.find_duplicate(
+                match = _live_fuzzy_match(
+                    registry,
+                    minhash_index,
                     content,
                     exclude_ids={supersedes} if supersedes is not None else None,
                 )
@@ -510,6 +512,40 @@ def save_memory(
         reply,
         _emit_memory_stored_and_enrich(registry, stored_id, content, metadata, chash),
     )
+
+
+def _live_fuzzy_match(
+    registry: StoreRegistry,
+    minhash_index: Any,
+    content: str,
+    *,
+    exclude_ids: set[str] | None,
+) -> tuple[str, float] | None:
+    """The best MinHash near-match that is still a live document, or ``None``.
+
+    The index is in-process and only ever added to by this process, while
+    ``trellis curate archive`` runs in another one, so a long-lived server
+    keeps matching a document after it was archived, or deleted (#1391).
+    Each candidate above the threshold is read once, best first: an archived
+    one (:func:`is_archived`, the collect-seam predicate) or a missing one is
+    no match and is dropped from the index, and the walk moves to the next.
+    The first live candidate is the answer, exactly as the top match was
+    before. A store error on that read is not swallowed: it propagates, and
+    the caller fails the save with the stage's internal error, as a store
+    error in stage 1 fails it.
+    """
+    document_store = registry.knowledge.document_store
+    for match_id, similarity in minhash_index.query(content, exclude_ids=exclude_ids):
+        doc = document_store.get(match_id)
+        if doc is not None and not is_archived(doc.get("metadata")):
+            return match_id, similarity
+        minhash_index.remove(match_id)
+        logger.debug(
+            "save_memory_fuzzy_match_not_live",
+            match_id=match_id,
+            reason="missing" if doc is None else "archived",
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
