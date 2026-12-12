@@ -45,7 +45,19 @@ MCP ``propose_correction`` records a proposal and changes nothing served
   archive`` and re-running apply finishes the correction with a new
   successor: an archived label-mismatched successor is ignored when apply
   asks whether another document holds the corrected text
-  (``content_exists``), which still refuses for any other document.
+  (``content_exists``), which still refuses for any other document, archived
+  or not (#1380), and names every document holding it, a live one first: its
+  advice is to reject the proposal, and to supersede the target with a live
+  holder if it should be the replacement (with several live, archiving the
+  others first; with none live, restoring exactly one archived holder first).
+  Once apply has finished, ``trellis curate restore`` never restores a
+  successor other than the finishing one
+  (``retention_restore_superseded_successor``), restores no successor
+  while another of the same proposal is live
+  (``retention_restore_sibling_successor_live``), and restores no successor
+  while another live document holds its text
+  (``retention_restore_successor_text_live``), so every advice here that
+  restores a successor archives the live ones first.
 * ``reject`` emits ``CORRECTION_REJECTED`` and writes nothing else. When an
   earlier ``apply`` left a successor that is not archived, it names it in a
   warning (``live_successor_ids``): rejecting does not withdraw it, and the
@@ -101,7 +113,11 @@ from trellis.mutate import (
     build_evidence_ingest_command,
 )
 from trellis.mutate.sensitivity_floor import visible_document
-from trellis.retrieve.lifecycle import declared_successor, is_archived
+from trellis.retrieve.lifecycle import (
+    declared_successor,
+    is_archived,
+    live_document_by_hash,
+)
 from trellis.schemas.classification import (
     DATA_CLASSIFICATION_KEY,
     Sensitivity,
@@ -328,8 +344,8 @@ def _refuse_label_mismatch(
         )
     elif is_archived(own[1].get("metadata")):
         finish = (
-            f"restore {own[0]}, {_archive_advice(ids)} and re-run apply to "
-            "finish the correction"
+            f"{_restore_and_rerun(own[0], [sid for sid in live if sid != own[0]])}"
+            " to finish the correction"
         )
     else:
         finish = f"{_archive_advice(ids)} and re-run apply to finish the correction"
@@ -410,9 +426,8 @@ def _refuse_archived(
         state += f", and {_served_state(registry, proposal, live)}"
         withdraw += f" and {_archive_advice(live)}"
     msg = (
-        f"{state}. The proposal stays pending: {withdraw}, or restore "
-        f"{successor_id} and re-run apply to finish it"
-        f"{_leftover_advice(proposal, live)}"
+        f"{state}. The proposal stays pending: {withdraw}, or "
+        f"{_restore_and_rerun(successor_id, live)} to finish it"
     )
     raise _RefusedError(
         msg,
@@ -608,13 +623,16 @@ def _require_applicable(
     elif successor_id in live:
         finish = "remove the cause and re-run apply"
     else:
-        finish = f"remove the cause, restore {successor_id} and re-run apply"
+        # Restore refuses a successor while another of this proposal is live
+        # (#1380), so those are archived before it, not after finishing.
+        finish = f"remove the cause, {_restore_and_rerun(successor_id, live)}"
     if live:
         # Every live successor but the one finishing stamps stays served
         # unless archived too; with no target, apply names them once it is back.
         others = (
             [sid for sid in live if sid != successor_id and sid not in mismatched]
             if stored_target is not None
+            and (successor_id is None or successor_id in live)
             else []
         )
         state = (
@@ -692,8 +710,7 @@ def _require_resumable(
             withdraw += f" and {_archive_advice(live)}"
         state += (
             f". The proposal stays pending: {withdraw}, or remove the cause, "
-            f"restore {successor_id} and re-run apply to finish it"
-            f"{_leftover_advice(proposal, live)}"
+            f"{_restore_and_rerun(successor_id, live)} to finish it"
         )
     else:
         others = [sid for sid in live if sid != successor_id]
@@ -879,18 +896,16 @@ def _apply_locked(
             # Any other document with the same text could be one the target
             # superseded (a revert, closing a cycle), an archived, chunk or
             # trace-summary row, or a row under a lower label, whatever its
-            # metadata claims.
-            existing_id = str(existing["doc_id"])
-            msg = (
-                f"cannot apply {proposal_id}: document {existing_id} already holds "
-                "the corrected text, and only a successor this proposal wrote is "
-                "reused; reject the proposal or resolve that document by hand"
-            )
-            raise _RefusedError(
-                msg,
-                EXIT_VALIDATION,
-                refusal="content_exists",
-                existing_id=existing_id,
+            # metadata claims. An archived one refuses too (#1380): a new
+            # successor beside it would leave two rows with one hash, and
+            # restoring the archived one later would serve the text twice.
+            raise _content_exists_refusal(
+                proposal,
+                _live_first(
+                    document_store,
+                    proposal,
+                    _hash_holders(document_store, existing, proposal),
+                ),
             )
         successor_id = generate_ulid()
         _record_apply_started(registry, proposal, successor_id)
@@ -942,6 +957,144 @@ def _apply_locked(
         raise _RefusedError(msg, EXIT_STORE, successor_id=successor_id)
     return _record_applied(
         registry, proposal, started_ids, reason=reason, successor_id=successor_id
+    )
+
+
+#: Most rows a ``content_exists`` refusal enumerates as holders of the text.
+MAX_HASH_HOLDERS = 50
+
+
+def _hash_holders(
+    document_store: Any, first: dict[str, Any], proposal: CorrectionProposal
+) -> tuple[list[dict[str, Any]], bool]:
+    """Every row holding the corrected text, and whether the list may be short.
+
+    ``get_by_hash`` answers with one row, so it is asked again with
+    ``exclude_ids`` growing by each row found, up to :data:`MAX_HASH_HOLDERS`.
+    Rows this proposal's own archived successors hold are counted too: they
+    do not block apply, but restoring one would serve the text twice.
+
+    ``exclude_ids`` is never empty here (``first`` is in it), so a plugin
+    store whose ``get_by_hash`` predates the keyword raises ``TypeError`` on
+    the second ask. The walk then stops with what it has and reports the
+    list as possibly incomplete, rather than failing the refusal.
+    """
+    rows = [first]
+    found = {str(first["doc_id"])}
+    try:
+        while len(rows) < MAX_HASH_HOLDERS:
+            row = document_store.get_by_hash(proposal.content_digest, exclude_ids=found)
+            if row is None or str(row["doc_id"]) in found:
+                return rows, False
+            rows.append(row)
+            found.add(str(row["doc_id"]))
+        more = document_store.get_by_hash(proposal.content_digest, exclude_ids=found)
+    except TypeError:
+        logger.warning("content_exists_holder_walk_unsupported", holders=len(rows))
+        return rows, True
+    return rows, more is not None
+
+
+def _live_first(
+    document_store: Any,
+    proposal: CorrectionProposal,
+    holders_found: tuple[list[dict[str, Any]], bool],
+) -> tuple[list[dict[str, Any]], bool]:
+    """The holders with every live one ahead of the archived ones (#1380).
+
+    Exact-text dedup prefers a live holder (#1389,
+    :func:`~trellis.retrieve.lifecycle.live_document_by_hash`), so the
+    refusal names one first. When the walk was cut short before finding a
+    live holder, the unbounded live lookup is asked for one past the cut; a
+    store whose ``get_by_hash`` predates ``exclude_ids`` cannot answer, and
+    the list stays as found.
+    """
+    rows, truncated = holders_found
+    live = [row for row in rows if not is_archived(row.get("metadata"))]
+    if not live and truncated:
+        try:
+            beyond = live_document_by_hash(document_store, proposal.content_digest)
+        except TypeError:
+            beyond = None
+        if beyond is not None:
+            live = [beyond]
+            rows = [row for row in rows if row["doc_id"] != beyond["doc_id"]]
+    return live + [row for row in rows if is_archived(row.get("metadata"))], truncated
+
+
+def _content_exists_refusal(
+    proposal: CorrectionProposal,
+    holders_found: tuple[list[dict[str, Any]], bool],
+) -> _RefusedError:
+    """The ``content_exists`` refusal, with advice that actually clears it.
+
+    Archiving the other document does not: an archived row still holds the
+    text, so apply refuses it as before. Only the proposal's verdict resolves
+    the refusal, so the advice is to reject it, and to make a holder the
+    target's replacement through the existing supersede path if that is what
+    was wanted. ``save_memory``'s exact-text dedup takes the first live
+    holder and skips archived ones (#1389), so the route reuses a live
+    holder when exactly one is live, and never restores an archived holder
+    while a live one exists, which would serve the text twice. ``existing_id``
+    names a live holder whenever one was found.
+    """
+    rows, truncated = holders_found
+    holders = [
+        {"doc_id": str(row["doc_id"]), "archived": is_archived(row.get("metadata"))}
+        for row in rows
+    ]
+    existing_id = holders[0]["doc_id"]
+    archived = holders[0]["archived"]
+    live = [str(h["doc_id"]) for h in holders if not h["archived"]]
+    stale = [str(h["doc_id"]) for h in holders if h["archived"]]
+    target = proposal.target_id
+    route = (
+        f"stamp {target} superseded with save_memory(content=<the corrected "
+        f"text>, supersedes={target}), which reuses the live holder as the "
+        "successor (exact-text dedup skips archived holders)"
+    )
+    if len(holders) == 1 and not truncated:
+        held = (
+            f"document {existing_id} already holds the corrected text "
+            f"({'archived' if archived else 'live'})"
+        )
+    else:
+        listed = ", ".join(
+            f"{h['doc_id']} ({'archived' if h['archived'] else 'live'})"
+            for h in holders
+        )
+        count = f"more than {len(holders)}" if truncated else str(len(holders))
+        held = f"{count} documents already hold the corrected text: {listed}"
+    if len(live) == 1:
+        advice = f"if {live[0]} should replace {target}, {route}"
+        if stale:
+            advice += "; leave the archived holders archived"
+    elif live:
+        advice = (
+            f"if one of the live holders should replace {target}, archive the "
+            f"others of {', '.join(live)} first, then {route}"
+        )
+    else:
+        pick = (
+            f"restore {stale[0]} with trellis curate restore"
+            if len(stale) == 1 and not truncated
+            else "restore exactly one of them with trellis curate restore"
+        )
+        advice = f"if an archived holder should replace {target}, {pick}, then {route}"
+    msg = (
+        f"cannot apply {proposal.proposal_id}: {held}, and only a successor this "
+        "proposal wrote is reused. Archiving a holder does not clear this: an "
+        "archived document still holds the text, and restoring it later would "
+        f"serve a second copy. Reject the proposal; {advice}"
+    )
+    return _RefusedError(
+        msg,
+        EXIT_VALIDATION,
+        refusal="content_exists",
+        existing_id=existing_id,
+        existing_archived=archived,
+        holders=holders,
+        holders_truncated=truncated,
     )
 
 
@@ -1075,6 +1228,20 @@ def _archive_advice(live: list[str]) -> str:
         f"archive each of {', '.join(live)} with "
         f"`{ARCHIVE_COMMAND} <id> --reason ...`, once per id"
     )
+
+
+def _restore_and_rerun(successor_id: str, live: list[str]) -> str:
+    """Restore ``successor_id`` and re-run apply, archiving ``live`` first.
+
+    ``trellis curate restore`` refuses a correction successor while another
+    successor of the same proposal is live
+    (``retention_restore_sibling_successor_live``, #1380), so every live one
+    is archived before the restore rather than after finishing.
+    """
+    others = [sid for sid in live if sid != successor_id]
+    if not others:
+        return f"restore {successor_id} and re-run apply"
+    return f"{_archive_advice(others)}, then restore {successor_id} and re-run apply"
 
 
 def _leftover_advice(proposal: CorrectionProposal, others: list[str]) -> str:
