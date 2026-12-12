@@ -118,6 +118,31 @@ class TestLiveDocumentByHash:
         assert found["doc_id"] == "doc-live"
         assert len(counting.excludes) == 21
 
+    def test_a_store_ignoring_exclude_ids_ends_the_walk(
+        self, store: SQLiteDocumentStore
+    ) -> None:
+        """No bound means termination rests on ``exclude_ids`` being honoured.
+
+        A store that keeps answering an excluded id would loop forever; the
+        walk stops at the first repeat and reads it as no live holder.
+        """
+        store.put("doc-arch", TEXT, ARCHIVED)
+        store.put("doc-live", TEXT)
+
+        class _Deaf:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_by_hash(
+                self, content_hash: str, *, exclude_ids: Collection[str] = ()
+            ) -> dict[str, Any] | None:
+                self.calls += 1
+                return store.get_by_hash(content_hash)
+
+        deaf = _Deaf()
+        assert live_document_by_hash(deaf, CHASH) is None  # type: ignore[arg-type]
+        assert deaf.calls == 2
+
     def test_a_malformed_lifecycle_record_reads_as_live(
         self, store: SQLiteDocumentStore
     ) -> None:

@@ -196,8 +196,14 @@ def live_document_by_hash(
     slow: archived holders are usually older than the live one, so a walk
     that gave up early would never reach it and every save of the text
     would store another duplicate.
+
+    Termination rests on the store honouring ``exclude_ids``. A store that
+    answers an id it was told to exclude would loop forever, so a repeated
+    id ends the walk with a warning and reads as no live holder: the caller
+    stores a new row, which is a duplicate, never a hang.
     """
     excluded: list[str] = []
+    seen: set[str] = set()
     while True:
         row = (
             document_store.get_by_hash(content_hash, exclude_ids=excluded)
@@ -206,7 +212,16 @@ def live_document_by_hash(
         )
         if row is None or not is_archived(row.get("metadata")):
             return row
-        excluded.append(str(row["doc_id"]))
+        doc_id = str(row["doc_id"])
+        if doc_id in seen:
+            logger.warning(
+                "live_document_by_hash_exclude_ids_ignored",
+                content_hash=content_hash,
+                archived_holders=len(excluded),
+            )
+            return None
+        seen.add(doc_id)
+        excluded.append(doc_id)
 
 
 def declared_successor(metadata: dict[str, Any] | None) -> str | None:
