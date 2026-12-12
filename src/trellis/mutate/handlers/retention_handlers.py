@@ -717,10 +717,14 @@ def _finisher_advice(finisher: dict[str, Any] | None, *, named: bool) -> str:
     ``save_memory(supersedes=)`` is offered only once the finisher is gone:
     beside an archived finisher it writes a third holder, and the finisher's
     later restore is then refused (``retention_restore_successor_text_live``).
+    A redaction's blank row counts as gone, not archived: its restore is
+    refused (``retention_restore_redaction_tombstone``), so it is never the
+    way back (#1397).
     """
-    if finisher is None:
+    if finisher is None or is_redaction_tombstone(finisher):
         return (
-            "The successor it was applied with no longer exists; to serve the "
+            "The successor it was applied with no longer exists (or only its "
+            "redaction's blank row is left); to serve the "
             "corrected text, save it as a new memory with save_memory("
             "content=<the text>, supersedes=<the document it replaces>)"
         )
@@ -842,7 +846,10 @@ class RetentionRestoreHandler:
     ``retention_restore_sibling_successor_live`` for any other successor
     while another successor of the same proposal is live; and
     ``retention_restore_successor_text_live`` for any successor while another
-    live document holds its text.
+    live document the caller may read holds its text. A document that is no
+    correction successor is never refused for that: it restores, and a
+    warning names the live holders the caller may read at ``restricted`` and
+    counts them below it (#1392).
 
     **A restored document gets back the superseded stamps its archival
     cleared** (``retention.archive``, #1372). The stamps are read from the
@@ -1011,7 +1018,9 @@ class RetentionRestoreHandler:
                 msg, errors=[msg], code="retention_restore_redaction_tombstone"
             )
 
-    def _refuse_superseded_successor(self, item_id: str, doc: dict[str, Any]) -> None:
+    def _refuse_superseded_successor(
+        self, item_id: str, doc: dict[str, Any], command: Command
+    ) -> bool:
         """Refuse to restore a correction successor beside another (#1380).
 
         Two rules read from the correction's own events
@@ -1033,9 +1042,13 @@ class RetentionRestoreHandler:
         A third, judged once the document is known to be a successor:
 
         * ``retention_restore_successor_text_live``: any successor is refused
-          while another live document, of whatever origin, holds the same
-          text (:meth:`_refuse_successor_text_live`). Only a correction
-          successor is judged; identical corpus files are legitimate (#1392).
+          while another live document the caller may read, of whatever
+          origin, holds the same text (:meth:`_refuse_successor_text_live`).
+          Only a correction successor is refused; a plain document beside a
+          live copy of its text restores with a warning (#1392).
+
+        Returns whether the document is a correction successor, so the
+        caller knows whether the plain-document warning applies.
 
         Successors are read at any label, since a duplicate served to anyone
         is the defect. Below ``restricted`` the refusal names neither the
@@ -1085,28 +1098,30 @@ class RetentionRestoreHandler:
                 msg, errors=[msg], code="retention_restore_sibling_successor_live"
             )
         if roles:
-            self._refuse_successor_text_live(item_id, doc, named=named)
+            self._refuse_successor_text_live(item_id, doc, named=named, command=command)
+        return bool(roles)
 
-    def _refuse_successor_text_live(
-        self, item_id: str, doc: dict[str, Any], *, named: bool
-    ) -> None:
-        """Refuse a successor whose text another live document holds (#1380).
+    def _live_text_holders(
+        self, item_id: str, doc: dict[str, Any]
+    ) -> tuple[list[str], bool]:
+        """Other live documents holding ``doc``'s text that the caller may read.
 
-        Exact-text dedup now skips archived rows (#1389), so following the
-        old ``save_memory(supersedes=)`` advice for an archived successor
-        writes a new live holder; restoring the archived one beside it would
-        serve the corrected text twice. Every holder of the text is walked
-        with ``get_by_hash``'s ``exclude_ids`` (passed only when non-empty,
-        the #1378 convention). ``item_id`` itself is archived until this
-        restore writes, so it never counts as live. A store whose
-        ``get_by_hash`` predates ``exclude_ids`` raises ``TypeError`` once
-        the walk needs it: the walk stops there and judges the holders it
-        has, logging that it could not see further.
+        Every holder of the text is walked with ``get_by_hash``'s
+        ``exclude_ids`` (passed only when non-empty, the #1378 convention).
+        ``item_id`` itself never counts. A holder the caller may not read
+        (:meth:`_row_hidden`, the predicate the restore itself is judged by)
+        is ignored outright, as ``save_memory`` dedup treats one above the
+        caller's clearance as absent (#1397), so neither a refusal nor a
+        warning reveals it. The second value is true when the walk stopped
+        early: a store whose ``get_by_hash`` predates ``exclude_ids`` raises
+        ``TypeError`` once the walk needs it, and the holders seen so far are
+        all that is judged.
         """
         digest = content_hash(str(doc.get("content") or ""))
         docs = self._registry.knowledge.document_store
         excluded: list[str] = []
         live: list[str] = []
+        cut_short = False
         while True:
             try:
                 row = (
@@ -1119,6 +1134,7 @@ class RetentionRestoreHandler:
                     "restore_successor_text_walk_unsupported",
                     holders_seen=len(excluded),
                 )
+                cut_short = True
                 break
             if row is None:
                 break
@@ -1130,9 +1146,38 @@ class RetentionRestoreHandler:
                 )
                 break
             excluded.append(row_id)
-            if row_id != item_id and not is_archived(row.get("metadata")):
+            if (
+                row_id != item_id
+                and not is_archived(row.get("metadata"))
+                and not self._row_hidden(row_id, row)
+            ):
                 live.append(row_id)
+        return live, cut_short
+
+    def _refuse_successor_text_live(
+        self, item_id: str, doc: dict[str, Any], *, named: bool, command: Command
+    ) -> None:
+        """Refuse a successor whose text another live document holds (#1380).
+
+        Exact-text dedup now skips archived rows (#1389), so following the
+        old ``save_memory(supersedes=)`` advice for an archived successor
+        writes a new live holder; restoring the archived one beside it would
+        serve the corrected text twice. Holders come from
+        :meth:`_live_text_holders`, so one above the caller's clearance is
+        ignored and the restore goes through (#1397). When that walk stopped
+        early on an old-signature store the restore fails open, since
+        failing closed would refuse every legitimate finisher restore, and
+        says so in the result's warnings as well as the log.
+        """
+        live, cut_short = self._live_text_holders(item_id, doc)
         if not live:
+            if cut_short:
+                command.metadata.setdefault("handler_warnings", []).append(
+                    f"retention.restore: {item_id} is a correction successor and "
+                    "the document store could not list past the first holder of "
+                    "its text (its get_by_hash takes no exclude_ids), so another "
+                    "live document holding the same text may exist unchecked"
+                )
             return
         held = (
             f"live document(s) {', '.join(live)} already hold the same text"
@@ -1151,6 +1196,33 @@ class RetentionRestoreHandler:
         )
         raise ValidationError(
             msg, errors=[msg], code="retention_restore_successor_text_live"
+        )
+
+    def _warn_duplicate_text(
+        self, item_id: str, doc: dict[str, Any], command: Command
+    ) -> None:
+        """Warn that a restored plain document's text is already live (#1392).
+
+        Not a refusal: identical text legitimately lives in two documents
+        (the same boilerplate at two corpus paths), restore has no override
+        flag, and pack-level ``semantic_dedup`` already serves one copy per
+        pack. Holders the caller may not read are ignored entirely, as in
+        :meth:`_live_text_holders`; readable ones are named at ``restricted``
+        and counted below it.
+        """
+        live, _ = self._live_text_holders(item_id, doc)
+        if not live:
+            return
+        held = (
+            f"live document(s) {', '.join(live)} already hold the same text"
+            if self._clearance == "restricted"
+            else f"{len(live)} other live document(s) already hold the same text "
+            "(an operator at restricted clearance sees which)"
+        )
+        command.metadata.setdefault("handler_warnings", []).append(
+            f"retention.restore: {item_id} was restored, but {held}, so the text "
+            "is now served by more than one live document; pack-level "
+            "semantic_dedup withholds all but one copy from each pack"
         )
 
     def _restore(self, item_id: str, command: Command, restamps: _RestampLog) -> bool:
@@ -1185,7 +1257,7 @@ class RetentionRestoreHandler:
             if not isinstance(record, dict) or record.get("state") != ARCHIVED_STATE:
                 return False
             self._refuse_unrestorable_row(item_id, doc)
-            self._refuse_superseded_successor(item_id, doc)
+            successor = self._refuse_superseded_successor(item_id, doc, command)
             metadata[LIFECYCLE_KEY] = current
             # Metadata-only, and unmasked (#406). Restore exists to make the
             # item servable again, so unlike the archive it undoes there is
@@ -1217,6 +1289,8 @@ class RetentionRestoreHandler:
                 metadata,
                 preserve_updated_at=True,
             )
+            if not successor:
+                self._warn_duplicate_text(item_id, doc, command)
             self._rebuild_cleared_stamps(item_id, record, command, restamps)
             return True
 
