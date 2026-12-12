@@ -63,7 +63,11 @@ import structlog
 from trellis.core.error_sanitize import sanitize_error_message
 from trellis.core.write_provenance import get_write_provenance
 from trellis.errors import TrellisError
-from trellis.logging import configure_stderr_logging, uvicorn_log_config
+from trellis.logging import (
+    configure_stderr_logging,
+    install_crash_withholding,
+    uvicorn_log_config,
+)
 from trellis.mcp.app import mcp
 from trellis.mcp.auth import (
     TRANSPORT_HTTP,
@@ -578,6 +582,10 @@ def main() -> None:
     the Postgres connection pool and the Neo4j driver leak until the
     process dies.
     """
+    # An uncaught crash below a StoreDriverError prints its traceback with
+    # the driver's text withheld (#1387); installed here, where the process
+    # starts, not at import.
+    install_crash_withholding()
     # Under stdio, stdout carries JSON-RPC frames and nothing else. Keep
     # structlog on stderr for both transports — under http it also stops
     # log lines interleaving with uvicorn's stdout access log.
