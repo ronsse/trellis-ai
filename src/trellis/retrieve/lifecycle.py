@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from trellis.schemas.pack import PackItem
+    from trellis.stores.base.document import DocumentStore
 
 logger = structlog.get_logger(__name__)
 
@@ -173,6 +174,51 @@ def exclude_archived(items: Iterable[PackItem]) -> list[PackItem]:
     return kept
 
 
+#: How many archived holders of one text :func:`live_document_by_hash` steps
+#: past before it stops looking. Each step is one indexed lookup; past the
+#: bound the text is treated as held by no live row, so the caller stores a
+#: new one rather than landing on a row that is not served.
+MAX_ARCHIVED_HASH_HOLDERS = 16
+
+
+def live_document_by_hash(
+    document_store: DocumentStore,
+    content_hash: str,
+    *,
+    max_archived: int = MAX_ARCHIVED_HASH_HOLDERS,
+) -> dict[str, Any] | None:
+    """The first holder of ``content_hash`` that is not archived, or ``None``.
+
+    For exact-text dedup decisions (#1389): a match that retrieval will not
+    serve is no match, so an archived-only holder reads as absent and the
+    caller stores a new row, and where both an archived and a live row hold
+    the text the live one wins. "Archived" is :func:`is_archived`, the
+    predicate the collect seam withholds on.
+
+    Archived holders are stepped past with ``get_by_hash``'s keyword-only
+    ``exclude_ids``, passed only when there is something to exclude, so a
+    plugin store whose ``get_by_hash`` predates it keeps working until a
+    text it holds is archived.
+    """
+    excluded: list[str] = []
+    while True:
+        row = (
+            document_store.get_by_hash(content_hash, exclude_ids=excluded)
+            if excluded
+            else document_store.get_by_hash(content_hash)
+        )
+        if row is None or not is_archived(row.get("metadata")):
+            return row
+        excluded.append(str(row["doc_id"]))
+        if len(excluded) >= max_archived:
+            logger.warning(
+                "live_document_by_hash_bound_reached",
+                content_hash=content_hash,
+                archived_holders=len(excluded),
+            )
+            return None
+
+
 def declared_successor(metadata: dict[str, Any] | None) -> str | None:
     """The ``superseded_by`` id of an item stamped ``state == "superseded"``.
 
@@ -284,12 +330,14 @@ __all__ = [
     "DEMOTED_REJECTION_REASON",
     "DEMOTED_STATE",
     "EVIDENCE_REF_KEY",
+    "MAX_ARCHIVED_HASH_HOLDERS",
     "SUPERSEDED_REJECTION_REASON",
     "SUPERSEDED_STATE",
     "declared_successor",
     "exclude_archived",
     "is_archived",
     "is_demoted",
+    "live_document_by_hash",
     "partition_archived",
     "partition_demoted",
     "partition_superseded",

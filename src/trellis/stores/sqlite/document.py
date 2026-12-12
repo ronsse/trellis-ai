@@ -603,6 +603,9 @@ class SQLiteDocumentStore(SQLiteStoreBase, DocumentStore):
         sql = "SELECT * FROM documents WHERE content_hash = ?"
         if excluded:
             sql += f" AND doc_id NOT IN ({', '.join('?' * len(excluded))})"
+        # Oldest holder first, so the answer is a function of the rows, not
+        # of the query plan (#1389).
+        sql += " ORDER BY created_at, doc_id LIMIT 1"
         cursor = self._conn.execute(sql, (content_hash, *excluded))
         row = cursor.fetchone()
         if row is None:

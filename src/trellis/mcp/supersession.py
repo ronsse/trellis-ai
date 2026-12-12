@@ -53,6 +53,7 @@ from trellis.retrieve.lifecycle import (
     EVIDENCE_REF_KEY,
     declared_successor,
     is_archived,
+    live_document_by_hash,
 )
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
 from trellis.stores.base.document import DocumentStore
@@ -238,7 +239,9 @@ def plan_entity_supersession(
             return None
     elif content is not None and content.strip():
         z_doc = visible_row(
-            docs, docs.get_by_hash(content_hash(content)), clearance=clearance
+            docs,
+            live_document_by_hash(docs, content_hash(content)),
+            clearance=clearance,
         )
     else:
         return _refused(

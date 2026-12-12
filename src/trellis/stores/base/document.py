@@ -283,7 +283,8 @@ class DocumentStore(ABC):
         Rows whose ``doc_id`` is in ``exclude_ids`` are skipped, so a caller
         that has already judged some holders of the text can ask whether any
         other row holds it. Which of several matching rows is returned is
-        unspecified.
+        unspecified here; the built-in SQLite and Postgres stores return the
+        oldest (``created_at``, then ``doc_id``).
         """
 
     @abstractmethod

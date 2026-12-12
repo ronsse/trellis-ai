@@ -1113,6 +1113,21 @@ anything already in your store. Before #402 that was a defect (the seed read
 `search("")`, which returns zero rows on every backend); it is now the
 documented default, with a switch.
 
+**Stage 1 ignores archived documents (#1389).** An exact match counts only when
+the holder is not archived (`Lifecycle.state == "archived"`, the same
+`trellis.retrieve.lifecycle.is_archived` test retrieval withholds on). A text
+held only by archived rows is stored as a new, served row instead of answering
+`Memory already exists: <archived id>`; where an archived and a live row both
+hold it, the live one is the answer. The lookup steps past at most 16 archived
+holders, then stores a new row and logs `live_document_by_hash_bound_reached`.
+The same rule applies to the reconcile-on-write tier's exact checks, to
+`save_knowledge`'s evidence document (`ensure_evidence_document`) and to the
+`supersedes=` plan that predicts it. Stage 2 does **not** apply it yet: a row
+the same process wrote (or seeded) and an operator later archived is still in
+the MinHash index and answers `Fuzzy duplicate (similarity 100%)`. The
+built-in document stores return the oldest holder of a hash (`created_at`, then
+`doc_id`), so the answer does not depend on the query plan.
+
 `TRELLIS_MINHASH_SEED_MAX_DOCS=<n>` loads the newest `n` whole documents into
 the index the first time it is built. Chunk rows are excluded — a chunk is not
 in fact a near-duplicate of its parent (measured over the reference
@@ -1624,7 +1639,7 @@ A `POST /vectors` row for a stored document is built from the document (`shape_v
 
 **Known limits.**
 
-- Saving the same body again with a different summary is deduplicated by content hash: the first row is kept and the new summary is dropped.
+- Saving the same body again with a different summary is deduplicated by content hash: the first live row is kept and the new summary is dropped. An archived row with the same body does not count (#1389).
 - The vector row is an embed-time snapshot. A later metadata-only write that changes `summary` does not re-embed; run `trellis admin reindex-vectors --force` to re-embed from the new summary.
 - `get_items` defaults to `max_tokens=4000` (about 16,000 characters). A longer body answers `over token budget` and names the id; re-fetch with a larger `max_tokens`.
 - The public-only read path serves the summary excerpt but renders no link line.

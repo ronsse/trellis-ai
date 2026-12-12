@@ -486,6 +486,21 @@ class DocumentStoreContractTests:
         assert store.get_by_hash(chash, exclude_ids=["d-other"]) is not None
         assert store.get_by_hash(chash, exclude_ids=[]) is not None
 
+    def test_get_by_hash_returns_the_oldest_holder(self, store: DocumentStore) -> None:
+        """Several holders: the oldest, whatever the ids or the query plan.
+
+        ``d2`` is written first, so ``created_at`` and ``doc_id`` order
+        disagree and the test tells them apart (#1389).
+        """
+        store.put("d2", "shared content")
+        store.put("d1", "shared content")
+        store.put("d3", "shared content")
+        chash = store.get("d1")["content_hash"]  # type: ignore[index]
+        assert store.get_by_hash(chash)["doc_id"] == "d2"  # type: ignore[index]
+        found = store.get_by_hash(chash, exclude_ids=["d2"])
+        assert found is not None
+        assert found["doc_id"] == "d1"
+
     def test_get_by_hash_after_overwrite_uses_new_content(
         self, store: DocumentStore
     ) -> None:
