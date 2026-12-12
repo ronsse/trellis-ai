@@ -50,7 +50,7 @@ from datetime import datetime
 import structlog
 
 from trellis.errors import TrellisError
-from trellis.logging import configure_stderr_logging
+from trellis.logging import configure_stderr_logging, install_crash_withholding
 from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
 from trellis_workers.model_eval.embeddings import eval_embeddings_main
@@ -136,7 +136,12 @@ def main(argv: list[str] | None = None) -> int:
     offline.
 
     Anything else runs the sweep.
+
+    An uncaught crash chained from a ``StoreDriverError`` prints with the
+    driver text withheld (#1387): argparse leaves ``sys.excepthook`` alone,
+    so the hook installed first is the one Python calls.
     """
+    install_crash_withholding()
     argv = sys.argv[1:] if argv is None else argv
     # Built per call, so a test that replaces a module attribute replaces
     # the stage.
