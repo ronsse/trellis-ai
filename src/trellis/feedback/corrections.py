@@ -440,33 +440,67 @@ def apply_started_successor_ids(event_log: EventLog, proposal_id: str) -> list[s
     return ids
 
 
-def finished_with_another_successor(
-    event_log: EventLog, doc_id: str
-) -> tuple[str, str] | None:
-    """``(proposal_id, successor_id)`` when a later apply replaced ``doc_id``.
+@dataclass(frozen=True)
+class SuccessorRole:
+    """What one proposal's events say about a document it declared as successor.
 
-    ``doc_id`` is a successor an ``apply`` of that proposal declared before
-    writing (``CORRECTION_APPLY_STARTED``, the ownership record), and the
-    proposal's ``CORRECTION_APPLIED`` verdict names a different successor.
-    ``None`` when ``doc_id`` is no proposal's declared successor, when no such
-    proposal was applied, or when it was applied with ``doc_id`` itself.
+    ``status`` is the proposal's. ``finished_id`` is the successor its
+    ``CORRECTION_APPLIED`` verdict names, or ``None`` unless it was applied.
+    ``sibling_ids`` are the other successors any ``apply`` of it declared
+    (:func:`apply_started_successor_ids`, plus ``finished_id``), oldest first.
+    """
+
+    proposal_id: str
+    status: CorrectionStatus
+    finished_id: str | None
+    sibling_ids: tuple[str, ...]
+
+
+def successor_roles(event_log: EventLog, doc_id: str) -> list[SuccessorRole]:
+    """One :class:`SuccessorRole` per proposal that declared ``doc_id`` (#1380).
+
+    The ownership record is ``CORRECTION_APPLY_STARTED``, which only the
+    correction executor writes; document metadata decides nothing. Empty when
+    ``doc_id`` is no proposal's declared successor.
     """
     rows = event_log.get_events(
         event_type=EventType.CORRECTION_APPLY_STARTED,
         payload_filters={"successor_id": doc_id},
         limit=MAX_APPLY_STARTS,
     )
+    roles: list[SuccessorRole] = []
+    seen: set[str] = set()
     for event in rows:
         proposal_id = event.payload.get("proposal_id")
-        if not isinstance(proposal_id, str) or event.entity_id != proposal_id:
+        if (
+            not isinstance(proposal_id, str)
+            or event.entity_id != proposal_id
+            or proposal_id in seen
+        ):
             continue
+        seen.add(proposal_id)
         resolved = _resolution_event(event_log, proposal_id)
-        if resolved is None or resolved.event_type != EventType.CORRECTION_APPLIED:
-            continue
-        finished = resolved.payload.get("successor_id")
-        if isinstance(finished, str) and finished and finished != doc_id:
-            return proposal_id, finished
-    return None
+        status: CorrectionStatus = "pending"
+        finished: str | None = None
+        if resolved is not None and resolved.event_type == EventType.CORRECTION_APPLIED:
+            status = "applied"
+            value = resolved.payload.get("successor_id")
+            if isinstance(value, str) and value:
+                finished = value
+        elif resolved is not None:
+            status = "rejected"
+        siblings = apply_started_successor_ids(event_log, proposal_id)
+        if finished is not None and finished not in siblings:
+            siblings.append(finished)
+        roles.append(
+            SuccessorRole(
+                proposal_id=proposal_id,
+                status=status,
+                finished_id=finished,
+                sibling_ids=tuple(s for s in siblings if s != doc_id),
+            )
+        )
+    return roles
 
 
 def list_proposals(

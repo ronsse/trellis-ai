@@ -239,8 +239,10 @@ class TestAnExistingDocumentWithTheText:
         text, js = _both("apply", pid)
         body = json.loads(js.output)
         assert body["existing_archived"] is True
+        assert body["holders"] == [{"doc_id": "doc-arch", "archived": True}]
+        assert body["holders_truncated"] is False
         for message in (body["message"], plain(text.output)):
-            assert "Archiving doc-arch does not clear this" in message
+            assert "Archiving a holder does not clear this" in message
             assert "Reject the proposal" in message
             assert "restore doc-arch with trellis curate restore, then" in message
             assert f"supersedes={TARGET}" in message
@@ -253,9 +255,52 @@ class TestAnExistingDocumentWithTheText:
         self._assert_refused(registry, pid, "doc-live")
         body = json.loads(_run("apply", pid, "--format", "json").output)
         assert body["existing_archived"] is False
+        assert body["holders"] == [{"doc_id": "doc-live", "archived": False}]
         assert "(live)" in body["message"]
         assert "trellis curate restore" not in body["message"]
         assert f"stamp {TARGET} superseded by it" in body["message"]
+
+    def test_every_holder_is_named_and_the_route_is_hedged(
+        self, registry: StoreRegistry
+    ) -> None:
+        """#1380: ``get_by_hash`` answers with one row; the refusal names all."""
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        docs.put("doc-h-old", X_TEXT, {LIFECYCLE_KEY: archived})
+        docs.put("doc-h-live", X_TEXT, {})
+        docs.put("doc-h-other", X_TEXT, {LIFECYCLE_KEY: archived})
+        pid = _propose(registry)
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["refusal"] == "content_exists"
+        assert body["existing_id"] in {"doc-h-old", "doc-h-live", "doc-h-other"}
+        assert sorted(body["holders"], key=lambda h: h["doc_id"]) == [
+            {"doc_id": "doc-h-live", "archived": False},
+            {"doc_id": "doc-h-old", "archived": True},
+            {"doc_id": "doc-h-other", "archived": True},
+        ]
+        assert body["holders_truncated"] is False
+        for message in (body["message"], plain(text.output)):
+            assert "3 documents already hold the corrected text" in message
+            for sid in ("doc-h-old", "doc-h-live", "doc-h-other"):
+                assert sid in message
+            assert "archive all but one, keeping the live doc-h-live" in message
+            assert "with trellis curate restore" not in message
+            assert f"confirm afterwards that {TARGET} is superseded" in message
+        assert _status(pid) == "pending"
+
+    def test_the_holder_list_is_bounded(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        for i in range(4):
+            docs.put(f"doc-h{i}", X_TEXT, {})
+        monkeypatch.setattr(corrections_mod, "MAX_HASH_HOLDERS", 2)
+        body = json.loads(_run("apply", _propose(registry), "--format", "json").output)
+        assert len(body["holders"]) == 2
+        assert body["holders_truncated"] is True
+        assert "more than 2 documents already hold" in body["message"]
 
     def test_an_unrelated_lower_labelled_row_is_not_adopted(
         self, registry: StoreRegistry
@@ -804,10 +849,11 @@ class TestOwnershipComesFromTheEventLog:
             assert (
                 f"reject it to withdraw the correction and {_archive_one('doc-other')}"
             ) in message
+            # #1380: restore refuses a successor while another is live, so
+            # the live one is archived before the restore, not after.
             assert (
-                f"restore {successor} and re-run apply to finish it, then "
-                f"{_archive_one('doc-other')}, which finishing leaves "
-                f"served beside the superseded {TARGET}"
+                f"{_archive_one('doc-other')}, then restore {successor} and "
+                "re-run apply to finish it"
             ) in message
 
     def test_an_archived_stamped_successor_names_a_live_older_one(
@@ -841,10 +887,11 @@ class TestOwnershipComesFromTheEventLog:
             assert (
                 f"reject it to withdraw the correction and {_archive_one('doc-other')}"
             ) in message
+            # #1380: restore refuses a successor while another is live, so
+            # the live one is archived before the restore, not after.
             assert (
-                f"restore {successor} and re-run apply to finish it, then "
-                f"{_archive_one('doc-other')}, which finishing leaves "
-                f"served beside the superseded {TARGET}"
+                f"{_archive_one('doc-other')}, then restore {successor} and "
+                "re-run apply to finish it"
             ) in message
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
@@ -875,7 +922,10 @@ class TestOwnershipComesFromTheEventLog:
             assert "its successor doc-new-archived has been archived" in message
             assert f"doc-old-live is served beside {TARGET}" in message
             assert f"and {_archive_one('doc-old-live')}" in message
-            assert f"then {_archive_one('doc-old-live')}" in message
+            assert (
+                f"or {_archive_one('doc-old-live')}, then restore "
+                "doc-new-archived and re-run apply to finish it"
+            ) in message
         assert declared_successor(docs.get(TARGET)["metadata"]) is None
         assert _applied_events(registry) == []
         assert _status(pid) == "pending"
@@ -1605,10 +1655,9 @@ class TestAnApplyAfterAnInterruptedOne:
                 f"doc-newer-live are served beside {TARGET}"
             ) in message
             assert (
-                "remove the cause, restore doc-newest-archived and re-run apply "
-                "to finish the correction, then "
-                f"{_archive_each('doc-old-live', 'doc-newer-live')}, which "
-                f"finishing leaves served beside the superseded {TARGET}"
+                "remove the cause, "
+                f"{_archive_each('doc-old-live', 'doc-newer-live')}, then restore "
+                "doc-newest-archived and re-run apply to finish the correction"
             ) in message
             assert (
                 "reject the proposal and "
@@ -2552,25 +2601,18 @@ class TestALabelMismatchedSuccessor:
         assert body["live_successor_ids"] == [stamped]
         for message in (body["message"], plain(text.output)):
             assert (
-                f"pending: restore doc-own, {_archive_one(stamped)} and re-run "
-                "apply to finish the correction, or reject"
+                f"pending: {_archive_one(stamped)}, then restore doc-own and "
+                "re-run apply to finish the correction, or reject"
             ) in message
         monkeypatch.setattr(curate_cli, "_get_registry", lambda: registry)
-        restored = runner.invoke(
-            app,
-            [
-                "curate",
-                "restore",
-                "--item-id",
-                "doc-own",
-                "--reason",
-                "finish the correction",
-                "--format",
-                "json",
-            ],
-        )
-        assert restored.exit_code == EXIT_OK, restored.output
+        argv = ["curate", "restore", "--item-id", "doc-own", "--reason", "finish"]
+        # Out of order, the restore is refused while the stamped one is live.
+        early = runner.invoke(app, [*argv, "--format", "json"])
+        assert early.exit_code == EXIT_VALIDATION, early.output
+        assert "retention_restore_sibling_successor_live" in early.output
         _archive_by_cli(monkeypatch, registry, stamped)
+        restored = runner.invoke(app, [*argv, "--format", "json"])
+        assert restored.exit_code == EXIT_OK, restored.output
         result = _run("apply", pid, "--format", "json")
         assert result.exit_code == EXIT_OK, result.output
         assert json.loads(result.output)["successor_id"] == "doc-own"
@@ -2668,8 +2710,87 @@ def _restore_refusals(reg: StoreRegistry) -> list[dict[str, Any]]:
     return list(event.payload["refused_items"])
 
 
+def _restore_many(
+    reg: StoreRegistry, sids: list[str], clearance: str = "restricted"
+) -> CommandResult:
+    from trellis.mutate import build_curate_executor
+
+    return build_curate_executor(reg, clearance=clearance).execute(  # type: ignore[arg-type]
+        Command(
+            operation=Operation.RETENTION_RESTORE,
+            args={"item_ids": sids, "reason": "want them back"},
+            target_type="retention_restore",
+            requested_by="test",
+        )
+    )
+
+
+def _force_live(reg: StoreRegistry, sid: str) -> None:
+    """Un-archive ``sid`` behind the handler's back, as an older build could."""
+    docs = reg.knowledge.document_store
+    row = docs.get(sid)
+    current = Lifecycle(state="current").model_dump(mode="json")
+    docs.put(sid, row["content"], {**row["metadata"], LIFECYCLE_KEY: current})
+
+
+def _interrupt_a_second_apply(
+    monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry
+) -> tuple[str, str, str]:
+    """An interrupted apply's successor lowered and archived, then a second
+    apply interrupted after writing a new one: the proposal stays pending."""
+    import trellis.mcp.supersession as supersession_mod
+
+    pid, old = _write_without_stamping(monkeypatch, reg)
+    _relabel_target_higher(reg)
+    _archive_by_cli(monkeypatch, reg, old)
+    real = supersession_mod.supersede_document
+    monkeypatch.setattr(
+        supersession_mod, "supersede_document", lambda *a, **k: "store down"
+    )
+    result = _run("apply", pid, "--format", "json")
+    monkeypatch.setattr(supersession_mod, "supersede_document", real)
+    assert result.exit_code == EXIT_STORE, result.output
+    new = json.loads(result.output)["successor_id"]
+    assert _live_holders(reg) == [new]
+    assert _status(pid) == "pending"
+    return pid, old, str(new)
+
+
+def _leak_blob(
+    reg: StoreRegistry, clearance: str, sids: list[str]
+) -> tuple[CommandResult, str]:
+    """Restore ``sids`` and gather everything the caller or a log can see."""
+    import structlog
+
+    log = reg.operational.event_log
+    before = len(log.get_events(limit=10000))
+    with structlog.testing.capture_logs() as logs:
+        result = _restore_many(reg, sids, clearance)
+    events = log.get_events(limit=10000)[before:]
+    blob = json.dumps(
+        {
+            "message": result.message,
+            "warnings": result.warnings,
+            "metadata": result.model_dump(mode="json"),
+            "events": [
+                {"t": str(e.event_type), "p": e.payload, "m": e.metadata}
+                for e in events
+            ],
+            "logs": logs,
+        },
+        default=str,
+    )
+    return result, blob
+
+
 class TestRestoringAReplacedSuccessor:
-    """#1380: a successor a later apply replaced is not restored beside it."""
+    """#1380: a correction successor is never restored beside another one.
+
+    Rule 1: a successor of an applied proposal other than the one apply
+    finished with is always refused (``retention_restore_superseded_successor``).
+    Rule 2: any other successor is refused while another successor of the
+    same proposal is live (``retention_restore_sibling_successor_live``).
+    """
 
     @pytest.mark.parametrize("stamped", [False, True])
     @pytest.mark.parametrize("clearance", ["internal", "confidential", "restricted"])
@@ -2685,28 +2806,177 @@ class TestRestoringAReplacedSuccessor:
         )
         docs = registry.knowledge.document_store
         before = {sid: docs.get(sid) for sid in (TARGET, old, new)}
-        result = _restore_as(registry, old, clearance)
+        result, blob = _leak_blob(registry, clearance, [old])
         assert result.status is CommandStatus.REJECTED
         (refused,) = _restore_refusals(registry)
         assert refused["item_id"] == old
         assert refused["code"] == "retention_restore_superseded_successor"
         message = refused["message"]
         assert old in message
-        assert "both would be served" in message
+        assert "a successor a correction did not finish with is never" in message
+        assert "save it as a new memory" in message
+        # The withdrawn advice is gone: archiving the later one never helps.
+        assert "trellis curate archive" not in message
+        assert "first, then restore" not in message
         if clearance == "restricted":
-            assert new in message
-            assert pid in message
-            assert f"withdraw {new} first with trellis curate archive" in message
+            assert f"correction {pid} was applied with {new}" in message
         else:
             # Counted, not named: the later successor is confidential.
-            assert new not in message
-            assert pid not in message
-            assert TARGET not in message
-            assert "1 other successor" in message
+            for hidden in (new, pid, TARGET):
+                assert hidden not in blob
+            assert "applied with another successor" in message
         assert {sid: docs.get(sid) for sid in (TARGET, old, new)} == before
-        assert is_archived(docs.get(old)["metadata"])
         assert _live_holders(registry) == [new]
         assert _served(registry) == {new}
+
+    @pytest.mark.parametrize("stamped", [False, True])
+    def test_refused_after_the_finishing_one_is_archived(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, stamped: bool
+    ) -> None:
+        """The withdrawn route: archiving the finisher no longer opens the old
+        one, which in the unstamped variant would serve it beside the target."""
+        _, old, new = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=stamped
+        )
+        _archive_by_cli(monkeypatch, registry, new)
+        result = _restore_as(registry, old, "restricted")
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_superseded_successor"
+        assert _live_holders(registry) == []
+        assert is_archived(registry.knowledge.document_store.get(old)["metadata"])
+
+    def test_refused_when_the_finishing_one_is_gone(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, old, new = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        assert registry.knowledge.document_store.delete(new)
+        result = _restore_as(registry, old, "restricted")
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_superseded_successor"
+        assert _live_holders(registry) == []
+
+    @pytest.mark.parametrize("order", ["old_first", "new_first"])
+    @pytest.mark.parametrize("stamped", [False, True])
+    def test_batch_order_does_not_matter(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        order: str,
+        stamped: bool,
+    ) -> None:
+        _, old, new = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=stamped
+        )
+        _archive_by_cli(monkeypatch, registry, new)
+        sids = [old, new] if order == "old_first" else [new, old]
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (refused,) = _restore_refusals(registry)
+        assert refused["item_id"] == old
+        assert refused["code"] == "retention_restore_superseded_successor"
+        assert _live_holders(registry) == [new]
+        docs = registry.knowledge.document_store
+        assert declared_successor(docs.get(TARGET)["metadata"]) == new
+        assert _served(registry) == {new}
+
+    @pytest.mark.parametrize("stamped", [False, True])
+    def test_two_commands_old_then_new(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, stamped: bool
+    ) -> None:
+        _, old, new = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=stamped
+        )
+        _archive_by_cli(monkeypatch, registry, new)
+        first = _restore_many(registry, [old])
+        assert first.status is CommandStatus.REJECTED
+        second = _restore_many(registry, [new])
+        assert second.status is CommandStatus.SUCCESS, second.message
+        assert _live_holders(registry) == [new]
+        assert _served(registry) == {new}
+
+    @pytest.mark.parametrize("clearance", ["internal", "restricted"])
+    def test_an_interrupted_second_apply_refuses_the_old_one(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        """Rule 2 on a pending proposal: its new successor is live."""
+        pid, old, new = _interrupt_a_second_apply(monkeypatch, registry)
+        result, blob = _leak_blob(registry, clearance, [old])
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["item_id"] == old
+        assert refused["code"] == "retention_restore_sibling_successor_live"
+        message = refused["message"]
+        assert "trellis curate corrections apply" in message
+        if clearance == "restricted":
+            assert f"another successor of correction {pid} is live ({new})" in message
+        else:
+            for hidden in (new, pid, TARGET):
+                assert hidden not in blob
+            assert "1 other successor(s) of the correction" in message
+        assert _live_holders(registry) == [new]
+
+    @pytest.mark.parametrize("first", [0, 1])
+    def test_a_pending_batch_restores_only_its_first_successor(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, first: int
+    ) -> None:
+        """Rule 2 within one batch: the earlier item, once restored, is live."""
+        _, old, new = _interrupt_a_second_apply(monkeypatch, registry)
+        _archive_by_cli(monkeypatch, registry, new)
+        assert _live_holders(registry) == []
+        sids = [old, new] if first == 0 else [new, old]
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (refused,) = _restore_refusals(registry)
+        assert refused["item_id"] == sids[1]
+        assert refused["code"] == "retention_restore_sibling_successor_live"
+        assert _live_holders(registry) == [sids[0]]
+
+    @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
+    def test_the_finishing_one_is_refused_while_a_sibling_is_live(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        """Rule 2 on the finisher: an old successor live from before the rule."""
+        pid, old, new = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, new)
+        _force_live(registry, old)
+        result, blob = _leak_blob(registry, clearance, [new])
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["item_id"] == new
+        assert refused["code"] == "retention_restore_sibling_successor_live"
+        message = refused["message"]
+        assert "The correction was applied with this one" in message
+        if clearance == "restricted":
+            assert f"is live ({old})" in message
+            assert f"archive {old} first, then restore it" in message
+        else:
+            for hidden in (old, pid, TARGET):
+                assert hidden not in blob
+            assert "archive them first" in message
+        # Following the advice: archive the old one, then the finisher restores.
+        _archive_by_cli(monkeypatch, registry, old)
+        assert _restore_as(registry, new, clearance).status is CommandStatus.SUCCESS
+        assert _live_holders(registry) == [new]
+        assert _served(registry) == {new}
+
+    def test_a_live_replaced_successor_is_skipped_not_refused(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The archived-state check comes first: nothing to restore, no refusal."""
+        _, old, _ = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _force_live(registry, old)
+        result = _restore_as(registry, old, "restricted")
+        assert result.status is CommandStatus.SUCCESS
+        assert "1 not archived (skipped)" in result.message
+        assert _restore_refusals(registry) == []
 
     def test_the_cli_refuses_in_both_formats(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -2726,23 +2996,11 @@ class TestRestoringAReplacedSuccessor:
         assert "retention_restore_superseded_successor" in plain(text.output)
         assert _live_holders(registry) == [new]
 
-    def test_withdrawing_the_later_one_first_restores_it(
-        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Following the advice: archive the finishing successor, then restore."""
-        _, old, new = _finish_past_a_lowered_successor(
-            monkeypatch, registry, stamped=True
-        )
-        _archive_by_cli(monkeypatch, registry, new)
-        result = _restore_as(registry, old, "restricted")
-        assert result.status is CommandStatus.SUCCESS, result.message
-        assert _live_holders(registry) == [old]
-
     @pytest.mark.parametrize("clearance", ["internal", "confidential", "restricted"])
     def test_the_finishing_successor_restores_unchanged(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
     ) -> None:
-        """The successor apply finished with is still current: restore as before."""
+        """The successor apply finished with, no sibling live: restore as before."""
         _, _, new = _finish_past_a_lowered_successor(
             monkeypatch, registry, stamped=False
         )
@@ -2763,17 +3021,3 @@ class TestRestoringAReplacedSuccessor:
         assert declared_successor(docs.get(TARGET)["metadata"]) == new
         assert _live_holders(registry) == [new]
         assert _served(registry) == {new}
-
-    def test_a_replaced_successor_whose_replacement_is_archived_restores(
-        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """No live replacement, no duplicate: the refusal needs a live one."""
-        _, old, new = _finish_past_a_lowered_successor(
-            monkeypatch, registry, stamped=False
-        )
-        docs = registry.knowledge.document_store
-        archived = Lifecycle(state="archived").model_dump(mode="json")
-        row = docs.get(new)
-        docs.put(new, row["content"], {**row["metadata"], LIFECYCLE_KEY: archived})
-        assert _restore_as(registry, old, "restricted").status is CommandStatus.SUCCESS
-        assert _live_holders(registry) == [old]

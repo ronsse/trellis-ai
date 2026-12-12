@@ -681,6 +681,50 @@ def _rewritten_since(entry: dict[str, Any], target: dict[str, Any]) -> bool:
     return cleared_at is not None and updated_at is not None and updated_at > cleared_at
 
 
+def _sibling_advice(kind: str, archive: str) -> str:
+    """What clears ``retention_restore_sibling_successor_live``.
+
+    ``kind`` is ``finished`` when the document is the successor its
+    correction was applied with, else the correction's status.
+    """
+    if kind == "finished":
+        return (
+            f"The correction was applied with this one: archive {archive} first, "
+            "then restore it"
+        )
+    if kind == "rejected":
+        return (
+            "The correction was rejected, so its successors are withdrawn, not "
+            "restored; leave this one archived"
+        )
+    return (
+        "Settle the correction instead: trellis curate corrections apply "
+        "finishes it with a live successor, and reject leaves this one archived"
+    )
+
+
+def _sibling_refusal_named(
+    proposal_id: str, kind: str, item_id: str, live: list[str]
+) -> str:
+    """The sibling refusal at ``restricted``, naming every live successor."""
+    ids = ", ".join(live)
+    return (
+        f"another successor of correction {proposal_id} is live ({ids}), so "
+        f"{item_id} would be served beside it holding the corrected text. "
+        + _sibling_advice(kind, ids)
+    )
+
+
+def _sibling_refusal_counted(kind: str, count: int) -> str:
+    """The sibling refusal below ``restricted``: counted, never named."""
+    return (
+        f"{count} other successor(s) of the correction that wrote it are live, "
+        "so it would be served beside them holding the corrected text. "
+        + _sibling_advice(kind, "them")
+        + "; an operator at restricted clearance sees which"
+    )
+
+
 class RetentionRestoreHandler:
     """Return archived items to ``Lifecycle.state="current"``.
 
@@ -760,11 +804,12 @@ class RetentionRestoreHandler:
     can be un-archived into a ``current`` row with no content or no node
     (#957).
 
-    A third refusal, ``retention_restore_superseded_successor``, covers a
-    correction successor that a later ``apply`` of the same proposal
-    replaced with another, still-live successor: restoring it would serve
-    two copies of the corrected text (#1380,
-    :meth:`_refuse_superseded_successor`). It has no override flag.
+    Two more cover a correction successor (#1380,
+    :meth:`_refuse_superseded_successor`), neither with an override flag:
+    ``retention_restore_superseded_successor`` for a successor of an applied
+    proposal other than the one apply finished with, always, and
+    ``retention_restore_sibling_successor_live`` for any other successor
+    while another successor of the same proposal is live.
 
     **A restored document gets back the superseded stamps its archival
     cleared** (``retention.archive``, #1372). The stamps are read from the
@@ -934,54 +979,71 @@ class RetentionRestoreHandler:
             )
 
     def _refuse_superseded_successor(self, item_id: str) -> None:
-        """Refuse to restore a correction successor a later apply replaced (#1380).
+        """Refuse to restore a correction successor beside another (#1380).
 
-        ``item_id`` is a successor an ``apply`` declared, and that proposal was
-        since applied with another successor that is not archived, so both
-        would be served holding the corrected text. Ownership is the
-        correction's own events (:func:`finished_with_another_successor`),
-        the record ``apply`` decides by; the ``stamped_by_other`` re-stamp
-        skip sees only a successor whose archival cleared a stamp, and an
-        interrupted apply can write a successor without ever stamping.
+        Two rules, read from the correction's own events
+        (:func:`~trellis.feedback.corrections.successor_roles`, the ownership
+        record ``apply`` decides by, so they hold whether or not an
+        interrupted apply ever stamped the target):
 
-        The live successor is read at any label, since a duplicate served to
-        anyone is the defect. Below ``restricted`` the refusal names neither
-        it nor the proposal, which the caller may not be able to read (the
-        #1383 rule :data:`_COUNTED_BELOW_RESTRICTED` applies to re-stamps).
-        There is no override: withdrawing the later successor first is the
-        way to have this one back.
+        * ``retention_restore_superseded_successor``: a successor of an
+          applied proposal other than the one apply finished with is always
+          refused, live replacement or not. Restoring it serves a second copy
+          of the corrected text, or, once the finishing one is archived too,
+          serves it beside a target nothing re-stamps.
+        * ``retention_restore_sibling_successor_live``: any other successor
+          (the finishing one, or one of a proposal still pending or rejected)
+          is refused while another successor of the same proposal is live.
+          Liveness is read now, so an earlier item of the same batch counts
+          and batch order cannot matter.
+
+        Successors are read at any label, since a duplicate served to anyone
+        is the defect. Below ``restricted`` the refusal names neither the
+        proposal nor another successor, which the caller may not be able to
+        read; it counts them (the #1383 rule :data:`_COUNTED_BELOW_RESTRICTED`
+        applies to re-stamps). There is no override flag.
         """
-        from trellis.feedback.corrections import (  # noqa: PLC0415
-            finished_with_another_successor,
-        )
+        from trellis.feedback.corrections import successor_roles  # noqa: PLC0415
 
-        found = finished_with_another_successor(
-            self._registry.operational.event_log, item_id
-        )
-        if found is None:
-            return
-        proposal_id, successor_id = found
-        later = self._registry.knowledge.document_store.get(successor_id)
-        if later is None or is_archived(later.get("metadata")):
-            return
-        if self._clearance == "restricted":
-            named = (
-                f"correction {proposal_id} was since applied with {successor_id}, "
-                f"which is live and holds the corrected text, so both would be "
-                f"served. If {item_id} is really wanted, withdraw {successor_id} "
-                f"first with trellis curate archive, then restore {item_id}"
+        named = self._clearance == "restricted"
+        docs = self._registry.knowledge.document_store
+        for role in successor_roles(self._registry.operational.event_log, item_id):
+            pid = role.proposal_id
+            if role.finished_id is not None and role.finished_id != item_id:
+                which = (
+                    f"correction {pid} was applied with {role.finished_id}"
+                    if named
+                    else "the correction that wrote it was applied with another "
+                    "successor"
+                )
+                msg = (
+                    f"retention.restore will not un-archive {item_id}: {which}, "
+                    "not with it, and a successor a correction did not finish "
+                    "with is never restored, since it would serve a second copy "
+                    "of the corrected text. To serve different text, save it as "
+                    "a new memory with save_memory(content=<the text>, "
+                    "supersedes=<the document it replaces>)"
+                )
+                raise ValidationError(
+                    msg, errors=[msg], code="retention_restore_superseded_successor"
+                )
+            live = [
+                sid
+                for sid in role.sibling_ids
+                if (row := docs.get(sid)) is not None
+                and not is_archived(row.get("metadata"))
+            ]
+            if not live:
+                continue
+            kind = "finished" if role.finished_id == item_id else role.status
+            msg = f"retention.restore will not un-archive {item_id}: " + (
+                _sibling_refusal_named(pid, kind, item_id, live)
+                if named
+                else _sibling_refusal_counted(kind, len(live))
             )
-        else:
-            named = (
-                "the correction that wrote it was since applied with 1 other "
-                "successor, which is live and holds the corrected text, so both "
-                "would be served. If it is really wanted, that successor must be "
-                "withdrawn first; an operator at restricted clearance sees which"
+            raise ValidationError(
+                msg, errors=[msg], code="retention_restore_sibling_successor_live"
             )
-        msg = f"retention.restore will not un-archive {item_id}: {named}"
-        raise ValidationError(
-            msg, errors=[msg], code="retention_restore_superseded_successor"
-        )
 
     def _restore(self, item_id: str, command: Command, restamps: _RestampLog) -> bool:
         """Un-archive one item. Returns False if it was not archived.
