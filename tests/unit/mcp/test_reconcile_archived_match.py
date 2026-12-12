@@ -20,6 +20,7 @@ import trellis.mcp.tools.memory as memory_tools_mod
 import trellis.mcp.wiring as wiring_mod
 from tests.unit.mcp.conftest import unwrap_tool
 from trellis.classify.dedup.minhash import MinHashIndex
+from trellis.core.error_sanitize import SUPPRESSED_MARKER
 from trellis.core.write_config import MINHASH_SEED_MAX_DOCS_ENV
 from trellis.mcp.reconcile import (
     ReconcileCandidate,
@@ -43,6 +44,8 @@ _TEXT = (
 )
 _NEAR = _TEXT.replace("ninety days", "ninety-one days")
 _NEAR_B = _TEXT.replace("ninety days", "ninety-two days")
+#: Invented, SQL-shaped driver text: what a store error must not leak.
+_DRIVER_TEXT = "SELECT content FROM documents WHERE doc_id = 'invented-x'"
 
 
 def _doc_id(reply: str) -> str:
@@ -193,14 +196,20 @@ class TestReconcileTier:
 
         def _get(doc_id: str, *args: Any, **kwargs: Any) -> Any:
             if doc_id == first:
-                msg = "invented store outage"
-                raise RuntimeError(msg)
+                raise RuntimeError(_DRIVER_TEXT)
             return real_get(doc_id, *args, **kwargs)
 
         monkeypatch.setattr(store, "get", _get)
 
-        with pytest.raises(MCPError, match="fuzzy dedup query failed"):
+        with pytest.raises(MCPError) as info:
             save_memory(_NEAR)
+        msg = info.value.error.message
+        assert msg.startswith("fuzzy dedup query failed"), msg
+        # The driver's text never reaches the caller, as at stage 2.
+        assert SUPPRESSED_MARKER in msg
+        assert "SELECT" not in msg
+        assert "invented-x" not in msg
+        assert info.value.error.data == {"stage": "minhash_find"}
         assert judge.candidates == []
         assert store.count() == 1
         assert _indexed(temp_registry, first)
@@ -342,3 +351,66 @@ class TestSeedWarning:
         events = [event for _level, event, _kw in recorded]
         assert "minhash_index_seed_empty" in events
         assert "minhash_index_seed_all_archived" not in events
+
+    def test_live_rows_past_the_bound_still_warn(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bound that read only archived rows has not seen the live ones."""
+        store = temp_registry.knowledge.document_store
+        # Older live rows first, newer archived rows after: the newest-first
+        # walk, bounded at two, reads only the archived pair.
+        store.put("live-old-1", _TEXT)
+        store.put("live-old-2", "an invented, unrelated note about rota handover")
+        store.put("arch-new-1", _NEAR_B)
+        store.put("arch-new-2", "an invented, unrelated archived note, again")
+        _archive(temp_registry, "arch-new-1")
+        _archive(temp_registry, "arch-new-2")
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "2")
+        recorded = self._record(monkeypatch)
+
+        index = server_mod._get_minhash_index(temp_registry)
+
+        assert index.size == 0
+        # Two live rows exist and were never read: fuzzy dedup covers none
+        # of the corpus, which is what the warning exists to say.
+        (fields,) = [
+            kw
+            for level, event, kw in recorded
+            if (level, event) == ("warning", "minhash_index_seed_empty")
+        ]
+        assert fields["archived_rows"] == 2
+        assert fields["stored_documents"] == 4
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_all_archived" not in events
+
+    def test_the_402_shape_listing_reads_nothing_still_warns(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Seeding ran, the listing returned nothing, and the store has rows."""
+        store = temp_registry.knowledge.document_store
+        store.put("doc-a", _TEXT)
+        store.put("doc-b", "an invented, unrelated note about rota handover")
+        monkeypatch.setattr(store, "list_documents", lambda **_kw: [])
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "500")
+        recorded = self._record(monkeypatch)
+
+        server_mod._get_minhash_index(temp_registry)
+
+        assert ("warning", "minhash_index_seed_empty") in [
+            (level, event) for level, event, _kw in recorded
+        ], recorded
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_all_archived" not in events
+
+    def test_an_empty_store_says_nothing_about_archived_rows(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No rows at all is a fresh install, not an all-archived store."""
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "500")
+        recorded = self._record(monkeypatch)
+
+        server_mod._get_minhash_index(temp_registry)
+
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_all_archived" not in events
+        assert "minhash_index_seed_empty" not in events

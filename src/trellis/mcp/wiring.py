@@ -514,7 +514,9 @@ def _seed_minhash_index(
     return rows_read
 
 
-def _warn_index_holds_nothing(*, stored: int, rows_read: int, max_docs: int) -> None:
+def _warn_index_holds_nothing(
+    *, stored: int, rows_read: int, max_docs: int, archived_rows: int = 0
+) -> None:
     """Warn that fuzzy dedup is covering nothing, saying which kind it is.
 
     Two different situations, two different events, because they want
@@ -544,6 +546,7 @@ def _warn_index_holds_nothing(*, stored: int, rows_read: int, max_docs: int) -> 
             "minhash_index_seed_empty",
             reason="seeding ran and the index is still empty",
             rows_read=rows_read,
+            archived_rows=archived_rows,
             **common,
         )
 
@@ -626,10 +629,17 @@ def _get_minhash_index(registry: StoreRegistry) -> Any:
             # install and most of the test suite, and a warning that fires
             # there is noise nobody reads.
             stored = document_store.count(include_chunks=False)
-            if max_docs > 0 and tally.live == 0 and tally.archived > 0:
-                # Every row the walk read was archived: nothing is missing
-                # from the index, so this is not the #402 defect (#1396).
-                # ``count`` includes archived rows, so it cannot tell.
+            if (
+                max_docs > 0
+                and tally.live == 0
+                and tally.archived > 0
+                and tally.archived >= stored
+            ):
+                # The walk saw every stored row and every one was archived:
+                # nothing is missing from the index, so this is not the #402
+                # defect (#1396). ``count`` includes archived rows, so it
+                # cannot tell on its own. A walk whose bound stopped short of
+                # live rows still warns below: those rows are not covered.
                 logger.info(
                     "minhash_index_seed_all_archived",
                     rows_read=rows_read,
@@ -638,7 +648,10 @@ def _get_minhash_index(registry: StoreRegistry) -> Any:
                 )
             elif stored > 0:
                 _warn_index_holds_nothing(
-                    stored=stored, rows_read=rows_read, max_docs=max_docs
+                    stored=stored,
+                    rows_read=rows_read,
+                    max_docs=max_docs,
+                    archived_rows=tally.archived,
                 )
     except Exception as exc:
         logger.exception("minhash_index_init_failed")
