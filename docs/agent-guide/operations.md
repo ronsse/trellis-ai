@@ -1113,6 +1113,36 @@ anything already in your store. Before #402 that was a defect (the seed read
 `search("")`, which returns zero rows on every backend); it is now the
 documented default, with a switch.
 
+**Stage 1 ignores archived documents (#1389).** An exact match counts only when
+the holder is not archived (`Lifecycle.state == "archived"`, the same
+`trellis.retrieve.lifecycle.is_archived` test retrieval withholds on). A text
+held only by archived rows is stored as a new, served row instead of answering
+`Memory already exists: <archived id>`; where an archived and a live row both
+hold it, the live one is the answer. The lookup steps past every archived
+holder, with no bound: archived holders are usually older than the live one,
+so a walk that gave up early would store a fresh duplicate on every save.
+The same rule applies to the reconcile-on-write tier's exact checks, to
+`save_knowledge`'s evidence document (`ensure_evidence_document`) and to the
+`supersedes=` plan that predicts it, so `supersedes=` on an entity whose
+archived evidence document holds the same text now writes fresh evidence and
+leaves the archived document as it is, where it used to be refused with "an
+entity cannot supersede itself". The built-in document stores return the
+oldest holder of a hash (`created_at`, then `doc_id`), so the answer does not
+depend on the query plan.
+
+Stage 2 does **not** apply the rule (#1391). The MinHash index never drops a
+row when it is archived, and the seed walk in `trellis/mcp/wiring.py` does not
+filter archived rows either. In the usual production setup, a long-lived HTTP
+server with archiving run from the CLI in another process, an archived text is
+therefore still in the index and a re-save answers `Fuzzy duplicate (similarity
+100%)` instead of storing a new row.
+
+Restoring an archived document does not check for a live holder of the same
+text. Save X (row A), archive A, save X again (row B), restore A: two live rows
+hold X. `get_context` serves one of them (B; A is withheld under
+`semantic_dedup`), and a later save of X answers `Memory already exists: <A>`,
+the oldest live holder.
+
 `TRELLIS_MINHASH_SEED_MAX_DOCS=<n>` loads the newest `n` whole documents into
 the index the first time it is built. Chunk rows are excluded — a chunk is not
 in fact a near-duplicate of its parent (measured over the reference
@@ -1624,7 +1654,7 @@ A `POST /vectors` row for a stored document is built from the document (`shape_v
 
 **Known limits.**
 
-- Saving the same body again with a different summary is deduplicated by content hash: the first row is kept and the new summary is dropped.
+- Saving the same body again with a different summary is deduplicated by content hash: the first live row is kept and the new summary is dropped. An archived row with the same body does not count (#1389).
 - The vector row is an embed-time snapshot. A later metadata-only write that changes `summary` does not re-embed; run `trellis admin reindex-vectors --force` to re-embed from the new summary.
 - `get_items` defaults to `max_tokens=4000` (about 16,000 characters). A longer body answers `over token budget` and names the id; re-fetch with a larger `max_tokens`.
 - The public-only read path serves the summary excerpt but renders no link line.

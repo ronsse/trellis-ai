@@ -431,6 +431,7 @@ def main(
 
     import uvicorn  # noqa: PLC0415
 
+    from trellis.logging import uvicorn_log_config  # noqa: PLC0415
     from trellis_api.logging import configure_logging  # noqa: PLC0415
 
     configure_logging()
@@ -443,7 +444,11 @@ def main(
     StoreRegistry.from_config_dir()
     if on_bind_ok is not None:
         on_bind_ok()
-    uvicorn.run(app, host=host, port=port)
+    # uvicorn applies ``log_config`` with ``dictConfig`` once it starts,
+    # after ``configure_logging``, so its loggers keep their own handlers and
+    # format. This is uvicorn's default config plus the filter that withholds
+    # a ``StoreDriverError``'s driver text from their tracebacks (#1384).
+    uvicorn.run(app, host=host, port=port, log_config=uvicorn_log_config())
 
 
 def console_main() -> None:
