@@ -49,6 +49,7 @@ from trellis.logging import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import TracebackType
 
 # Obviously fake, and joined at runtime so no scanner reads a literal.
@@ -391,8 +392,16 @@ def _restore_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
     monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
     monkeypatch.setattr(sys, "unraisablehook", sys.__unraisablehook__)
+    # Start with no withholding filter on the asyncio logger: any in-process
+    # CLI invocation earlier in the worker installs one and leaves it, which
+    # made the ``installed=False`` case order-dependent. Teardown puts the
+    # original list back.
     asyncio_logger = logging.getLogger("asyncio")
-    monkeypatch.setattr(asyncio_logger, "filters", list(asyncio_logger.filters))
+    monkeypatch.setattr(
+        asyncio_logger,
+        "filters",
+        [f for f in asyncio_logger.filters if not isinstance(f, StoreDriverTextFilter)],
+    )
 
 
 def _is_withholding(hook: object) -> bool:
@@ -572,15 +581,25 @@ def test_a_thread_crash_below_one_is_withheld(
     _assert_withheld(err)
 
 
+#: What a broken rendering raises in the fail-closed tests: ``ValueError``
+#: and a class that is not one, so a fallback that names exception types
+#: instead of wrapping the write whole is caught.
+@pytest.fixture(params=[ValueError, RuntimeError], ids=["ValueError", "RuntimeError"])
+def render_failure(request: pytest.FixtureRequest) -> type[Exception]:
+    return request.param  # type: ignore[no-any-return]
+
+
 @pytest.mark.usefixtures("_restore_hooks")
 def test_a_hook_whose_rendering_fails_prints_no_text(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    render_failure: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     install_crash_withholding()
 
     def _broken(_exc: BaseException) -> NoReturn:
         msg = "walk failed"
-        raise ValueError(msg)
+        raise render_failure(msg)
 
     monkeypatch.setattr(trellis_logging_mod, "_withheld_rendering", _broken)
     exc = _crash_over(_raise_connection_error)
@@ -698,7 +717,9 @@ def test_extract_refresh_main_keeps_a_deliberate_exit_code(
 
 @pytest.mark.usefixtures("_restore_hooks")
 def test_extract_refresh_main_writes_the_marker_when_rendering_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    render_failure: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The withheld write is wrapped whole: a raise in it exits 1 with no text."""
     from trellis_cli import extract_refresh
@@ -708,7 +729,7 @@ def test_extract_refresh_main_writes_the_marker_when_rendering_fails(
 
     def _broken(_exc: BaseException) -> NoReturn:
         msg = "walk failed"
-        raise ValueError(msg)
+        raise render_failure(msg)
 
     monkeypatch.setattr(extract_refresh, "configure_stderr_logging", lambda: None)
     monkeypatch.setattr(extract_refresh, "extract_app", _crash)
@@ -947,13 +968,16 @@ def test_an_ordinary_unraisable_exception_goes_to_the_previous_hook() -> None:
 @pytest.mark.usefixtures("_restore_hooks")
 @pytest.mark.parametrize("hook", ["thread", "unraisable"])
 def test_the_other_hooks_print_the_marker_when_rendering_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], hook: str
+    render_failure: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    hook: str,
 ) -> None:
     install_crash_withholding()
 
     def _broken(_exc: BaseException) -> NoReturn:
         msg = "walk failed"
-        raise ValueError(msg)
+        raise render_failure(msg)
 
     monkeypatch.setattr(trellis_logging_mod, "_withheld_rendering", _broken)
     exc = _crash_over(_raise_connection_error)
@@ -985,29 +1009,33 @@ class _ListHandler(logging.Handler):
         self.lines.append(logging.Formatter().format(record))
 
 
-def _leave_a_task_exception_unretrieved() -> None:
-    """Report an unretrieved task exception the way ``Task.__del__`` does.
+async def _crash_in_a_task() -> NoReturn:
+    raise _crash_over(_raise_connection_error)
 
-    ``Task.__del__`` hands the loop this context, and the loop's default
-    handler logs it on the ``asyncio`` logger with ``exc_info``. Calling the
-    handler directly keeps the test off garbage-collection timing: relying
-    on collection, the record did not arrive in one full-suite run. The real
-    collection path runs in a fresh process in
-    ``tests/unit/cli/test_crash_traceback_withholding.py``.
-    """
 
-    async def _crash() -> NoReturn:
-        raise _crash_over(_raise_connection_error)
+def _drop_an_unretrieved_task() -> None:
+    """Let ``Task.__del__`` report the exception, as it does in production."""
 
+    async def _main() -> None:
+        task = asyncio.get_running_loop().create_task(_crash_in_a_task())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        del task
+
+    asyncio.run(_main())
+    gc.collect()
+
+
+def _report_an_unretrieved_task() -> None:
+    """Hand the loop the context ``Task.__del__`` hands it, without waiting on GC."""
     loop = asyncio.new_event_loop()
     try:
-        task = loop.create_task(_crash())
+        task = loop.create_task(_crash_in_a_task())
         loop.run_until_complete(asyncio.wait([task]))
-        exc = task.exception()
         loop.call_exception_handler(
             {
                 "message": "Task exception was never retrieved",
-                "exception": exc,
+                "exception": task.exception(),
                 "future": task,
             }
         )
@@ -1017,8 +1045,13 @@ def _leave_a_task_exception_unretrieved() -> None:
 
 @pytest.mark.usefixtures("_restore_hooks")
 @pytest.mark.parametrize("installed", [True, False])
+@pytest.mark.parametrize(
+    "leave_unretrieved",
+    [_drop_an_unretrieved_task, _report_an_unretrieved_task],
+    ids=["collected", "reported"],
+)
 def test_an_unretrieved_task_exception_is_withheld_where_the_loop_is_owned(
-    *, installed: bool
+    *, installed: bool, leave_unretrieved: Callable[[], None]
 ) -> None:
     handler = _ListHandler()
     asyncio_logger = logging.getLogger("asyncio")
@@ -1026,7 +1059,7 @@ def test_an_unretrieved_task_exception_is_withheld_where_the_loop_is_owned(
     try:
         if installed:
             install_asyncio_withholding()
-        _leave_a_task_exception_unretrieved()
+        leave_unretrieved()
     finally:
         asyncio_logger.removeHandler(handler)
     out = "\n".join(handler.lines)
@@ -1035,3 +1068,44 @@ def test_an_unretrieved_task_exception_is_withheld_where_the_loop_is_owned(
     assert (_PASSWORD in out) is not installed
     if installed:
         _assert_withheld(out)
+
+
+@pytest.mark.usefixtures("_restore_hooks")
+def test_the_asyncio_record_survives_a_failing_filter_as_the_marker(
+    render_failure: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raise inside the filter keeps the record and prints no exception text."""
+
+    def _broken(_exc: BaseException) -> NoReturn:
+        msg = "walk failed"
+        raise render_failure(msg)
+
+    monkeypatch.setattr(trellis_logging_mod, "_withheld_rendering", _broken)
+    handler = _ListHandler()
+    asyncio_logger = logging.getLogger("asyncio")
+    asyncio_logger.addHandler(handler)
+    try:
+        install_asyncio_withholding()
+        _report_an_unretrieved_task()
+    finally:
+        asyncio_logger.removeHandler(handler)
+    assert handler.lines == ["RuntimeError: <traceback withheld: rendering failed>"]
+
+
+def test_the_filter_marker_names_the_logged_exception_class(
+    render_failure: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _broken(_exc: BaseException) -> NoReturn:
+        msg = "walk failed"
+        raise render_failure(msg)
+
+    monkeypatch.setattr(trellis_logging_mod, "_withheld_rendering", _broken)
+    exc = _crash_over(_raise_connection_error)
+    record = logging.LogRecord(
+        "asyncio", logging.ERROR, __file__, 1, "boom %s", (_DSN,), None
+    )
+    record.exc_info = (type(exc), exc, exc.__traceback__)
+    assert StoreDriverTextFilter().filter(record) is True
+    out = logging.Formatter().format(record)
+    assert out == f"{type(exc).__qualname__}: <traceback withheld: rendering failed>"
+    assert _PASSWORD not in out

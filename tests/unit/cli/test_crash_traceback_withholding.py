@@ -249,14 +249,23 @@ def test_the_console_entry_still_uses_typer_for_an_ordinary_crash() -> None:
     assert "╭" in err
 
 
+#: What a broken rendering raises in the fail-closed tests: ``ValueError``
+#: and a class that is not one, so a fallback that names exception types
+#: instead of wrapping the write whole is caught.
+@pytest.fixture(params=[ValueError, RuntimeError], ids=["ValueError", "RuntimeError"])
+def render_failure(request: pytest.FixtureRequest) -> type[Exception]:
+    return request.param  # type: ignore[no-any-return]
+
+
 def test_a_failing_withheld_write_prints_the_marker_and_exits_1(
+    render_failure: type[Exception],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The group's write is wrapped whole, as the hooks' are (#1398)."""
 
     def _broken(_exc: BaseException) -> NoReturn:
         msg = "walk failed"
-        raise ValueError(msg)
+        raise render_failure(msg)
 
     monkeypatch.setattr(core_base, "get_version", _raise_chained_from_driver_error)
     monkeypatch.setattr(trellis_logging_mod, "_withheld_rendering", _broken)

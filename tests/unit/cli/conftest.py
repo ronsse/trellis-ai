@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+
 import pytest
 import structlog
 
@@ -14,6 +17,20 @@ from trellis_cli.stores import _reset_registry
 def _reset_cli_registry() -> None:
     """Reset the cached StoreRegistry between tests to avoid stale connections."""
     _reset_registry()
+
+
+@pytest.fixture(autouse=True)
+def _restore_asyncio_logger_filters() -> Iterator[None]:
+    """Put the ``asyncio`` logger's filters back after each CLI test.
+
+    ``_BoundaryGroup.invoke`` installs the withholding filter on that logger
+    on every in-process ``CliRunner.invoke`` and nothing removes it, so
+    without this it would reach tests in other files.
+    """
+    asyncio_logger = logging.getLogger("asyncio")
+    saved = list(asyncio_logger.filters)
+    yield
+    asyncio_logger.filters[:] = saved
 
 
 @pytest.fixture(autouse=True)

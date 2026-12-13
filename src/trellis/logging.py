@@ -434,14 +434,36 @@ class StoreDriverTextFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        exc = _logged_exception(record.exc_info)
-        if exc is None:
-            return True
-        withheld = _withheld_rendering(exc)
-        if withheld is not None:
-            record.exc_text = withheld[0]
-            record.exc_info = (None, None, None)
+        # Wrapped whole, like the crash hooks (#1398): a filter that raises
+        # makes ``logging`` drop the record, and the asyncio logger's
+        # "Task exception was never retrieved" would vanish. On failure the
+        # record is kept and rewritten to the fixed marker, so it still
+        # prints nothing of the exception.
+        try:
+            exc = _logged_exception(record.exc_info)
+            if exc is None:
+                return True
+            withheld = _withheld_rendering(exc)
+            if withheld is not None:
+                record.exc_text = withheld[0]
+                record.exc_info = (None, None, None)
+        except Exception:  # fail closed, never drop the record
+            record.msg = _crash_marker(_record_exception_type(record))
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
         return True
+
+
+def _record_exception_type(record: logging.LogRecord) -> type[BaseException]:
+    """The class of the exception *record* carries, or ``Exception``; never raises."""
+    exc_info = record.exc_info
+    first = exc_info[0] if isinstance(exc_info, tuple) and exc_info else None
+    if isinstance(first, type) and issubclass(first, BaseException):
+        return first
+    if isinstance(exc_info, BaseException):
+        return type(exc_info)
+    return Exception
 
 
 def write_withheld_crash(exc: BaseException, *, header: str = "") -> bool:
@@ -465,13 +487,16 @@ def write_withheld_crash(exc: BaseException, *, header: str = "") -> bool:
     return True
 
 
+def _crash_marker(exc_type: type[BaseException]) -> str:
+    """The fixed text printed in place of a traceback whose rendering raised."""
+    return f"{exc_type.__qualname__}: <traceback withheld: rendering failed>"
+
+
 def _write_crash_fallback(exc_type: type[BaseException]) -> None:
     """The line a crash hook prints when rendering itself raised: no text."""
     stream = _current_stderr()
     if stream is not None:
-        stream.write(
-            f"{exc_type.__qualname__}: <traceback withheld: rendering failed>\n"
-        )
+        stream.write(f"{_crash_marker(exc_type)}\n")
         stream.flush()
 
 
