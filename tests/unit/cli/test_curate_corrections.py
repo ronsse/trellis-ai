@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -15,9 +16,11 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+import trellis.mutate.handlers.retention_handlers as retention_mod
 import trellis_cli.curate_corrections as corrections_mod
 from tests.cli_output import plain
 from tests.integration._live_server import repo_src_pythonpath
+from tests.structlog_isolation import reset_structlog_global_state
 from trellis.classify.ingest import (
     CLASSIFY_ON_INGEST_FLAG,
     classify_for_ingest,
@@ -67,6 +70,9 @@ runner = CliRunner()
 TARGET = "doc-target"
 T_TEXT = "the settle window on the tank rig is forty milliseconds"
 X_TEXT = "the settle window on the replacement rig is twenty-five milliseconds"
+_OPERATIONS_GUIDE = (
+    Path(__file__).resolve().parents[3] / "docs" / "agent-guide" / "operations.md"
+)
 
 
 @pytest.fixture
@@ -319,6 +325,28 @@ class TestAnExistingDocumentWithTheText:
         assert len(body["holders"]) == 2
         assert body["holders_truncated"] is True
         assert "more than 2 documents already hold" in body["message"]
+
+    def test_one_archived_holder_in_a_truncated_list_is_not_named_to_restore(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1397: the list shows one archived holder but more exist, so the
+        advice is to restore exactly one of them, not the one it happens to
+        show."""
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        for i in range(3):
+            docs.put(f"doc-a{i}", X_TEXT, {LIFECYCLE_KEY: archived})
+        monkeypatch.setattr(corrections_mod, "MAX_HASH_HOLDERS", 1)
+        text, js = _both("apply", _propose(registry))
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["holders"] == [{"doc_id": "doc-a0", "archived": True}]
+        assert body["holders_truncated"] is True
+        for message in (body["message"], plain(text.output)):
+            assert "restore exactly one of them with trellis curate restore" in (
+                message
+            )
+            assert "restore doc-a0 with" not in message
 
     def test_a_live_holder_past_the_bound_is_named_first(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -2919,6 +2947,9 @@ def _leak_blob(
 
     log = reg.operational.event_log
     before = len(log.get_events(limit=10000))
+    # An earlier CLI call in the test pinned the module loggers; unpinned,
+    # capture_logs records nothing and the log half of the check is vacuous.
+    reset_structlog_global_state()
     with structlog.testing.capture_logs() as logs:
         result = _restore_many(reg, sids, clearance)
     events = log.get_events(limit=10000)[before:]
@@ -3109,6 +3140,10 @@ class TestRestoringAReplacedSuccessor:
         assert "The correction was rejected" in message
         assert f"archive {new} first, then restore it" in message
         assert "Settle the correction instead" not in message
+        # #1397: the old wording, which said the code did the opposite, is gone
+        # from the message and from the operator guide alike.
+        assert "withdrawn, not restored" not in message
+        assert "withdrawn, not restored" not in _OPERATIONS_GUIDE.read_text()
         _archive_by_cli(monkeypatch, registry, new)
         result = _restore_as(registry, old, "restricted")
         assert result.status is CommandStatus.SUCCESS, result.message
@@ -3116,11 +3151,19 @@ class TestRestoringAReplacedSuccessor:
         docs = registry.knowledge.document_store
         assert declared_successor(docs.get(TARGET)["metadata"]) is None
 
+    @pytest.mark.parametrize("holders", [1, 2])
     @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
     def test_a_successor_is_refused_while_another_live_row_holds_its_text(
-        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        clearance: str,
+        holders: int,
     ) -> None:
-        """Rule 3: the old advice was followed and wrote S3; S2 stays archived."""
+        """Rule 3: the old advice was followed and wrote S3; S2 stays archived.
+
+        With a second readable live holder the count (or the list) covers both.
+        """
         pid, _, s2 = _finish_past_a_lowered_successor(
             monkeypatch, registry, stamped=False
         )
@@ -3128,8 +3171,10 @@ class TestRestoringAReplacedSuccessor:
         docs = registry.knowledge.document_store
         # What save_memory(content=X, supersedes=TARGET) writes once #1389
         # skips the archived holders: a fresh, live row with the same text.
-        docs.put("doc-s3", X_TEXT, _confidential_meta())
-        before = {sid: docs.get(sid) for sid in (TARGET, s2, "doc-s3")}
+        live = ["doc-s3", "doc-s4"][:holders]
+        for sid in live:
+            docs.put(sid, X_TEXT, _confidential_meta())
+        before = {sid: docs.get(sid) for sid in (TARGET, s2, *live)}
         result, blob = _leak_blob(registry, clearance, [s2])
         assert result.status is CommandStatus.REJECTED
         (refused,) = _restore_refusals(registry)
@@ -3138,13 +3183,17 @@ class TestRestoringAReplacedSuccessor:
         message = refused["message"]
         assert "would serve the corrected text twice" in message
         if clearance == "restricted":
-            assert "live document(s) doc-s3 already hold the same text" in message
+            assert (
+                f"live document(s) {', '.join(live)} already hold the same text"
+            ) in message
         else:
-            assert "1 other live document(s) already hold the same text" in message
-            for hidden in ("doc-s3", pid, TARGET):
+            assert (
+                f"{holders} other live document(s) already hold the same text"
+            ) in message
+            for hidden in (*live, pid, TARGET):
                 assert hidden not in blob
-        assert {sid: docs.get(sid) for sid in (TARGET, s2, "doc-s3")} == before
-        assert _live_holders(registry) == ["doc-s3"]
+        assert {sid: docs.get(sid) for sid in (TARGET, s2, *live)} == before
+        assert sorted(_live_holders(registry)) == live
 
     def test_rule_three_ignores_a_document_that_is_no_successor(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -3156,7 +3205,10 @@ class TestRestoringAReplacedSuccessor:
         _archive_by_cli(monkeypatch, registry, "doc-copy-a")
         result = _restore_as(registry, "doc-copy-a", "restricted")
         assert result.status is CommandStatus.SUCCESS, result.message
+        assert _restore_refusals(registry) == []
         assert sorted(_live_holders(registry)) == ["doc-copy-a", "doc-copy-b"]
+        # #1392: restored, but told the text is already live.
+        assert any("doc-copy-b already hold" in w for w in result.warnings)
 
     def test_rule_three_survives_a_store_without_exclude_ids(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -3177,6 +3229,10 @@ class TestRestoringAReplacedSuccessor:
         result = _restore_as(registry, s2, "restricted")
         assert result.status is CommandStatus.SUCCESS, result.message
         assert _live_holders(registry) == [s2]
+        # #1397: failing open is said in the result, not only in a log line.
+        (note,) = [w for w in result.warnings if "could not list past" in w]
+        assert f"{s2} is a correction successor" in note
+        assert "get_by_hash takes no exclude_ids" in note
 
     def test_rule_three_asks_an_old_store_once_without_exclude_ids(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
@@ -3364,3 +3420,684 @@ class TestRestoringAReplacedSuccessor:
         assert declared_successor(docs.get(TARGET)["metadata"]) == new
         assert _live_holders(registry) == [new]
         assert _served(registry) == {new}
+
+
+def _tombstone(reg: StoreRegistry, sid: str) -> None:
+    """Leave only the blank archived row a redaction writes for ``sid``."""
+    docs = reg.knowledge.document_store
+    row = docs.get(sid)
+    record = Lifecycle(state="archived", deprecation_reason="redacted")
+    docs.put(
+        sid, "", {**row["metadata"], LIFECYCLE_KEY: record.model_dump(mode="json")}
+    )
+
+
+def _restricted_meta() -> dict[str, Any]:
+    return {
+        DATA_CLASSIFICATION_KEY: DataClassification(
+            sensitivity="restricted"
+        ).model_dump(mode="json")
+    }
+
+
+def _duplicate_warnings(result: CommandResult) -> list[str]:
+    return [w for w in result.warnings if "hold the same text" in w]
+
+
+class TestRestoreBesideALiveCopy:
+    """#1392 (warn, never refuse) and the #1397 clearance rule for rule 3."""
+
+    @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
+    def test_a_plain_restore_beside_a_readable_holder_warns(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, _confidential_meta())
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result, blob = _leak_blob(registry, clearance, ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 1 item(s)" in result.message
+        assert _restore_refusals(registry) == []
+        assert sorted(_live_holders(registry)) == ["doc-copy-a", "doc-copy-b"]
+        (warning,) = _duplicate_warnings(result)
+        assert "doc-copy-a was restored" in warning
+        assert "pack-level semantic_dedup withholds all but one copy" in warning
+        if clearance == "restricted":
+            assert "live document(s) doc-copy-b already hold the same text" in (warning)
+        else:
+            assert "1 other live document(s) already hold the same text" in warning
+            assert "doc-copy-b" not in blob
+
+    def test_a_plain_restore_beside_an_above_clearance_holder_is_silent(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, _restricted_meta())
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result, blob = _leak_blob(registry, "confidential", ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 1 item(s)" in result.message
+        assert result.warnings == []
+        for hidden in ("doc-copy-b", "same text", "other live document"):
+            assert hidden not in blob
+        assert sorted(_live_holders(registry)) == ["doc-copy-a", "doc-copy-b"]
+
+    def test_a_plain_restore_with_no_live_copy_does_not_warn(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a", "doc-copy-b")
+        result = _restore_as(registry, "doc-copy-a", "restricted")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _duplicate_warnings(result) == []
+
+    def test_rule_three_ignores_an_above_clearance_holder(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A confidential caller is not refused over a restricted holder it
+        cannot read, nor told one exists; a restricted caller still is."""
+        pid, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+        docs.put("doc-s3", X_TEXT, _restricted_meta())
+        result, blob = _leak_blob(registry, "confidential", [s2])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 1 item(s)" in result.message
+        assert _restore_refusals(registry) == []
+        for hidden in ("doc-s3", "same text", "other live document", pid):
+            assert hidden not in blob
+        assert sorted(_live_holders(registry)) == sorted([s2, "doc-s3"])
+
+    def test_rule_three_still_refuses_at_restricted_over_that_holder(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        registry.knowledge.document_store.put("doc-s3", X_TEXT, _restricted_meta())
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_successor_text_live"
+        assert "live document(s) doc-s3 already hold" in refused["message"]
+        assert _live_holders(registry) == ["doc-s3"]
+
+    def test_a_successor_restore_beside_nothing_live_gives_no_fail_open_note(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert not [w for w in result.warnings if "could not list past" in w]
+        assert _duplicate_warnings(result) == []
+
+    @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
+    def test_a_redacted_finisher_is_gone_not_archived(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        """#1397: restoring a redaction's blank row is refused, so the advice
+        never points at it; it gives the gone-finisher route instead."""
+        _, old, new = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, new)
+        _tombstone(registry, new)
+        result = _restore_as(registry, old, clearance)
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_superseded_successor"
+        message = refused["message"]
+        assert "The successor it was applied with no longer exists" in message
+        assert "supersedes=<the document it replaces>" in message
+        assert f"restore {new} instead" not in message
+        assert "restore the proposal's finishing successor" not in message
+
+    @pytest.mark.parametrize("successor_first", [True, False])
+    def test_batch_order_with_a_successor_and_a_plain_copy(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        successor_first: bool,
+    ) -> None:
+        """The order case operations.md documents: ``[S, D]`` restores both
+        and warns on D; ``[D, S]`` restores D silently and refuses S."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        docs = registry.knowledge.document_store
+        docs.put("doc-plain", X_TEXT, _confidential_meta())
+        _archive_by_cli(monkeypatch, registry, s2, "doc-plain")
+        sids = [s2, "doc-plain"] if successor_first else ["doc-plain", s2]
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        if successor_first:
+            assert "restored 2 item(s)" in result.message
+            assert _restore_refusals(registry) == []
+            assert sorted(_live_holders(registry)) == sorted([s2, "doc-plain"])
+            (warning,) = _duplicate_warnings(result)
+            assert f"doc-plain was restored, but live document(s) {s2}" in warning
+        else:
+            assert "restored 1 item(s)" in result.message
+            (refused,) = _restore_refusals(registry)
+            assert refused["item_id"] == s2
+            assert refused["code"] == "retention_restore_successor_text_live"
+            assert _live_holders(registry) == ["doc-plain"]
+            assert not [w for w in result.warnings if "was restored, but" in w]
+
+
+def _count_hash_reads(monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry) -> list[int]:
+    """Count the document store's ``get_by_hash`` calls from here on."""
+    docs = reg.knowledge.document_store
+    real = docs.get_by_hash
+    calls = [0]
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(docs, "get_by_hash", counted)
+    return calls
+
+
+def _precedent_holder(reg: StoreRegistry, *, node_meta: dict[str, Any]) -> str:
+    """A promoted precedent's row holding X_TEXT, with its graph node."""
+    pid = "precedent://learning/settle-window"
+    reg.knowledge.document_store.put(pid, X_TEXT, {})
+    reg.knowledge.graph_store.upsert_node(
+        pid, "precedent", {"title": "settle window", **node_meta}
+    )
+    return pid
+
+
+_ARCHIVED = Lifecycle(state="archived").model_dump(mode="json")
+_ULID_OR_HEX = re.compile(
+    r"\b[0-9A-HJKMNP-TV-Z]{26}\b|\b[0-9a-f]{8}-[0-9a-f-]{27}\b|\b[0-9a-f]{32}\b"
+)
+_ISO_TS = re.compile(r"\d{4}-\d\d-\d\dT[\d:.+Z-]+")
+
+
+def _fresh_registry(
+    tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch
+) -> StoreRegistry:
+    """A second registry in one test, for comparing two store states."""
+    stores = tmp_path / name
+    stores.mkdir()
+    reg = StoreRegistry(stores_dir=stores)
+    reg.knowledge.document_store.put(TARGET, T_TEXT, {"title": "Calibration"})
+    monkeypatch.setattr(corrections_mod, "_get_registry", lambda: reg)
+    return reg
+
+
+def _live_x_holders(reg: StoreRegistry) -> list[str]:
+    return sorted(
+        d["doc_id"]
+        for d in reg.knowledge.document_store.list_documents(limit=1000)
+        if d["content"] == X_TEXT and not is_archived(d.get("metadata"))
+    )
+
+
+def _normalized_restore(
+    reg: StoreRegistry, clearance: str, sids: list[str], subs: dict[str, str]
+) -> str:
+    """Everything a restore shows (result, events, logs), with ids and times
+    replaced, so two store states can be compared byte for byte."""
+    import structlog
+
+    log = reg.operational.event_log
+    before = len(log.get_events(limit=10000))
+    # The CLI archive earlier in the test pinned every module logger to its
+    # level; without this, capture_logs sees nothing and the log half of the
+    # comparison is vacuous.
+    reset_structlog_global_state()
+    with structlog.testing.capture_logs() as logs:
+        result = _restore_many(reg, sids, clearance)
+    events = log.get_events(limit=10000)[before:]
+    blob = json.dumps(
+        {
+            "status": result.status.value,
+            "message": result.message,
+            "warnings": result.warnings,
+            "result_metadata": result.metadata,
+            "events": [
+                {"t": str(e.event_type), "p": e.payload, "src": e.source}
+                for e in events
+            ],
+            "logs": logs,
+        },
+        default=str,
+        sort_keys=True,
+    )
+    blob = blob.replace(result.command_id, "<CMD>")
+    if reg.stores_dir is not None:
+        blob = blob.replace(str(reg.stores_dir), "<STORES>")
+    for real, token in subs.items():
+        blob = blob.replace(real, token)
+    return _ULID_OR_HEX.sub("<ID>", _ISO_TS.sub("<TS>", blob))
+
+
+class TestRestoreHolderWalkBoundsAndHiding:
+    """#1399 review: the holder walk is bounded, and a hidden holder is
+    ignored by both the warning and rule 3, beside a readable one too."""
+
+    @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
+    def test_the_warning_walk_stops_at_the_bound(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        copies = ["doc-copy-b", "doc-copy-c", "doc-copy-d"]
+        for sid in copies:
+            docs.put(sid, X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", 1)
+        calls = _count_hash_reads(monkeypatch, registry)
+        result, blob = _leak_blob(registry, clearance, ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        # The restored row itself, one other holder, and the probe past it.
+        assert calls[0] <= 3
+        (warning,) = _duplicate_warnings(result)
+        assert "more than 1 other documents hold" in warning
+        assert sum(sid in blob for sid in copies) == (
+            1 if clearance == "restricted" else 0
+        )
+
+    def test_a_named_list_names_at_most_five(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        copies = [f"doc-copy-{i}" for i in range(7)]
+        for sid in copies:
+            docs.put(sid, X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result = _restore_as(registry, "doc-copy-a", "restricted")
+        (warning,) = _duplicate_warnings(result)
+        assert sum(sid in warning for sid in copies) == retention_mod.MAX_NAMED_HOLDERS
+        assert "and 2 more already hold the same text" in warning
+
+    def test_a_bulk_batch_reads_linearly(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fifty archived copies of one text restored in one batch: each item
+        walks at most the bound, so reads grow with the batch, not its square
+        (unbounded, the last item alone walks every earlier copy)."""
+        docs = registry.knowledge.document_store
+        archived = Lifecycle(state="archived").model_dump(mode="json")
+        sids = [f"doc-bp{i:02d}" for i in range(50)]
+        for sid in sids:
+            docs.put(sid, "the same licence boilerplate", {LIFECYCLE_KEY: archived})
+        bound = 5
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", bound)
+        calls = _count_hash_reads(monkeypatch, registry)
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 50 item(s)" in result.message
+        assert calls[0] <= len(sids) * (bound + 2)
+        warnings = _duplicate_warnings(result)
+        # The first item finds only archived copies past the bound and says a
+        # live one may lie beyond it; each later one finds the earlier ones.
+        assert len(warnings) == len(sids)
+        assert "none of the 5 checked is live" in warnings[0]
+        for warning in warnings:
+            assert sum(sid in warning for sid in sids) <= bound + 1
+
+    @pytest.mark.parametrize("bound", [1, 50])
+    def test_rule_three_is_not_bounded(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, bound: int
+    ) -> None:
+        """S1 and 60 other archived copies sit before the one live copy; the
+        successor is still refused, however small the warning's bound."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+        for i in range(60):
+            docs.put(f"doc-arch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+        docs.put("doc-zz-live", X_TEXT, {})
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", bound)
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.REJECTED, result.message
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_successor_text_live"
+        assert "doc-zz-live" in refused["message"]
+        assert not [w for w in result.warnings if "unchecked" in w]
+
+    @pytest.mark.parametrize("n_archived", [49, 60])
+    def test_rule_three_refuses_past_archived_copies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_archived: int
+    ) -> None:
+        """At the real bound: 49 or 60 archived copies, then a readable live
+        one, as main refuses."""
+        reg = _fresh_registry(tmp_path, "a", monkeypatch)
+        _, _, s2 = _finish_past_a_lowered_successor(monkeypatch, reg, stamped=False)
+        _archive_by_cli(monkeypatch, reg, s2)
+        docs = reg.knowledge.document_store
+        for i in range(n_archived):
+            docs.put(f"doc-arch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+        docs.put("doc-zz-live", X_TEXT, {})
+        result = _restore_many(reg, [s2], "restricted")
+        assert result.status is CommandStatus.REJECTED, result.message
+        assert s2 not in _live_x_holders(reg)
+
+    def test_rule_three_refuses_past_hidden_copies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Sixty live copies the caller cannot read, then one it can."""
+        reg = _fresh_registry(tmp_path, "h", monkeypatch)
+        _, _, s2 = _finish_past_a_lowered_successor(monkeypatch, reg, stamped=False)
+        _archive_by_cli(monkeypatch, reg, s2)
+        docs = reg.knowledge.document_store
+        for i in range(60):
+            docs.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+        docs.put("doc-zz-readable", X_TEXT, _confidential_meta())
+        result = _restore_many(reg, [s2], "confidential")
+        assert result.status is CommandStatus.REJECTED, result.message
+        assert s2 not in _live_x_holders(reg)
+
+    @pytest.mark.parametrize("hidden_archived", [False, True])
+    @pytest.mark.parametrize("live_last", [False, True])
+    @pytest.mark.parametrize("pair", [(0, 60), (49, 60), (0, 49)])
+    def test_the_plain_warning_does_not_depend_on_hidden_holders(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        pair: tuple[int, int],
+        live_last: bool,
+        hidden_archived: bool,
+    ) -> None:
+        """k copies the caller cannot read (live or archived) beside one
+        readable live copy: the whole observable output is the same for each
+        k, so the bound counts only readable holders. With ``live_last`` the
+        hidden copies come first and 49 readable archived ones sit between
+        them and the live copy, which is then exactly the 50th readable
+        holder: counting any hidden row would push it past the bound."""
+        hidden = _restricted_meta()
+        if hidden_archived:
+            hidden = {**hidden, LIFECYCLE_KEY: _ARCHIVED}
+        out = []
+        for k in pair:
+            reg = _fresh_registry(tmp_path, f"p{k}", monkeypatch)
+            docs = reg.knowledge.document_store
+            docs.put("doc-copy-a", X_TEXT, {})
+            if not live_last:
+                docs.put("doc-copy-c", X_TEXT, {})
+            for i in range(k):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, hidden)
+            if live_last:
+                for i in range(49):
+                    docs.put(f"doc-rarch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+                docs.put("doc-copy-c", X_TEXT, {})
+            _archive_by_cli(monkeypatch, reg, "doc-copy-a")
+            out.append(_normalized_restore(reg, "confidential", ["doc-copy-a"], {}))
+        assert out[0] == out[1]
+        assert "1 other live document(s) already hold the same text" in out[0]
+
+    @pytest.mark.parametrize("pair", [(0, 60), (49, 60), (0, 49)])
+    def test_rule_three_without_a_readable_copy_does_not_depend_on_hidden_ones(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pair: tuple[int, int]
+    ) -> None:
+        out = []
+        for k in pair:
+            reg = _fresh_registry(tmp_path, f"r{k}", monkeypatch)
+            pid, old, s2 = _finish_past_a_lowered_successor(
+                monkeypatch, reg, stamped=False
+            )
+            _archive_by_cli(monkeypatch, reg, s2)
+            docs = reg.knowledge.document_store
+            for i in range(k):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+            subs = {s2: "<S2>", old: "<OLD>", pid: "<PID>"}
+            out.append(_normalized_restore(reg, "confidential", [s2], subs))
+        assert out[0] == out[1]
+        assert '"status": "success"' in out[0]
+
+    def test_rule_three_refusal_does_not_depend_on_hidden_holders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out = []
+        for k in (0, 60):
+            reg = _fresh_registry(tmp_path, f"q{k}", monkeypatch)
+            pid, old, s2 = _finish_past_a_lowered_successor(
+                monkeypatch, reg, stamped=False
+            )
+            _archive_by_cli(monkeypatch, reg, s2)
+            docs = reg.knowledge.document_store
+            docs.put("doc-a-readable", X_TEXT, _confidential_meta())
+            for i in range(k):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+            subs = {s2: "<S2>", old: "<OLD>", pid: "<PID>"}
+            out.append(_normalized_restore(reg, "confidential", [s2], subs))
+        assert out[0] == out[1]
+        assert '"status": "rejected"' in out[0]
+
+    def test_exactly_the_bound_of_other_holders_is_not_truncated(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The restored row is not one of the N: with the bound at 1 and one
+        other holder, nothing lies past the bound."""
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        monkeypatch.setattr(retention_mod, "MAX_HASH_HOLDERS", 1)
+        result = _restore_as(registry, "doc-copy-a", "confidential")
+        (warning,) = _duplicate_warnings(result)
+        assert "more than 1 other documents" not in warning
+        assert "1 other live document(s) already hold the same text" in warning
+
+    def test_a_list_of_exactly_five_has_no_more_suffix(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        copies = [f"doc-copy-{i}" for i in range(5)]
+        for sid in copies:
+            docs.put(sid, X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result = _restore_as(registry, "doc-copy-a", "restricted")
+        (warning,) = _duplicate_warnings(result)
+        assert all(sid in warning for sid in copies)
+        assert " more already hold" not in warning
+
+    @pytest.mark.parametrize("clearance", ["confidential", "restricted"])
+    def test_a_bound_reached_with_none_live_says_so(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, clearance: str
+    ) -> None:
+        """55 readable archived copies and no live one: the walk stops at the
+        bound with nothing live, and says a live copy past it may exist."""
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        for i in range(55):
+            docs.put(f"doc-rarch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result = _restore_as(registry, "doc-copy-a", clearance)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (warning,) = _duplicate_warnings(result)
+        assert (
+            "more than 50 other documents you can read hold the same text and "
+            "none of the 50 checked is live, so a live copy past them may "
+            "exist unchecked" in warning
+        )
+        assert "doc-rarch-" not in warning
+
+    def test_fewer_archived_holders_than_the_bound_say_nothing(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Exactly 50 archived copies: the walk ends without passing the
+        bound, so there is nothing unchecked to report."""
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        for i in range(50):
+            docs.put(f"doc-rarch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result = _restore_as(registry, "doc-copy-a", "confidential")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _duplicate_warnings(result) == []
+
+    @pytest.mark.parametrize("hidden_archived", [False, True])
+    def test_the_none_live_note_does_not_depend_on_hidden_holders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden_archived: bool
+    ) -> None:
+        hidden = _restricted_meta()
+        if hidden_archived:
+            hidden = {**hidden, LIFECYCLE_KEY: _ARCHIVED}
+        out = []
+        for k in (0, 60):
+            reg = _fresh_registry(tmp_path, f"n{k}", monkeypatch)
+            docs = reg.knowledge.document_store
+            docs.put("doc-copy-a", X_TEXT, {})
+            for i in range(k // 2):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, hidden)
+            for i in range(55):
+                docs.put(f"doc-rarch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+            for i in range(k // 2, k):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, hidden)
+            _archive_by_cli(monkeypatch, reg, "doc-copy-a")
+            out.append(_normalized_restore(reg, "confidential", ["doc-copy-a"], {}))
+        assert out[0] == out[1]
+        assert "none of the 50 checked is live" in out[0]
+
+    def test_a_successor_past_the_bound_gets_no_none_live_note(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rule 3 walked every holder of a successor's text and found none
+        live, so the warning's "may exist unchecked" note would be false."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+        for i in range(55):
+            docs.put(f"doc-rarch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _duplicate_warnings(result) == []
+
+    def test_a_store_error_in_the_warning_does_not_fail_the_restore(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The warning runs after the row is written, so an error inside it
+        must not mark the batch failed with the first item already live and
+        the second never restored (#1399 re-gate, round 3)."""
+        import structlog
+
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, {})
+        docs.put("doc-other", "something else entirely", {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a", "doc-other")
+
+        def boom(*_a: Any, **_k: Any) -> Any:
+            msg = "driver hiccup"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(docs, "get_by_hash", boom)
+        reset_structlog_global_state()
+        with structlog.testing.capture_logs() as logs:
+            result = _restore_many(registry, ["doc-copy-a", "doc-other"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 2 item(s)" in result.message
+        for sid in ("doc-copy-a", "doc-other"):
+            assert not is_archived(docs.get(sid)["metadata"])
+            assert (
+                f"retention.restore: {sid} was restored, but the duplicate-text "
+                "check could not run (RuntimeError)" in "\n".join(result.warnings)
+            )
+        event = "restore_duplicate_text_check_failed"
+        failed = [e for e in logs if e["event"] == event]
+        assert [e["item_id"] for e in failed] == ["doc-copy-a", "doc-other"]
+        assert all(e["error_type"] == "RuntimeError" for e in failed)
+        blob = json.dumps(logs, default=str)
+        assert "driver hiccup" not in blob
+        assert X_TEXT not in blob
+
+    def test_rule_three_fails_closed_on_a_store_error(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rule 3 is a refusal, judged before the write: a store error in its
+        walk leaves the successor archived and the command failed."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+
+        def boom(*_a: Any, **_k: Any) -> Any:
+            msg = "driver hiccup"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(docs, "get_by_hash", boom)
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.FAILED, result.message
+        assert is_archived(docs.get(s2)["metadata"])
+
+    def test_the_warning_counts_only_the_readable_of_two_holders(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        docs = registry.knowledge.document_store
+        docs.put("doc-hidden", X_TEXT, _restricted_meta())
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, _confidential_meta())
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result, blob = _leak_blob(registry, "confidential", ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (warning,) = _duplicate_warnings(result)
+        assert "1 other live document(s) already hold the same text" in warning
+        assert "doc-hidden" not in blob
+
+    def test_rule_three_counts_only_the_readable_of_two_holders(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+        docs.put("doc-hidden", X_TEXT, _restricted_meta())
+        docs.put("doc-s3", X_TEXT, _confidential_meta())
+        result, blob = _leak_blob(registry, "confidential", [s2])
+        assert result.status is CommandStatus.REJECTED
+        (refused,) = _restore_refusals(registry)
+        assert refused["code"] == "retention_restore_successor_text_live"
+        assert (
+            "1 other live document(s) already hold the same text"
+            in (refused["message"])
+        )
+        assert "doc-hidden" not in blob
+
+    @pytest.mark.parametrize("node_hidden", [True, False])
+    def test_a_promoted_precedent_holder_follows_its_node(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        node_hidden: bool,
+    ) -> None:
+        """The row's own label is readable; its graph node decides (the
+        restore's own _row_hidden), so a hidden node hides the holder."""
+        node_meta = (
+            {"data_classification": {"sensitivity": "restricted"}}
+            if node_hidden
+            else {}
+        )
+        pid = _precedent_holder(registry, node_meta=node_meta)
+        registry.knowledge.document_store.put("doc-copy-a", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        result, blob = _leak_blob(registry, "confidential", ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        if node_hidden:
+            assert _duplicate_warnings(result) == []
+            assert pid not in blob
+        else:
+            (warning,) = _duplicate_warnings(result)
+            assert "1 other live document(s) already hold the same text" in warning
