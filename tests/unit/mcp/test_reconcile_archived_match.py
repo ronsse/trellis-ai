@@ -240,6 +240,88 @@ class TestSupersededMatchIsLive:
         assert _indexed(temp_registry, old)
 
 
+def _supersede(store: Any, old: str) -> None:
+    store.put("doc-successor", "an invented, unrelated successor note")
+    assert (
+        mark_document_superseded(
+            store, old_doc_id=old, new_doc_id="doc-successor", vector_store=None
+        )
+        is None
+    )
+    row = store.get(old)
+    assert row is not None
+    assert lifecycle_state_of(row["metadata"]) == "superseded"
+
+
+#: Against ``_NEAR`` this ranks above ``_TEXT``; neither is byte-identical to it.
+_NEAR_SUPERSEDED = _NEAR.replace("rota", "rota.")
+
+
+class TestReconcileGatherSkipsNonCurrent:
+    """The judge is shown the best ``current`` match (#1402 item 2).
+
+    Phase C downgrades any verdict against a non-``current`` candidate to an
+    ADD, so judging a superseded top match spent the call and left a live
+    lower-ranked match unjudged. The gather skips it without evicting it.
+    """
+
+    def _seed(self, reg: StoreRegistry) -> None:
+        store = reg.knowledge.document_store
+        index = _index(reg)
+        store.put("doc-sup", _NEAR_SUPERSEDED)
+        index.add("doc-sup", _NEAR_SUPERSEDED)
+        _supersede(store, "doc-sup")
+        store.put("doc-cur", _TEXT)
+        index.add("doc-cur", _TEXT)
+        assert [d for d, _ in index.query(_NEAR)][:2] == ["doc-sup", "doc-cur"]
+
+    def test_the_judge_gets_the_lower_ranked_current_match(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        self._seed(temp_registry)
+
+        reply = save_memory(_NEAR)
+
+        assert reply.startswith("Memory saved:"), reply
+        assert [c.doc_id for c in judge.candidates] == ["doc-cur"]
+        assert judge.candidates[0].content == _TEXT
+        # Skipped, not evicted: stage 2 still needs to see it.
+        assert _indexed(temp_registry, "doc-sup")
+
+    def test_a_superseded_only_match_is_stored_without_a_judge_call(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        store = temp_registry.knowledge.document_store
+        old = _doc_id(save_memory(_TEXT))
+        judge.candidates.clear()
+        _supersede(store, old)
+
+        reply = save_memory(_NEAR)
+
+        assert judge.candidates == []
+        assert reply.startswith("Memory saved:"), reply
+        assert _doc_id(reply) != old
+        assert _indexed(temp_registry, old)
+
+    def test_stage_two_still_dedups_against_the_skipped_superseded_row(
+        self,
+        temp_registry: StoreRegistry,
+        judge: _JudgeSpy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """After the reconcile tier skips it, the deterministic tier still sees it."""
+        self._seed(temp_registry)
+        save_memory(_NEAR)
+        assert [c.doc_id for c in judge.candidates] == ["doc-cur"]
+        monkeypatch.delenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE")
+        query = _NEAR_SUPERSEDED.replace("storage rota", "storage  rota")
+
+        reply = save_memory(query)
+
+        assert reply.startswith("Fuzzy duplicate"), reply
+        assert _doc_id(reply) == "doc-sup"
+
+
 class _ListingStore:
     """A document listing in a fixed, tie-free ``created_at DESC`` order."""
 

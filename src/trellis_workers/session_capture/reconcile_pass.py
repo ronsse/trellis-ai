@@ -73,6 +73,7 @@ from trellis.mcp.reconcile import (
     marker_for_fallback,
     reconcile_timeout_seconds,
 )
+from trellis.retrieve.lifecycle import is_archived
 from trellis.schemas.classification import lifecycle_state_of
 
 if TYPE_CHECKING:
@@ -102,7 +103,14 @@ def _load_existing(
 ) -> tuple[dict[str, str], set[str]]:
     """Return ``({doc_id: content}, withheld)`` for stored captures under *id_prefix*.
 
-    A doc id in *hidden_doc_ids* is left out; see :func:`adjudicate`.
+    A doc id in *hidden_doc_ids* is left out; see :func:`adjudicate`. So is
+    an archived capture (:func:`is_archived`, the predicate the write tiers'
+    MinHash walk and the collect seam use, #1395 and #1400): it is not
+    served, so a NOOP verdict against it would drop a candidate whose only
+    near-duplicate nobody can retrieve (#1402). A deleted capture is not
+    listed at all. The exact-duplicate check in :func:`adjudicate` does not
+    read this snapshot and still sees archived rows, because a capture's id
+    is derived from its text and re-putting it would un-archive the row.
     ``withheld`` is the subset of the returned ids that *egress* refuses to
     send to the judge (:mod:`trellis.llm.egress`): they are still loaded, so
     a near-duplicate of one is recognised as a match, but the judge is never
@@ -125,6 +133,7 @@ def _load_existing(
                 doc_id.startswith(id_prefix)
                 and not is_chunk_doc_id(doc_id)
                 and doc_id not in hidden_doc_ids
+                and not is_archived(doc.get("metadata"))
             ):
                 existing[doc_id] = doc.get("content", "")
                 if not gate.permits(doc_id, doc.get("metadata")):
