@@ -18,7 +18,8 @@ permissions:
 jobs:
   cold-install:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
