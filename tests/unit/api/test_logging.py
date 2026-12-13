@@ -11,6 +11,7 @@ from collections.abc import Iterator
 import pytest
 import structlog
 
+from tests.stdlib_logging_isolation import preserved_stdlib_logging
 from trellis_api.logging import _UVICORN_LOGGERS, configure_logging
 
 
@@ -22,28 +23,11 @@ def _reset_logging() -> Iterator[None]:
     prior test's ``configure_logging`` call would leak into the next
     one — deterministic-failure-mode for assertions on handler lists.
     """
-    saved_root_handlers = list(logging.getLogger().handlers)
-    saved_root_level = logging.getLogger().level
-    saved_uvicorn = {
-        name: (
-            list(logging.getLogger(name).handlers),
-            logging.getLogger(name).propagate,
-            logging.getLogger(name).level,
-        )
-        for name in _UVICORN_LOGGERS
-    }
-    try:
-        yield
-    finally:
-        root = logging.getLogger()
-        root.handlers = saved_root_handlers
-        root.setLevel(saved_root_level)
-        for name, (handlers, propagate, level) in saved_uvicorn.items():
-            lg = logging.getLogger(name)
-            lg.handlers = handlers
-            lg.propagate = propagate
-            lg.setLevel(level)
-        structlog.reset_defaults()
+    with preserved_stdlib_logging():
+        try:
+            yield
+        finally:
+            structlog.reset_defaults()
 
 
 def _capture(monkeypatch: pytest.MonkeyPatch, fmt: str = "json") -> io.StringIO:
@@ -312,3 +296,22 @@ class TestStreamIsResolvedAtWriteTime:
             emit("on_stderr")
 
         assert _events(stream) == ["on_stderr"]
+
+
+def test_configure_logging_removes_the_asyncio_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``trellis serve`` runs uvicorn inside the CLI process (#1394).
+
+    The CLI's root group filters the ``asyncio`` logger for the loops its
+    commands own. uvicorn owns this one, and the filter's empty ``exc_info``
+    would reach the root ``ProcessorFormatter`` in place of the traceback.
+    """
+    from trellis.logging import StoreDriverTextFilter, install_asyncio_withholding
+
+    asyncio_logger = logging.getLogger("asyncio")
+    monkeypatch.setattr(asyncio_logger, "filters", list(asyncio_logger.filters))
+    install_asyncio_withholding()
+    assert any(isinstance(f, StoreDriverTextFilter) for f in asyncio_logger.filters)
+    configure_logging()
+    assert not any(isinstance(f, StoreDriverTextFilter) for f in asyncio_logger.filters)

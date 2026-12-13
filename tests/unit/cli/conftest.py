@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+
 import pytest
 import structlog
 
+from tests.stdlib_logging_isolation import preserved_stdlib_logging
 from tests.structlog_isolation import clear_cached_logger_proxies
 from trellis.logging import configure_stderr_logging
 from trellis_cli.stores import _reset_registry
@@ -14,6 +18,32 @@ from trellis_cli.stores import _reset_registry
 def _reset_cli_registry() -> None:
     """Reset the cached StoreRegistry between tests to avoid stale connections."""
     _reset_registry()
+
+
+@pytest.fixture(autouse=True)
+def _restore_asyncio_logger_filters() -> Iterator[None]:
+    """Put the ``asyncio`` logger's filters back after each CLI test.
+
+    ``_BoundaryGroup.invoke`` installs the withholding filter on that logger
+    on every in-process ``CliRunner.invoke`` and nothing removes it, so
+    without this it would reach tests in other files.
+    """
+    asyncio_logger = logging.getLogger("asyncio")
+    saved = list(asyncio_logger.filters)
+    yield
+    asyncio_logger.filters[:] = saved
+
+
+@pytest.fixture(autouse=True)
+def _restore_stdlib_logging() -> Iterator[None]:
+    """Put the root and uvicorn loggers back after each CLI test.
+
+    ``trellis serve`` calls ``trellis_api.logging.configure_logging``, which
+    sets the root level from this suite's ``TRELLIS_LOG_LEVEL=CRITICAL``;
+    left in place, it drops every ERROR record in later files.
+    """
+    with preserved_stdlib_logging():
+        yield
 
 
 @pytest.fixture(autouse=True)

@@ -61,7 +61,12 @@ from trellis.core.error_sanitize import (
     sanitized_error_payload,
 )
 from trellis.errors import TrellisError
-from trellis.logging import configure_stderr_logging, write_withheld_crash
+from trellis.logging import (
+    configure_stderr_logging,
+    install_asyncio_withholding,
+    install_crash_withholding,
+    write_withheld_crash_or_marker,
+)
 from trellis.retrieve.pack_builder import PackAssemblyError
 from trellis_cli.admin import admin_app
 from trellis_cli.analyze import analyze_app
@@ -357,10 +362,24 @@ class _BoundaryGroup(TyperGroup):
     ``sys.excepthook`` on every call, so no hook installed before ``app()``
     survives. The withheld plain traceback is written to stderr instead and
     the command exits ``1``, the code an uncaught exception exits with. Any
-    other crash propagates unchanged to typer's rendering.
+    other crash propagates unchanged to typer's rendering. If writing the
+    withheld traceback itself raises, a fixed marker line is written in its
+    place and the exit is still ``1`` (#1398).
+
+    The crash hooks are installed here too (#1394), after
+    ``Typer.__call__`` has installed typer's ``sys.excepthook``, so the
+    withholding hook wraps typer's. A ``BaseExceptionGroup`` is not an
+    ``Exception`` and passes this ``except`` untouched, as a bare
+    ``KeyboardInterrupt`` or ``SystemExit`` does; Python then prints it
+    through that hook, withheld, and exits with the code it always did.
+    Thread crashes and unraisable exceptions in a command get the other two
+    hooks, and asyncio's unretrieved-task record the logger filter, since the
+    CLI's commands own their event loops (``asyncio.run``).
     """
 
     def invoke(self, ctx: Any) -> Any:
+        install_crash_withholding()
+        install_asyncio_withholding()
         try:
             return self._invoke_typed(ctx)
         except (typer.Exit, typer.Abort, TyperException):
@@ -368,7 +387,7 @@ class _BoundaryGroup(TyperGroup):
             # ``except StoreDriverError`` carries that error as context.
             raise
         except Exception as exc:
-            if not write_withheld_crash(exc):
+            if not write_withheld_crash_or_marker(exc):
                 raise
             raise typer.Exit(code=1) from None
 
