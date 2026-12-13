@@ -34,9 +34,9 @@ JSON the store keeps, so a value that round-trips to the same JSON is equal.
 redacted, so each list names at most :data:`MAX_NAMED_KEYS` keys (the first
 in sorted order), with ``metadata_keys_<list>_truncated`` counting the rest,
 and a name longer than :data:`MAX_KEY_CHARS` characters is recorded as
-``sha256:<hex digest>``, never a prefix. Core holds no secret scan (the one
-``propose_correction`` uses lives in ``trellis_workers``), so a short name is
-recorded as written.
+``sha256:<hex digest>``, never a prefix. A short name is recorded as
+written: the secret scan (:mod:`trellis.core.secret_scan`, in core since
+#1318) is not applied to key names.
 
 **Redaction tombstones.** A write over a tombstone is guarded elsewhere
 (:func:`~trellis.core.document_write.put_document`); this module only says
