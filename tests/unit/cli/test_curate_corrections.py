@@ -19,6 +19,11 @@ import trellis.mutate.handlers.retention_handlers as retention_mod
 import trellis_cli.curate_corrections as corrections_mod
 from tests.cli_output import plain
 from tests.integration._live_server import repo_src_pythonpath
+from trellis.classify.ingest import (
+    CLASSIFY_ON_INGEST_FLAG,
+    classify_for_ingest,
+    get_ingest_classifier,
+)
 from trellis.core.hashing import content_hash
 from trellis.errors import (
     PolicyViolationError,
@@ -47,6 +52,7 @@ from trellis.schemas.classification import (
 )
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
+from trellis_cli.curate_corrections import CORRECTION_EVIDENCE_URI_KEY
 from trellis_cli.exit_codes import (
     EXIT_IDEMPOTENCY,
     EXIT_INTERNAL,
@@ -77,7 +83,9 @@ def registry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> StoreRegistry:
     return reg
 
 
-def _propose(reg: StoreRegistry, text: str = X_TEXT) -> str:
+def _propose(
+    reg: StoreRegistry, text: str = X_TEXT, *, evidence_uri: str | None = None
+) -> str:
     pid = proposal_id_for(TARGET, content_hash(text))
     payload = proposal_payload(
         proposal_id=pid,
@@ -87,7 +95,7 @@ def _propose(reg: StoreRegistry, text: str = X_TEXT) -> str:
         reason="rig replaced",
         proposed_by="local",
         pack_id=None,
-        evidence_uri=None,
+        evidence_uri=evidence_uri,
     )
     result = build_correction_executor(reg, clearance="restricted").execute(
         Command(
@@ -797,7 +805,7 @@ class TestOwnershipComesFromTheEventLog:
         elif change == "target_text":
             docs.put(TARGET, X_TEXT, target["metadata"])
         else:
-            import trellis_workers.session_capture.secret_scan as scan_mod
+            import trellis.core.secret_scan as scan_mod
 
             monkeypatch.setattr(
                 scan_mod,
@@ -840,7 +848,7 @@ class TestOwnershipComesFromTheEventLog:
         Restoring the successor and re-running would only meet the check, with
         the successor served again meanwhile.
         """
-        import trellis_workers.session_capture.secret_scan as scan_mod
+        import trellis.core.secret_scan as scan_mod
 
         pid = _lose_the_verdict(monkeypatch, registry)
         docs = registry.knowledge.document_store
@@ -2205,11 +2213,33 @@ class TestTheLockIsHeldOnlyForTheRun:
         assert _lock_is_free(corrections_mod._lock_path(registry, pid))
 
 
-class TestTheSuccessorKeepsTheTargetsShape:
-    """Title, uri, domain and content tags carry over; the label rule is unchanged."""
+#: A corrected text the deterministic classifiers tag ``content_type: code``.
+CODE_TEXT = "```python\ndef settle_window_ms():\n    return 25\n```"
 
-    def _apply(self, registry: StoreRegistry) -> dict[str, Any]:
-        pid = _propose(registry)
+#: A target's tag set, as a classifier long ago judged its old text.
+_OLD_TAGS: dict[str, Any] = {
+    "domain": ["lab"],
+    "content_type": "procedure",
+    "scope": "project",
+    "signal_quality": "noise",
+    "classified_by": ["old_classifier"],
+    "classified_at": "2026-01-02T03:04:05+00:00",
+    "classified_mode": "enrichment",
+    "importance_scored_at": "2026-01-02T03:04:05+00:00",
+}
+
+
+class TestTheSuccessorKeepsTheTargetsShape:
+    """Title, uri and domain carry over; other tags come from the new text."""
+
+    def _apply(
+        self,
+        registry: StoreRegistry,
+        text: str = X_TEXT,
+        *,
+        evidence_uri: str | None = None,
+    ) -> dict[str, Any]:
+        pid = _propose(registry, text, evidence_uri=evidence_uri)
         result = _run("apply", pid, "--format", "json")
         assert result.exit_code == EXIT_OK, result.output
         successor = registry.knowledge.document_store.get(
@@ -2217,9 +2247,7 @@ class TestTheSuccessorKeepsTheTargetsShape:
         )
         return dict(successor["metadata"])
 
-    def test_title_uri_domain_and_tags_carry_over(
-        self, registry: StoreRegistry
-    ) -> None:
+    def _old_target(self, registry: StoreRegistry) -> None:
         registry.knowledge.document_store.put(
             TARGET,
             T_TEXT,
@@ -2227,24 +2255,64 @@ class TestTheSuccessorKeepsTheTargetsShape:
                 "title": "Calibration",
                 "uri": "https://example.invalid/rig/calibration",
                 "domain": "lab",
-                "content_tags": {
-                    "domain": ["lab"],
-                    "content_type": "procedure",
-                    "scope": "project",
-                    "signal_quality": "noise",
-                },
+                "content_tags": dict(_OLD_TAGS),
+                "auto_importance": 0.9,
             },
         )
-        meta = self._apply(registry)
+
+    def test_tags_are_derived_from_the_corrected_text(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With classify-on-write on, the successor is tagged like a new memory."""
+        monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
+        self._old_target(registry)
+        meta = self._apply(registry, CODE_TEXT)
         assert meta["title"] == "Calibration"
         assert meta["uri"] == "https://example.invalid/rig/calibration"
         assert meta["domain"] == "lab"
         tags = meta["content_tags"]
+        # The facets a new save_memory of this text gets, from the same call.
+        fresh = classify_for_ingest(
+            get_ingest_classifier(), CODE_TEXT, title="Calibration"
+        )["content_tags"]
+        volatile = {"domain", "classified_at", "importance_scored_at"}
+        assert {k: v for k, v in tags.items() if k not in volatile} == {
+            k: v for k, v in fresh.items() if k not in volatile
+        }
+        assert tags["content_type"] == "code"
+        assert tags["scope"] is None
+        # The domain names the project, so it is the target's.
         assert tags["domain"] == ["lab"]
-        assert tags["content_type"] == "procedure"
-        assert tags["scope"] == "project"
-        # A verdict on the old text does not hide its correction.
-        assert tags.get("signal_quality", "standard") != "noise"
+        # No stamp of the old classification survives.
+        assert tags["classified_by"] != _OLD_TAGS["classified_by"]
+        assert tags["classified_mode"] == "ingestion"
+        for stamp in ("classified_at", "importance_scored_at"):
+            assert tags[stamp] is not None
+            assert tags[stamp] != _OLD_TAGS[stamp]
+        assert meta["auto_importance"] != 0.9
+
+    def test_with_classify_on_write_off_only_the_domain_carries(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Off, a new memory gets no tags, so the successor gets only the domain."""
+        monkeypatch.delenv(CLASSIFY_ON_INGEST_FLAG, raising=False)
+        self._old_target(registry)
+        meta = self._apply(registry, CODE_TEXT)
+        assert meta["domain"] == "lab"
+        assert meta["content_tags"] == {"domain": ["lab"]}
+        assert "auto_importance" not in meta
+
+    def test_a_target_without_a_tag_domain_gets_none(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
+        tags = {k: v for k, v in _OLD_TAGS.items() if k != "domain"}
+        registry.knowledge.document_store.put(
+            TARGET, T_TEXT, {"title": "Calibration", "content_tags": tags}
+        )
+        meta = self._apply(registry, CODE_TEXT)
+        assert meta["content_tags"]["domain"] == []
+        assert meta["content_tags"]["content_type"] == "code"
 
     def test_the_label_still_comes_only_from_the_target(
         self, registry: StoreRegistry
@@ -2269,36 +2337,55 @@ class TestTheSuccessorKeepsTheTargetsShape:
         assert "title" not in meta
         assert "uri" not in meta
         assert "domain" not in meta
+        assert "content_tags" not in meta
 
-    def test_importance_scored_at_is_left_off_while_the_rest_carries(
+    def test_an_evidence_uri_is_recorded_beside_the_targets_uri(
         self, registry: StoreRegistry
     ) -> None:
-        registry.knowledge.document_store.put(
-            TARGET,
-            T_TEXT,
-            {
-                "title": "Calibration",
-                "uri": "https://example.invalid/rig/calibration",
-                "domain": "lab",
-                "content_tags": {
-                    "domain": ["lab"],
-                    "content_type": "procedure",
-                    "importance": 0.9,
-                    "importance_scored_at": "2026-01-02T03:04:05+00:00",
-                },
-            },
+        self._old_target(registry)
+        meta = self._apply(
+            registry, evidence_uri="https://example.invalid/rig/replacement-log"
         )
-        meta = self._apply(registry)
-        assert meta["title"] == "Calibration"
+        assert meta[CORRECTION_EVIDENCE_URI_KEY] == (
+            "https://example.invalid/rig/replacement-log"
+        )
+        # The uri still cites the source the target came from.
         assert meta["uri"] == "https://example.invalid/rig/calibration"
-        assert meta["domain"] == "lab"
-        tags = meta["content_tags"]
-        assert tags["domain"] == ["lab"]
-        assert tags["content_type"] == "procedure"
-        # The stamp dates a score of the old text; the successor's own
-        # scoring sets it, never the target's.
-        assert "importance_scored_at" not in tags
-        assert "importance_scored_at" not in meta
+
+    def test_without_an_evidence_uri_the_key_is_absent(
+        self, registry: StoreRegistry
+    ) -> None:
+        self._old_target(registry)
+        meta = self._apply(registry)
+        assert CORRECTION_EVIDENCE_URI_KEY not in meta
+
+
+class TestTheSecretScanRefusesApply:
+    """The core scan, unpatched, still refuses an apply (#1318 moved it)."""
+
+    def test_a_secret_in_the_corrected_text_is_refused(
+        self, registry: StoreRegistry
+    ) -> None:
+        # Built from parts so no credential-shaped literal sits in the source.
+        secret = "api" + "_key=" + "Zq7r" + "T2mX" + "9vL4" + "pW8n"
+        pid = _propose(registry, f"{X_TEXT} {secret}")
+        text, js = _both("apply", pid)
+        assert text.exit_code == js.exit_code == EXIT_VALIDATION
+        body = json.loads(js.output)
+        assert body["status"] == "error"
+        assert body["refusal"] == "secret_detected"
+        # Only the class name is reported, never the matched text.
+        assert secret not in js.output
+        assert secret not in text.output
+        assert "key_value_secret" in body["message"]
+        assert _applied_events(registry) == []
+        assert _status(pid) == "pending"
+        assert (
+            registry.knowledge.document_store.get_by_hash(
+                content_hash(f"{X_TEXT} {secret}")
+            )
+            is None
+        )
 
 
 def _confidential() -> dict[str, Any]:
