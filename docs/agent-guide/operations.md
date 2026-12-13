@@ -1143,6 +1143,18 @@ A document evicted from the index stays out of it if it is later restored,
 until the server restarts (and is re-seeded), exactly like any row this process
 did not write.
 
+With `TRELLIS_ENABLE_RECONCILE_ON_WRITE` on, the reconcile tier walks the same
+candidates but hands the judge only a `current` one (#1402). A superseded or
+deprecated row is passed over and left in the index, so stage 2 still dedups
+against it; the judge sees the best `current` match below it, and with none
+the save is stored as a plain ADD. A verdict against a non-`current` row was
+always downgraded to an ADD, so judging one spent the call for nothing. The
+session-capture reconcile pass (`trellis-session-capture`) leaves archived
+captures out of the stored captures it compares against, so a NOOP verdict can
+no longer drop a capture whose only near-duplicate is archived. Its
+exact-duplicate check still sees archived rows: a capture's id is derived from
+its text, and re-putting it would un-archive the row.
+
 Restoring an archived document beside a live holder of the same text is not
 refused, unless the document is a correction successor (see
 [Restore re-stamps](#restore-re-stamps)), but the result carries a warning.

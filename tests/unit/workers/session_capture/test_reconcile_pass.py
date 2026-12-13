@@ -570,3 +570,125 @@ class TestAdjudicateEgress:
         assert len(client.calls) == 1
         assert report.candidates_skipped_egress_withheld == 0
         assert candidate.supersedes_doc_id == seed_id
+
+
+# ---------------------------------------------------------------------------
+# Archived captures are never judged against (#1402)
+# ---------------------------------------------------------------------------
+
+_NOOP = '{"decision": "noop", "confidence": 0.9}'
+_PREFIX = "capture:claude-code:"
+# Invented near-duplicates. Against _NEW, _ARCHIVED_TEXT ranks first and
+# _LIVE_TEXT second; none is byte-identical to another, so the exact-hash
+# branch never answers for them.
+_LIVE_TEXT = (
+    "invented runbook note: the staging object bucket rotates its access "
+    "keys every ninety days and the rotation job pages the storage rota"
+)
+_NEW = _LIVE_TEXT.replace("ninety days", "ninety-one days")
+_ARCHIVED_TEXT = _NEW.replace("rota", "rota.")
+_ARCHIVED_META = {"lifecycle": {"state": "archived"}}
+
+
+class _JudgeSpy:
+    """Stands in for ``judge_reconcile``; records each candidate it is shown."""
+
+    def __init__(self, decision: str) -> None:
+        self.decision = decision
+        self.candidate_ids: list[str] = []
+
+    def __call__(self, _client: Any, *, candidate: Any, **_kw: Any) -> Any:
+        from trellis.mcp.reconcile import ReconcileDecision, ReconcileOutcome
+
+        self.candidate_ids.append(candidate.doc_id)
+        return ReconcileOutcome(
+            decision=ReconcileDecision(self.decision),
+            confidence=0.9,
+            model_id="invented-judge",
+        )
+
+
+def _adjudicate_one(
+    registry: Any, client: Any, content: str = _NEW
+) -> tuple[CaptureReport, CandidateMemory, list[CandidateMemory]]:
+    candidate = _candidate(f"{_PREFIX}feedfacefeedface", content=content)
+    report = CaptureReport(transcripts_root="/nowhere")
+    survivors = reconcile_pass.adjudicate(
+        registry,
+        [candidate],
+        client=client,
+        id_prefix=_PREFIX,
+        report=report,
+        dry_run=False,
+    )
+    return report, candidate, survivors
+
+
+class TestArchivedCapturesAreNotJudged:
+    def test_a_noop_verdict_cannot_drop_a_capture_for_an_archived_match(
+        self, tmp_path: Path
+    ) -> None:
+        """The issue's shape: the only near-duplicate is archived."""
+        registry = _registry(tmp_path)
+        docs = registry.knowledge.document_store
+        docs.put(f"{_PREFIX}0000000000000a01", _ARCHIVED_TEXT, _ARCHIVED_META)
+        client = FakeLLMClient([_NOOP])
+
+        report, candidate, survivors = _adjudicate_one(registry, client)
+
+        assert client.calls == []
+        assert survivors == [candidate]
+        assert candidate.reconciliation == "add"
+        assert report.candidates_reconciled_noop == 0
+
+    @pytest.mark.parametrize("decision", ["noop", "supersede", "update", "add"])
+    def test_no_verdict_names_an_archived_capture(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        decision: str,
+    ) -> None:
+        """The judge sees the live match behind an archived one, never it."""
+        registry = _registry(tmp_path)
+        docs = registry.knowledge.document_store
+        archived_id = f"{_PREFIX}0000000000000a01"
+        live_id = f"{_PREFIX}0000000000000b02"
+        docs.put(archived_id, _ARCHIVED_TEXT, _ARCHIVED_META)
+        docs.put(live_id, _LIVE_TEXT)
+        spy = _JudgeSpy(decision)
+        monkeypatch.setattr(reconcile_pass, "judge_reconcile", spy)
+
+        _report, candidate, survivors = _adjudicate_one(registry, object())
+
+        assert spy.candidate_ids == [live_id]
+        assert archived_id not in (
+            candidate.supersedes_doc_id,
+            candidate.updates_doc_id,
+        )
+        assert survivors == ([] if decision == "noop" else [candidate])
+
+    def test_a_deleted_capture_is_not_judged(self, tmp_path: Path) -> None:
+        """A regression pin: a deleted row is not listed, so never loaded."""
+        registry = _registry(tmp_path)
+        docs = registry.knowledge.document_store
+        gone = f"{_PREFIX}0000000000000c03"
+        docs.put(gone, _LIVE_TEXT)
+        assert docs.delete(gone)
+        client = FakeLLMClient([_NOOP])
+
+        _report, candidate, survivors = _adjudicate_one(registry, client)
+
+        assert client.calls == []
+        assert survivors == [candidate]
+
+    def test_a_live_near_duplicate_is_still_judged(self, tmp_path: Path) -> None:
+        registry = _registry(tmp_path)
+        docs = registry.knowledge.document_store
+        docs.put(f"{_PREFIX}0000000000000b02", _LIVE_TEXT)
+        client = FakeLLMClient([_NOOP])
+
+        report, _candidate, survivors = _adjudicate_one(registry, client)
+
+        assert len(client.calls) == 1
+        assert survivors == []
+        assert report.candidates_reconciled_noop == 1

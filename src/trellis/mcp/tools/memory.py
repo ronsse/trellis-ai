@@ -541,6 +541,7 @@ def _live_fuzzy_candidate(
     content: str,
     *,
     exclude_ids: set[str] | None,
+    current_only: bool = False,
 ) -> tuple[str, float, dict[str, Any]] | None:
     """The best live MinHash near-match with the row it was read from.
 
@@ -559,18 +560,28 @@ def _live_fuzzy_candidate(
     Both write tiers take their candidate from here (#1396): the reconcile
     tier used to read only the top match, so an archived one reached the
     label check and the judge, and a live lower-ranked one was never judged.
+
+    ``current_only`` is the reconcile tier's: it also passes over a live row
+    whose lifecycle is not ``current`` (superseded, deprecated), the state
+    :func:`_candidate_is_stale` downgrades every verdict against, so the judge
+    is shown the best ``current`` match instead of one whose verdict cannot
+    apply (#1402). Such a row is skipped, never evicted: stage 2 still
+    dedups against it.
     """
     document_store = registry.knowledge.document_store
     for match_id, similarity in minhash_index.query(content, exclude_ids=exclude_ids):
         doc = document_store.get(match_id)
-        if doc is not None and not is_archived(doc.get("metadata")):
-            return match_id, similarity, doc
-        minhash_index.remove(match_id)
-        logger.debug(
-            "save_memory_fuzzy_match_not_live",
-            match_id=match_id,
-            reason="missing" if doc is None else "archived",
-        )
+        if doc is None or is_archived(doc.get("metadata")):
+            minhash_index.remove(match_id)
+            logger.debug(
+                "save_memory_fuzzy_match_not_live",
+                match_id=match_id,
+                reason="missing" if doc is None else "archived",
+            )
+            continue
+        if current_only and lifecycle_state_of(doc.get("metadata")) != "current":
+            continue
+        return match_id, similarity, doc
     return None
 
 
@@ -697,15 +708,16 @@ def _gather_reconcile_candidate(
     Runs under ``_save_memory_lock`` — the same near-dup scan the deterministic
     tier does (:func:`_live_fuzzy_candidate`: archived and missing rows are
     skipped and evicted, #1396), but it hands the match to the model instead
-    of auto-dropping it. A store error on the candidate read fails the save
-    with the internal error stage 2 raises.
+    of auto-dropping it. Only a ``current`` row is handed over: a superseded
+    or deprecated one is skipped, not evicted (#1402). A store error on the
+    candidate read fails the save with the internal error stage 2 raises.
     """
     minhash_index = _get_minhash_index(registry)
     if minhash_index is None:
         return None
     try:
         match = _live_fuzzy_candidate(
-            registry, minhash_index, content, exclude_ids=None
+            registry, minhash_index, content, exclude_ids=None, current_only=True
         )
     except Exception as exc:
         logger.exception("save_memory_minhash_failed")
