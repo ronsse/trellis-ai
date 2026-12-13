@@ -18,6 +18,9 @@ jobs:
       (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
     runs-on: ubuntu-latest
+    # No successful run to measure; an agent session can run long, so this is
+    # a generous cap rather than a p95 multiple (#1407).
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: read
