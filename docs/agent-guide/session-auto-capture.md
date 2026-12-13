@@ -376,7 +376,10 @@ are stored and the watermark is not advanced. Confirm `candidates_blocked_scan`
 > it is previewing — but the stale-mark is applied only after the live write
 > seam has run, so the two documents a supersession is a claim about both
 > exist before it is made. `supersessions_failed` counts any that could not
-> be applied.
+> be applied. `supersessions_refused` counts any declined because the target
+> was no longer current by then: already superseded by another capture
+> (usually an earlier claim in the same sweep, which holds it), archived or
+> deprecated. A refused claim is withdrawn under `stale_recheck`.
 
 ## Nightly sweep — systemd user timer
 

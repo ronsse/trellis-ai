@@ -2707,6 +2707,34 @@ class TestWorkerCaptureSessions:
         assert "3 supersede" in rendered
         assert "1 supersession(s) could not be applied" in rendered
 
+    def test_refused_supersessions_are_reported_apart_from_failures(
+        self, temp_stores: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refusal is an ordinary outcome (#1411): its own line, not the red one."""
+        monkeypatch.setattr(
+            capture_sweep,
+            "run_sweep",
+            MagicMock(
+                return_value=self._report(
+                    reconcile_enabled=True,
+                    candidates_reconciled_supersede=3,
+                    supersessions_refused=2,
+                )
+            ),
+        )
+
+        result = runner.invoke(worker_app, ["capture-sessions"])
+        as_json = runner.invoke(worker_app, ["capture-sessions", "--format", "json"])
+
+        assert result.exit_code == 0, result.output
+        rendered = plain(result.output)
+        assert "2 supersession(s) refused" in rendered
+        assert "could not be applied" not in rendered
+        assert as_json.exit_code == 0, as_json.output
+        payload = json.loads(as_json.stdout.strip().splitlines()[0])
+        assert payload["supersessions_refused"] == 2
+        assert payload["supersessions_failed"] == 0
+
     def test_reconcile_tally_is_hidden_when_the_flag_is_off(
         self, temp_stores: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:

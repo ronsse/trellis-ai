@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from trellis.retrieve.lifecycle import declared_successor
 from trellis.stores.base.event_log import EventType
 from trellis_workers.session_capture import reconcile_pass
 from trellis_workers.session_capture.capture import run_capture
@@ -767,7 +768,8 @@ class TestApplySupersessionsNeverRepoints:
             )
 
         assert docs.get("old-doc") == before
-        assert report.supersessions_failed == 1
+        assert report.supersessions_refused == 1
+        assert report.supersessions_failed == 0
         assert report.warnings == [
             {
                 "kind": "supersede_target_already_superseded",
@@ -814,9 +816,156 @@ class TestApplySupersessionsNeverRepoints:
         )
 
         assert report.supersessions_failed == 0
+        assert report.supersessions_refused == 0
         assert report.warnings == []
         assert puts == []
         assert docs.get("new-doc")["metadata"] == {"supersedes_doc_id": "old-doc"}
+
+    @pytest.mark.parametrize(
+        ("lifecycle", "state"),
+        [
+            ({"state": "archived"}, "archived"),
+            ({"state": "deprecated"}, "deprecated"),
+            ({"state": "superseded"}, "superseded"),  # no readable successor
+        ],
+    )
+    def test_a_target_no_longer_current_is_refused_and_left_as_it_is(
+        self, tmp_path: Path, lifecycle: dict[str, Any], state: str
+    ) -> None:
+        """Stamping would rewrite the lifecycle record and un-archive the row."""
+        from trellis.stores.sqlite.document import SQLiteDocumentStore
+
+        docs = SQLiteDocumentStore(tmp_path / "docs.db")
+        docs.put("old-doc", "target", {"lifecycle": lifecycle})
+        docs.put("new-doc", "successor", {"supersedes_doc_id": "old-doc"})
+        before = docs.get("old-doc")
+        report = CaptureReport(transcripts_root="/nowhere")
+        stamped: set[str] = set()
+
+        reconcile_pass.apply_supersessions(
+            docs,
+            [_candidate("new-doc", supersedes="old-doc")],
+            report,
+            vector_store=None,
+            stamped=stamped,
+        )
+
+        assert docs.get("old-doc") == before
+        assert stamped == set()
+        assert report.supersessions_refused == 1
+        assert report.supersessions_failed == 0
+        assert report.warnings == [
+            {
+                "kind": "supersede_target_not_current",
+                "old_doc_id": "old-doc",
+                "new_doc_id": "new-doc",
+                "target_state": state,
+            }
+        ]
+        row = docs.get("new-doc")
+        assert "supersedes_doc_id" not in row["metadata"]
+        assert row["metadata"]["reconciliation"] == "stale_recheck"
+
+    def test_an_applied_stamp_is_recorded_for_the_sweep(self, tmp_path: Path) -> None:
+        from trellis.stores.sqlite.document import SQLiteDocumentStore
+
+        docs = SQLiteDocumentStore(tmp_path / "docs.db")
+        docs.put("old-doc", "target")
+        docs.put("new-doc", "successor", {"supersedes_doc_id": "old-doc"})
+        report = CaptureReport(transcripts_root="/nowhere")
+        stamped: set[str] = set()
+
+        reconcile_pass.apply_supersessions(
+            docs,
+            [_candidate("new-doc", supersedes="old-doc")],
+            report,
+            vector_store=None,
+            stamped=stamped,
+        )
+
+        assert stamped == {"old-doc"}
+        assert declared_successor(docs.get("old-doc")["metadata"]) == "new-doc"
+        assert report.supersessions_refused == report.supersessions_failed == 0
+
+
+class TestTheSweepStartCarveOut:
+    """Only a stamp this sweep applied keeps a superseded capture judged.
+
+    ``hidden_doc_ids`` holds every id the sweep handed to the write seam,
+    including a pre-sweep capture it re-put, so it cannot say who superseded
+    a row; a non-empty one must not let any non-current row back in.
+    """
+
+    _OTHER_ID = f"{_PREFIX}0000000000000f06"
+
+    def _judged(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        metadata: dict[str, Any],
+        *,
+        hidden: frozenset[str],
+        swept: frozenset[str] = frozenset(),
+    ) -> list[str]:
+        registry = _registry(tmp_path)
+        registry.knowledge.document_store.put(_OLD_ID, _ARCHIVED_TEXT, metadata)
+        spy = _JudgeSpy("noop")
+        monkeypatch.setattr(reconcile_pass, "judge_reconcile", spy)
+        reconcile_pass.adjudicate(
+            registry,
+            [_candidate(f"{_PREFIX}feedfacefeedface", content=_NEW)],
+            client=object(),
+            id_prefix=_PREFIX,
+            report=CaptureReport(transcripts_root="/nowhere"),
+            dry_run=False,
+            hidden_doc_ids=hidden,
+            swept_superseded=swept,
+        )
+        return spy.candidate_ids
+
+    def test_an_archived_row_stays_out_beside_a_non_empty_hidden_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        judged = self._judged(
+            tmp_path, monkeypatch, _ARCHIVED_META, hidden=frozenset({self._OTHER_ID})
+        )
+        assert judged == []
+
+    def test_a_row_superseded_before_the_sweep_stays_out_though_its_successor_is_hidden(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """This sweep re-put the successor, which does not make it the stamper."""
+        judged = self._judged(
+            tmp_path,
+            monkeypatch,
+            _superseded_by(_HOLDER_ID),
+            hidden=frozenset({_HOLDER_ID}),
+        )
+        assert judged == []
+
+    def test_a_row_this_sweep_superseded_is_still_judged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        judged = self._judged(
+            tmp_path,
+            monkeypatch,
+            _superseded_by(_HOLDER_ID),
+            hidden=frozenset({_HOLDER_ID}),
+            swept=frozenset({_OLD_ID}),
+        )
+        assert judged == [_OLD_ID]
+
+    def test_a_row_this_sweep_superseded_and_someone_archived_stays_out(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        judged = self._judged(
+            tmp_path,
+            monkeypatch,
+            _ARCHIVED_META,
+            hidden=frozenset({_HOLDER_ID}),
+            swept=frozenset({_OLD_ID}),
+        )
+        assert judged == []
 
 
 class TestIssue1411EndToEnd:
@@ -855,11 +1004,11 @@ class TestIssue1411EndToEnd:
             holder = docs.get(_HOLDER_ID)["metadata"]["lifecycle"]
             assert holder["state"] == "superseded"
             assert holder["superseded_by"] == candidate.doc_id
-            assert report.supersessions_failed == 0
+            assert report.supersessions_refused == 0
         else:
-            assert report.supersessions_failed == 1
             # Only reachable with the loader's filter gone: the apply guard
             # is then what keeps old pointed at B.
             assert spy.candidate_ids == [_OLD_ID]
-            assert report.supersessions_failed == 1
+            assert report.supersessions_refused == 1
             assert report.warnings[0]["existing_successor_id"] == _HOLDER_ID
+        assert report.supersessions_failed == 0

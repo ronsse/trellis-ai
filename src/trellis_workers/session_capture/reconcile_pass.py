@@ -100,6 +100,7 @@ def _load_existing(
     id_prefix: str,
     hidden_doc_ids: AbstractSet[str] = frozenset(),
     egress: EgressGate | None = None,
+    swept_superseded: AbstractSet[str] = frozenset(),
 ) -> tuple[dict[str, str], set[str]]:
     """Return ``({doc_id: content}, withheld)`` for stored captures under *id_prefix*.
 
@@ -115,10 +116,14 @@ def _load_existing(
       successor that holds it (#1411), and a NOOP would drop a candidate for a
       row that a pack withholds whenever its successor is served.
 
-    The exception is a capture this sweep superseded itself, its successor in
-    *hidden_doc_ids*: it stays in, so a sweep that checkpoints judges the
-    captures a single pass would have (the store as the sweep found it), and
-    a second claim on it is refused at :func:`apply_supersessions` instead.
+    The exception is a capture whose supersession this sweep applied at an
+    earlier checkpoint, an id in *swept_superseded*: it stays in, so a sweep
+    that checkpoints judges the captures a single pass would have (the store
+    as the sweep found it), and a second claim on it is refused at
+    :func:`apply_supersessions` instead. *hidden_doc_ids* cannot answer that
+    question: it holds every id handed to the write seam, which includes a
+    pre-sweep capture the sweep re-put, so a capture superseded before the
+    sweep began would read as this sweep's own.
 
     This snapshot is read only to choose what the judge is shown, so nothing
     is lost by leaving these rows out of it. A deleted capture is not listed
@@ -147,7 +152,9 @@ def _load_existing(
                 doc_id.startswith(id_prefix)
                 and not is_chunk_doc_id(doc_id)
                 and doc_id not in hidden_doc_ids
-                and _judged_as_of_sweep_start(doc.get("metadata"), hidden_doc_ids)
+                and _judged_as_of_sweep_start(
+                    doc_id, doc.get("metadata"), swept_superseded
+                )
             ):
                 existing[doc_id] = doc.get("content", "")
                 if not gate.permits(doc_id, doc.get("metadata")):
@@ -158,13 +165,19 @@ def _load_existing(
 
 
 def _judged_as_of_sweep_start(
-    metadata: dict[str, Any] | None, hidden_doc_ids: AbstractSet[str]
+    doc_id: str,
+    metadata: dict[str, Any] | None,
+    swept_superseded: AbstractSet[str],
 ) -> bool:
-    """Whether a stored capture read as current when the sweep began."""
-    if lifecycle_state_of(metadata) == "current":
+    """Whether a stored capture read as current when the sweep began.
+
+    Current now, or superseded by a stamp this sweep applied (and still
+    superseded: a row archived since is out like any other).
+    """
+    state = lifecycle_state_of(metadata)
+    if state == "current":
         return True
-    successor = declared_successor(metadata)
-    return successor is not None and successor in hidden_doc_ids
+    return state == "superseded" and doc_id in swept_superseded
 
 
 def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring lays out
@@ -176,6 +189,7 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     report: CaptureReport,
     dry_run: bool,
     hidden_doc_ids: AbstractSet[str] = frozenset(),
+    swept_superseded: AbstractSet[str] = frozenset(),
 ) -> list[CandidateMemory]:
     """Reconcile candidates against stored captures; return the survivors.
 
@@ -195,6 +209,9 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     not start to: the ids are left out of the stored captures compared against
     and out of the exact-duplicate check, so a candidate is reconciled against
     what was stored before the sweep began and nothing else.
+    ``swept_superseded`` serves the same end for the stamps: the captures this
+    sweep stale-marked at an earlier checkpoint, still judged as the current
+    rows they were when it began (:func:`_load_existing`).
 
     **A stored capture labelled above ``internal`` is never shown to the judge**
     unless the ``session_capture`` route is declared local
@@ -237,7 +254,9 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     timeout = reconcile_timeout_seconds(registry)
 
     egress = EgressGate.for_route(registry, LLMConsumer.SESSION_CAPTURE, doc_store)
-    existing, withheld = _load_existing(registry, id_prefix, hidden_doc_ids, egress)
+    existing, withheld = _load_existing(
+        registry, id_prefix, hidden_doc_ids, egress, swept_superseded
+    )
     index = MinHashIndex()
     for doc_id, content in existing.items():
         index.add(doc_id, content)
@@ -387,8 +406,14 @@ def apply_supersessions(
     report: CaptureReport,
     *,
     vector_store: VectorStore | None,
+    stamped: set[str] | None = None,
 ) -> None:
     """Stale-mark every superseded doc, after the successors are persisted.
+
+    The id of each target stamped is added to *stamped* as it lands, so one
+    applied before a later raise is still recorded: the sweep keeps judging
+    these as the current rows they were when it began
+    (:func:`_load_existing`'s ``swept_superseded``).
 
     ``vector_store`` is required rather than defaulted to ``None`` for the
     same reason :func:`~trellis.mcp.reconcile.mark_document_superseded` makes
@@ -411,18 +436,33 @@ def apply_supersessions(
     the second is not reachable from a sweep today; it is mapped here so a
     wider loader cannot report a protected target as missing.
 
-    **A target that already names a different successor is never re-pointed**
-    (#1411). Stamping it would overwrite ``superseded_by``, losing the link
-    to the successor that holds it, and with supersession pairwise
-    (:func:`~trellis.retrieve.lifecycle.partition_superseded`) that successor
-    and this one would both read as current. :func:`_load_existing` keeps
-    such a row away from the judge, so this is reached when another writer
-    superseded the target between the load and this call, or by a caller
-    with a wider loader. It is counted as ``supersede_target_already_superseded``
-    with the successor that holds it, and this successor's claim is
-    withdrawn under ``stale_recheck``, since the target changed after the
-    verdict. A target that already names *this* successor is the same link
-    applied again: it is left as it is and is not a failure.
+    **A target that is no longer current is never stamped; it is refused**
+    and counted on ``CaptureReport.supersessions_refused``, not
+    ``supersessions_failed``: the store did what it was asked, and the verdict
+    was overtaken. Two cases:
+
+    * The target already names a different successor (#1411). Stamping it
+      would overwrite ``superseded_by``, losing the link to the successor
+      that holds it, and with supersession pairwise
+      (:func:`~trellis.retrieve.lifecycle.partition_superseded`) that
+      successor and this one would both read as current. The common reach is
+      two candidates of one sweep that claim the same stored capture: both
+      are judged against it as it was when the sweep began, and the first
+      claim applied holds it, whether the second comes in the same call or
+      at a later checkpoint. Warned as ``supersede_target_already_superseded``
+      with ``existing_successor_id``.
+    * The target is archived or deprecated (or superseded with no readable
+      successor). The stamp rewrites the lifecycle record, so it would
+      un-archive the row and return it to packs; :func:`_repair_supersession`
+      and the stored-verdict path in :func:`adjudicate` decline the same
+      targets. Warned as ``supersede_target_not_current`` with
+      ``target_state``.
+
+    Either way the successor's claim is withdrawn under ``stale_recheck``:
+    it was judged against a capture that is not the current one now, so a
+    later reconciliation sweep is the place to judge it again. A target that
+    already names *this* successor is the same link applied again: it is
+    left as it is, and is neither a failure nor a refusal.
     """
     for candidate in written:
         match_id = candidate.supersedes_doc_id
@@ -438,41 +478,78 @@ def apply_supersessions(
             )
             continue
         target = doc_store.get(match_id)
-        holder = (
-            declared_successor(target.get("metadata")) if target is not None else None
-        )
-        if holder == candidate.doc_id:
-            continue
-        if holder is not None:
-            logger.warning(
-                "supersede_target_already_superseded",
-                old_doc_id=match_id,
-                new_doc_id=candidate.doc_id,
-                existing_successor_id=holder,
-            )
-            _record_supersede_failure(
-                report,
-                "supersede_target_already_superseded",
-                match_id,
-                candidate.doc_id,
-                existing_successor_id=holder,
-            )
-            _withdraw_supersede_claim(
+        if target is not None:
+            metadata = target.get("metadata")
+            state = lifecycle_state_of(metadata)
+            holder = declared_successor(metadata)
+            if holder == candidate.doc_id:
+                continue
+            if state != "current":
+                _refuse_supersession(
+                    doc_store,
+                    report,
+                    match_id,
+                    candidate.doc_id,
+                    successor,
+                    state=state,
+                    holder=holder,
+                    vector_store=vector_store,
+                )
+                continue
+        if (
+            _stamp_or_withdraw(
                 doc_store,
                 candidate.doc_id,
                 successor,
-                reason=ReconcileFallbackReason.STALE_RECHECK,
+                match_id,
+                report,
                 vector_store=vector_store,
             )
-            continue
-        _stamp_or_withdraw(
-            doc_store,
-            candidate.doc_id,
-            successor,
-            match_id,
-            report,
-            vector_store=vector_store,
-        )
+            and stamped is not None
+        ):
+            stamped.add(match_id)
+
+
+def _refuse_supersession(
+    doc_store: DocumentStore,
+    report: CaptureReport,
+    old_doc_id: str,
+    new_doc_id: str,
+    successor: dict[str, Any],
+    *,
+    state: str,
+    holder: str | None,
+    vector_store: VectorStore | None,
+) -> None:
+    """Count, warn about and withdraw a claim on a target no longer current.
+
+    Ids and the lifecycle state only, never text.
+    """
+    warning: dict[str, Any]
+    if holder is not None:
+        warning = {
+            "kind": "supersede_target_already_superseded",
+            "old_doc_id": old_doc_id,
+            "new_doc_id": new_doc_id,
+            "existing_successor_id": holder,
+        }
+    else:
+        warning = {
+            "kind": "supersede_target_not_current",
+            "old_doc_id": old_doc_id,
+            "new_doc_id": new_doc_id,
+            "target_state": state,
+        }
+    logger.warning(warning["kind"], **{k: v for k, v in warning.items() if k != "kind"})
+    report.supersessions_refused += 1
+    report.warnings.append(warning)
+    _withdraw_supersede_claim(
+        doc_store,
+        new_doc_id,
+        successor,
+        reason=ReconcileFallbackReason.STALE_RECHECK,
+        vector_store=vector_store,
+    )
 
 
 def _stamp_or_withdraw(
@@ -483,11 +560,11 @@ def _stamp_or_withdraw(
     report: CaptureReport,
     *,
     vector_store: VectorStore | None,
-) -> None:
+) -> bool:
     """Stale-mark *match_id* as superseded by a stored *successor*, or give up.
 
     A refusal is counted and warned about, and the successor stops claiming a
-    supersession that did not happen.
+    supersession that did not happen. Returns whether the stamp was applied.
     """
     refusal = mark_document_superseded(
         doc_store,
@@ -496,7 +573,7 @@ def _stamp_or_withdraw(
         vector_store=vector_store,
     )
     if refusal is None:
-        return
+        return True
     # mark_document_superseded logs the refusal; the report is what an
     # operator reading the sweep sees, and the successor must stop
     # claiming a supersession that did not happen.
@@ -513,6 +590,7 @@ def _stamp_or_withdraw(
         reason=refusal,
         vector_store=vector_store,
     )
+    return False
 
 
 def _repair_supersession(
@@ -557,22 +635,13 @@ def _repair_supersession(
 
 
 def _record_supersede_failure(
-    report: CaptureReport,
-    kind: str,
-    old_doc_id: str,
-    new_doc_id: str,
-    *,
-    existing_successor_id: str | None = None,
+    report: CaptureReport, kind: str, old_doc_id: str, new_doc_id: str
 ) -> None:
-    """Count and describe one supersession that could not be applied.
-
-    Ids only, never text: the warnings reach the CLI and structured logs.
-    """
+    """Count and describe one supersession that could not be applied."""
     report.supersessions_failed += 1
-    warning = {"kind": kind, "old_doc_id": old_doc_id, "new_doc_id": new_doc_id}
-    if existing_successor_id is not None:
-        warning["existing_successor_id"] = existing_successor_id
-    report.warnings.append(warning)
+    report.warnings.append(
+        {"kind": kind, "old_doc_id": old_doc_id, "new_doc_id": new_doc_id}
+    )
 
 
 def _withdraw_supersede_claim(
@@ -586,12 +655,12 @@ def _withdraw_supersede_claim(
     """Strip an unapplied ``supersedes_doc_id`` off a written successor.
 
     The marker is rewritten to the one *reason* maps to — ``stale_recheck`` for
-    a vanished target, ``target_protected`` for a precedent's row or a
-    redaction tombstone — through the
-    same :func:`~trellis.mcp.reconcile.marker_for_fallback` ``mcp.server``
-    uses for a verdict it declined to apply. ``stale_recheck`` is also the
-    queue a later reconciliation sweep reads, which is why a protected target
-    is not filed there: re-judging it would be refused again. Metadata-only, so
+    a vanished target or one no longer current, ``target_protected`` for a
+    precedent's row or a redaction tombstone — through the same
+    :func:`~trellis.mcp.reconcile.marker_for_fallback` ``mcp.server`` uses for
+    a verdict it declined to apply. ``stale_recheck`` is also the queue a
+    later reconciliation sweep reads, which is why a protected target is not
+    filed there: re-judging it would be refused again. Metadata-only, so
     ``preserve_updated_at`` (#397): withdrawing a claim is not a modification
     of the memory and must not reset its recency clock.
     """
