@@ -322,6 +322,106 @@ class TestReconcileGatherSkipsNonCurrent:
         assert _doc_id(reply) == "doc-sup"
 
 
+class TestReconcileLabelCheckFollowsTheGatheredCandidate:
+    """The label refusal runs on the candidate the judge would see (#1402).
+
+    A labelled save that a lower-labelled near-match would swallow is refused
+    before the judge, because a NOOP verdict would leave the content served
+    at the old label. Since the gather passes over non-``current`` rows, the
+    check runs on the best ``current`` match, not on the top-ranked row.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _restricted_caller(self) -> None:
+        # Enforcement off reads as the trusted-local ``restricted`` clearance,
+        # so every label below is writable and readable; the autouse auth
+        # fixture restores it.
+        auth_mod.set_auth_enforced(enforced=False)
+        assert server_mod.current_clearance() == "restricted"
+
+    def _seed(
+        self, reg: StoreRegistry, judge: _JudgeSpy, *, sup: str, cur: str
+    ) -> tuple[str, str]:
+        """A superseded row labelled ``sup`` ranked above a current one at ``cur``."""
+        store = reg.knowledge.document_store
+        sup_id = _doc_id(save_memory(_NEAR_SUPERSEDED, sensitivity=sup))
+        cur_id = _doc_id(save_memory(_TEXT, sensitivity=cur))
+        assert sup_id != cur_id
+        _supersede(store, sup_id)
+        assert [d for d, _ in _index(reg).query(_NEAR)][:2] == [sup_id, cur_id]
+        judge.candidates.clear()
+        return sup_id, cur_id
+
+    def _assert_refused(self, reg: StoreRegistry, judge: _JudgeSpy) -> None:
+        store = reg.knowledge.document_store
+        before = store.count()
+        with pytest.raises(MCPError) as info:
+            save_memory(_NEAR, sensitivity="confidential")
+        assert "lower sensitivity" in info.value.error.message
+        assert info.value.error.data == {"field": "sensitivity"}
+        assert judge.candidates == []
+        assert store.count() == before
+
+    def test_a_lower_labelled_current_match_behind_a_superseded_top_refuses(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        """Effect (a): the top row is at the requested label, the current one below."""
+        self._seed(temp_registry, judge, sup="confidential", cur="internal")
+
+        self._assert_refused(temp_registry, judge)
+
+    def test_lower_labelled_superseded_only_matches_store_unjudged(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        """Effect (b): no ``current`` match, so nothing is checked or judged."""
+        store = temp_registry.knowledge.document_store
+        old = _doc_id(save_memory(_TEXT, sensitivity="internal"))
+        _supersede(store, old)
+        before = store.get(old)
+        assert before is not None
+        judge.candidates.clear()
+
+        reply = save_memory(_NEAR, sensitivity="confidential")
+
+        assert reply.startswith("Memory saved:"), reply
+        new = _doc_id(reply)
+        assert new != old
+        assert judge.candidates == []
+        stored = store.get(new)
+        assert stored is not None
+        assert sensitivity_of(stored["metadata"]) == "confidential"
+        after = store.get(old)
+        assert after is not None
+        assert after["content"] == before["content"]
+        assert after["metadata"] == before["metadata"]
+        assert sensitivity_of(after["metadata"]) == "internal"
+
+    def test_a_lower_labelled_current_top_match_refuses(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        """Control: the shape main refused already."""
+        save_memory(_TEXT, sensitivity="internal")
+        judge.candidates.clear()
+
+        self._assert_refused(temp_registry, judge)
+
+    def test_a_same_labelled_current_top_match_is_judged(
+        self, temp_registry: StoreRegistry, judge: _JudgeSpy
+    ) -> None:
+        """Control: a match at the requested label reaches the judge.
+
+        ``internal``, because the egress gate withholds a ``confidential``
+        pair from a non-local judge, which would also leave the spy empty.
+        """
+        cur = _doc_id(save_memory(_TEXT, sensitivity="internal"))
+        judge.candidates.clear()
+
+        reply = save_memory(_NEAR, sensitivity="internal")
+
+        assert reply.startswith("Memory saved:"), reply
+        assert [c.doc_id for c in judge.candidates] == [cur]
+
+
 class _ListingStore:
     """A document listing in a fixed, tie-free ``created_at DESC`` order."""
 
