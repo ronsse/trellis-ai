@@ -617,11 +617,19 @@ class CaptureReport:
     #: landed. What
     #: :func:`~trellis.mcp.reconcile.mark_document_superseded` returns used to
     #: be discarded here, so a supersession that did not happen was recorded
-    #: as one that did (#407). Applied count is
-    #: ``candidates_reconciled_supersede - supersessions_failed`` on a live
-    #: sweep; every verdict is attempted, since a superseding candidate is
-    #: always a survivor.
+    #: as one that did (#407). Together with ``supersessions_refused`` this
+    #: bounds how many SUPERSEDE verdicts were not applied; it is not an exact
+    #: complement of ``candidates_reconciled_supersede``, since a reused
+    #: stored verdict can be refused without being counted there, and a
+    #: candidate whose record write failed never reaches the apply step.
     supersessions_failed: int = 0
+    #: SUPERSEDE verdicts declined because the target was no longer current
+    #: when they were applied: it already names a different successor (never
+    #: re-pointed, #1411), usually because two candidates of one sweep claimed
+    #: the same stored capture and the first holds it, or it was archived or
+    #: deprecated after the judge saw it (never un-archived). An ordinary
+    #: outcome, not a defect, so kept apart from ``supersessions_failed``.
+    supersessions_refused: int = 0
     memories_written: int = 0
     memories_skipped_unchanged: int = 0
     #: Memories written (in a dry run, that would be) under a label inherited from
@@ -695,6 +703,7 @@ class CaptureReport:
             ),
             "candidates_reconciled_supersede": self.candidates_reconciled_supersede,
             "supersessions_failed": self.supersessions_failed,
+            "supersessions_refused": self.supersessions_refused,
             "memories_written": self.memories_written,
             "memories_skipped_unchanged": self.memories_skipped_unchanged,
             "memories_label_inherited": self.memories_label_inherited,

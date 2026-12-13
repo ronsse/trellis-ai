@@ -987,11 +987,110 @@ def test_supersessions_against_stored_documents_are_the_same_at_any_cadence(
     cadence = _store_arm(tmp_path, f"every{every}", monkeypatch, every=every)
 
     assert once["report"]["candidates_reconciled_supersede"] == 3
+    # All three claims name old-y1. The first holds it, and the other two are
+    # refused rather than re-pointing it (#1411), at every cadence: a capture
+    # this sweep superseded is still judged after a checkpoint, as in one pass.
+    # A refusal is an ordinary outcome, so it is not counted as a failure.
+    assert once["report"]["supersessions_refused"] == 2
     assert once["report"]["supersessions_failed"] == 0
+    refused = [
+        w
+        for w in once["report"]["warnings"]
+        if w["kind"] == "supersede_target_already_superseded"
+    ]
+    assert len({w["existing_successor_id"] for w in refused}) == 1
     old = [d for d in once["documents"] if d[0].endswith(("old-y1", "old-y2"))]
     assert any('"state": "superseded"' in d[3] for d in old)
+    # A refusal is raised where its batch's supersessions are applied, so it
+    # lands at the checkpoint that applies it: the same warnings, in batch order.
+    for arm in (once, cadence):
+        arm["report"]["warnings"] = _split_refusals(arm["report"]["warnings"])
     for key in once:
         assert cadence[key] == once[key], key
+
+
+def test_a_capture_superseded_before_the_sweep_stays_unjudged_at_any_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A successor the sweep re-puts does not make its target this sweep's.
+
+    An earlier sweep stored a chunked capture B and stamped O superseded by B;
+    one of B's chunk rows then went missing. Session a re-captures B, so B is
+    rewritten and joins the ids handed to the write seam. Session b's memory
+    is a near-duplicate of O. O was superseded before the sweep began, so no
+    cadence shows it to the judge: session b's memory is a plain ADD whether
+    B was flushed at a checkpoint before it or not.
+    """
+    from trellis.classify.dedup.minhash import MinHashIndex
+
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    old_id = "capture:claude-code:old-o"
+    reply_a = candidates_json(good_candidate(memory=_varied_memory(1)))
+    memory_b = _varied_memory(2)
+    reply_b = candidates_json(good_candidate(memory=memory_b))
+    arms = {}
+    for name, every in (("once", 100), ("each", 1)):
+        arm = tmp_path / name
+        arm.mkdir()
+        registry = _registry(arm)
+        docs = registry.knowledge.document_store
+        root, wm = arm / "projects", arm / "wm.json"
+        (path_a,) = _sessions(root, 1)
+        with monkeypatch.context() as patch:
+            _fail_chunks(patch)
+            first = run_capture(
+                registry,
+                transcripts_root=root,
+                watermark_path=wm,
+                llm_client=FakeLLMClient([reply_a]),
+            )
+        assert first.sessions_errored == 1
+        (parent,) = _stored(registry)
+        assert _chunk_rows(registry) == []
+        _seed(registry, old_id, _varied_memory(2, drop_every=40))
+        stamped = docs.get(old_id)
+        docs.put(
+            old_id,
+            stamped["content"],
+            {
+                **stamped["metadata"],
+                "lifecycle": {
+                    "state": "superseded",
+                    "superseded_by": parent["doc_id"],
+                },
+            },
+        )
+        # The canary: without it the test could pass by never matching O.
+        index = MinHashIndex()
+        index.add(old_id, docs.get(old_id)["content"])
+        similarity = dict(index.query(memory_b)).get(old_id, 0.0)
+        assert 0.5 < similarity < reconcile_pass._NEAR_CEILING
+        _session(root, _SESSIONS[1])
+        client = FakeLLMClient([reply_a, reply_b, _NOOP])
+        report = run_capture(
+            registry,
+            transcripts_root=root,
+            watermark_path=wm,
+            llm_client=client,
+            checkpoint_every=every,
+        )
+        payload = report.to_payload()
+        payload.pop("transcripts_root")
+        arms[name] = (len(client.calls), payload, _documents(registry))
+        assert _cursors(wm, [path_a]) == [True]
+
+    assert arms["once"][0] == 2  # the two distillations; no reconcile judge
+    assert arms["once"][1]["memories_written"] == 2
+    assert arms["once"][1]["candidates_reconciled_noop"] == 0
+    assert arms["each"] == arms["once"]
+
+
+def _split_refusals(warnings: list[dict]) -> tuple[list[dict], list[str]]:
+    kind = "supersede_target_already_superseded"
+    return (
+        [w for w in warnings if w["kind"] != kind],
+        sorted(json.dumps(w, sort_keys=True) for w in warnings if w["kind"] == kind),
+    )
 
 
 def test_two_transcripts_with_one_session_id_are_the_same_run_at_any_cadence(

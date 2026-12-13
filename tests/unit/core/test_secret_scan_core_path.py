@@ -3,7 +3,8 @@
 The scan's behaviour is pinned by
 ``tests/unit/workers/session_capture/test_secret_scan.py``, which imports the
 old path. These tests hold that the two paths are one scan, so that file pins
-both.
+both. Comparing the two paths' results would prove nothing more: with every name
+the same object, the same call cannot answer differently (#1404).
 """
 
 from __future__ import annotations
@@ -42,24 +43,6 @@ def test_every_core_name_resolves_to_the_same_object_on_the_old_path() -> None:
         assert name in names
     for name in names:
         assert getattr(worker_scan, name) is getattr(core_scan, name), name
-
-
-def test_the_existing_fixtures_scan_alike_on_both_paths() -> None:
-    """Every string fixture the existing scan tests define, through both paths."""
-    fixtures = [
-        value
-        for name in _module_names(legacy_tests)
-        if isinstance(value := getattr(legacy_tests, name), str)
-    ]
-    assert len(fixtures) >= 20
-    hits = 0
-    for text in fixtures:
-        result = core_scan.scan(text)
-        assert worker_scan.scan(text) == result
-        assert worker_scan.contains_secret(text) is core_scan.contains_secret(text)
-        hits += bool(result)
-    # Both sides of the gate are exercised, not only clean text.
-    assert 0 < hits < len(fixtures)
 
 
 def test_the_legacy_tests_import_the_old_path() -> None:

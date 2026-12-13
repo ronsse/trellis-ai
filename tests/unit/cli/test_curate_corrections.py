@@ -2362,6 +2362,54 @@ class TestTheSuccessorKeepsTheTargetsShape:
         meta = self._apply(registry)
         assert CORRECTION_EVIDENCE_URI_KEY not in meta
 
+    def test_a_settings_store_override_turns_classify_on_write_on(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The flag is resolved with the registry, so ``settings.json`` counts.
+
+        The target carries a tag domain, so the successor reaches the ingest
+        handler already holding ``content_tags`` and only the apply's own
+        classify-on-write call can have derived the other facets (#1404).
+        """
+        from trellis.stores.settings_store import SettingsStore, resolve_settings_path
+
+        monkeypatch.delenv(CLASSIFY_ON_INGEST_FLAG, raising=False)
+        path = resolve_settings_path(registry.stores_dir)
+        assert path is not None
+        SettingsStore(path).set("classify_on_ingest", True)
+        self._old_target(registry)
+        meta = self._apply(registry, CODE_TEXT)
+        assert meta["content_tags"].get("content_type") == "code"
+        assert meta["content_tags"]["domain"] == ["lab"]
+
+    @pytest.mark.parametrize("on", [True, False], ids=["classify-on", "classify-off"])
+    def test_the_targets_lifecycle_and_shadow_tags_are_not_carried(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, on: bool
+    ) -> None:
+        """A current lifecycle record and shadow tags stay on the target (#1404)."""
+        if on:
+            monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
+        else:
+            monkeypatch.delenv(CLASSIFY_ON_INGEST_FLAG, raising=False)
+        shadow = {"content_type": "procedure", "classified_mode": "shadow"}
+        registry.knowledge.document_store.put(
+            TARGET,
+            T_TEXT,
+            {
+                "title": "Calibration",
+                "domain": "lab",
+                "content_tags": dict(_OLD_TAGS),
+                "content_tags_shadow": shadow,
+                LIFECYCLE_KEY: Lifecycle(
+                    state="current", valid_from="2026-01-02T03:04:05+00:00"
+                ).model_dump(mode="json"),
+            },
+        )
+        meta = self._apply(registry, CODE_TEXT)
+        assert meta["title"] == "Calibration"
+        assert "content_tags_shadow" not in meta
+        assert LIFECYCLE_KEY not in meta
+
 
 class TestTheSecretScanRefusesApply:
     """The core scan, unpatched, still refuses an apply (#1318 moved it)."""
@@ -2382,6 +2430,8 @@ class TestTheSecretScanRefusesApply:
         assert secret not in text.output
         assert "key_value_secret" in body["message"]
         assert _applied_events(registry) == []
+        # The refusal comes before an apply declares a successor id (#1404).
+        assert _apply_started_events(registry) == []
         assert _status(pid) == "pending"
         assert (
             registry.knowledge.document_store.get_by_hash(

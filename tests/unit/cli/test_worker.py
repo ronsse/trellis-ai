@@ -10,6 +10,7 @@ malformed input loudly, and never weakens the gate below the manual floor.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
@@ -2706,6 +2707,46 @@ class TestWorkerCaptureSessions:
         rendered = plain(result.output)
         assert "3 supersede" in rendered
         assert "1 supersession(s) could not be applied" in rendered
+
+    def test_refused_supersessions_are_reported_apart_from_failures(
+        self, temp_stores: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refusal is an ordinary outcome (#1411): its own line, not the red one.
+
+        Rendered in colour, because ``plain`` output would pass a red refused
+        line too. The failed line is rendered beside it as the control: it
+        proves the run can see red at all.
+        """
+        monkeypatch.setattr(
+            capture_sweep,
+            "run_sweep",
+            MagicMock(
+                return_value=self._report(
+                    reconcile_enabled=True,
+                    candidates_reconciled_supersede=4,
+                    supersessions_failed=1,
+                    supersessions_refused=2,
+                )
+            ),
+        )
+        as_json = runner.invoke(worker_app, ["capture-sessions", "--format", "json"])
+        force_colour(monkeypatch, worker)
+
+        result = runner.invoke(worker_app, ["capture-sessions"])
+
+        assert result.exit_code == 0, result.output
+        assert_coloured(result.output)
+        lines = result.output.splitlines()
+        (refused,) = [ln for ln in lines if "supersession(s) refused" in plain(ln)]
+        (failed,) = [ln for ln in lines if "could not be applied" in plain(ln)]
+        red = re.compile(r"\x1b\[(?:[0-9;]*;)?(?:31|91)(?:;[0-9;]*)?m")
+        assert red.search(failed), failed
+        assert not red.search(refused), refused
+        assert "2 supersession(s) refused" in plain(refused)
+        assert as_json.exit_code == 0, as_json.output
+        payload = json.loads(as_json.stdout.strip().splitlines()[0])
+        assert payload["supersessions_refused"] == 2
+        assert payload["supersessions_failed"] == 1
 
     def test_reconcile_tally_is_hidden_when_the_flag_is_off(
         self, temp_stores: StoreRegistry, monkeypatch: pytest.MonkeyPatch

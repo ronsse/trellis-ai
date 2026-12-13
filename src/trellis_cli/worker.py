@@ -2715,6 +2715,15 @@ def _render_capture_text(payload: dict[str, Any]) -> None:
             f"[red]  {payload['supersessions_failed']} supersession(s) could "
             f"not be applied — see warnings.[/red]"
         )
+    if payload["supersessions_refused"]:
+        # Not red: a target no longer current when its verdict was applied,
+        # usually two candidates of one sweep claiming one capture, is an
+        # ordinary outcome, not a defect (#1411).
+        console.print(
+            f"  {payload['supersessions_refused']} supersession(s) refused: "
+            f"the target was no longer current (already superseded, archived "
+            f"or deprecated) — see warnings."
+        )
     if payload["sessions_judge_unavailable"]:
         by_reason = ", ".join(
             f"{count} {escape(str(reason))}"
