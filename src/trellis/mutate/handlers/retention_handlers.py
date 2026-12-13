@@ -54,10 +54,11 @@ MAX_RETENTION_REASON_CHARS = 2000
 
 #: Most other readable holders of a restored plain document's text that its
 #: duplicate-text warning walks (#1392). The same bound ``content_exists`` puts
-#: on its walk, so a batch restoring many copies of one text makes a number of
-#: ``get_by_hash`` calls linear in the readable holders (plus one per holder
-#: the caller cannot read, which the walk skips uncounted), not a quadratic
-#: one. Rule 3
+#: on its walk. Walks share one batch's ``get_by_hash`` answers
+#: (:class:`_HashHolders`, #1401), so a batch restoring many copies of one text
+#: asks the store about that text at most this bound plus two times, plus once
+#: per holder the caller cannot read (which the walk skips uncounted), however
+#: many items the batch holds. Rule 3
 #: (``retention_restore_successor_text_live``) walks unbounded: a refusal must
 #: not depend on how many archived copies sit before the live one.
 MAX_HASH_HOLDERS = 50
@@ -595,6 +596,99 @@ _COUNTED_BELOW_RESTRICTED = {
     "restamp_failed": "the re-stamp failed",
 }
 
+#: What :class:`_HashHolders` keeps where the store's ``get_by_hash`` raised
+#: ``TypeError`` (it predates ``exclude_ids``), so a later walk stops there too.
+_NO_EXCLUDE_IDS = object()
+
+
+class _HashHolders:
+    """One restore batch's answers from ``get_by_hash``, per content hash (#1401).
+
+    Every holder walk asks the same sequence of questions: the oldest row
+    with the text, then the oldest not yet seen, and so on
+    (:meth:`RetentionRestoreHandler._live_text_holders`). The answer at each
+    step depends only on the rows the store holds, so a batch of copies of
+    one text asks each question once instead of once per item: ``answer``
+    replays what an earlier walk of the batch was told and asks the store
+    only past it. Rows the caller may not read are kept like any other and
+    judged by each walk, so a hidden holder costs one store call per batch
+    rather than one per item.
+
+    A replayed answer is only as fresh as the batch's own writes allow, so
+    every write the batch makes to a document reaches this object: a
+    restore re-reads its row (:meth:`refresh`) and a re-stamp, which writes
+    through the governed executor, drops everything (:meth:`forget`).
+    Dropping is always safe, since the next walk asks the store again. Built
+    by :meth:`RetentionRestoreHandler.handle` for one command, never shared
+    across commands or callers.
+    """
+
+    def __init__(self, registry: StoreRegistry) -> None:
+        self._registry = registry
+        self._answers: dict[str, list[object]] = {}
+        # Where each returned row sits, so a refresh touches only its own
+        # answers and a batch of distinct texts stays linear.
+        self._places: dict[str, list[tuple[str, int]]] = {}
+
+    def answer(self, digest: str, excluded: list[str]) -> dict[str, Any] | None:
+        """``get_by_hash(digest, exclude_ids=excluded)``, asked once per batch.
+
+        ``excluded`` is the walk's holders so far, in the order they were
+        returned, which is what makes the answer at ``len(excluded)``
+        replayable. ``exclude_ids`` is passed only when non-empty (#1378). A
+        ``TypeError`` is replayed; any other exception is not kept, so the
+        next walk asks again.
+        """
+        seen = self._answers.setdefault(digest, [])
+        step = len(excluded)
+        if step < len(seen):
+            hit = seen[step]
+            if hit is _NO_EXCLUDE_IDS:
+                msg = "get_by_hash() takes no exclude_ids"
+                raise TypeError(msg)
+            return hit  # type: ignore[return-value]
+        docs = self._registry.knowledge.document_store
+        try:
+            row = (
+                docs.get_by_hash(digest, exclude_ids=excluded)
+                if excluded
+                else docs.get_by_hash(digest)
+            )
+        except TypeError:
+            seen.append(_NO_EXCLUDE_IDS)
+            raise
+        if row is not None:
+            self._places.setdefault(str(row["doc_id"]), []).append((digest, len(seen)))
+        seen.append(row)
+        return row
+
+    def refresh(self, doc_id: str, before: dict[str, Any]) -> None:
+        """Re-read ``doc_id`` after the batch wrote it.
+
+        *before* is the row as read before the write. The row keeps its
+        places while its hash and ``created_at`` (the store's order) are
+        unchanged; otherwise every answer is dropped and asked again, since
+        the row may now belong to another text's walk. The comparison runs
+        whether or not an earlier answer returned the row: a write can move
+        a row no walk has seen into a text whose answers are cached, and a
+        cached "no more holders" would then hide it.
+        """
+        fresh = self._registry.knowledge.document_store.get(doc_id)
+        if (
+            fresh is None
+            or fresh.get("content_hash") != before.get("content_hash")
+            or fresh.get("created_at") != before.get("created_at")
+        ):
+            self.forget()
+            return
+        for digest, step in self._places.get(doc_id, ()):
+            self._answers[digest][step] = fresh
+
+    def forget(self) -> None:
+        """Drop every answer, after a write this object cannot follow."""
+        self._answers.clear()
+        self._places.clear()
+
 
 def _archived_since(record: dict[str, Any]) -> datetime | None:
     """When the archival a restore undoes was written, from its stamp.
@@ -929,7 +1023,7 @@ class RetentionRestoreHandler:
         item_ids, reason = _validate_restore_args(command)
         restamps = _RestampLog()
         restored, skipped, refused, unfinished = self._restore_batch(
-            item_ids, command, restamps
+            item_ids, command, restamps, _HashHolders(self._registry)
         )
 
         payload: dict[str, Any] = {
@@ -983,7 +1077,11 @@ class RetentionRestoreHandler:
         return command.command_id, message
 
     def _restore_batch(
-        self, item_ids: list[str], command: Command, restamps: _RestampLog
+        self,
+        item_ids: list[str],
+        command: Command,
+        restamps: _RestampLog,
+        holders: _HashHolders,
     ) -> tuple[list[str], list[str], list[dict[str, str]], Exception | None]:
         """Restore every id, collecting outcomes rather than aborting on a
         per-item history refusal (see ``_pre_archival_lifecycle``).
@@ -1000,7 +1098,7 @@ class RetentionRestoreHandler:
         try:
             for item_id in item_ids:
                 try:
-                    if self._restore(item_id, command, restamps):
+                    if self._restore(item_id, command, restamps, holders):
                         restored.append(item_id)
                     else:
                         skipped.append(item_id)
@@ -1056,7 +1154,11 @@ class RetentionRestoreHandler:
             )
 
     def _refuse_superseded_successor(
-        self, item_id: str, doc: dict[str, Any], command: Command
+        self,
+        item_id: str,
+        doc: dict[str, Any],
+        command: Command,
+        holders: _HashHolders,
     ) -> bool:
         """Refuse to restore a correction successor beside another (#1380).
 
@@ -1135,16 +1237,24 @@ class RetentionRestoreHandler:
                 msg, errors=[msg], code="retention_restore_sibling_successor_live"
             )
         if roles:
-            self._refuse_successor_text_live(item_id, doc, named=named, command=command)
+            self._refuse_successor_text_live(
+                item_id, doc, named=named, command=command, holders=holders
+            )
         return bool(roles)
 
     def _live_text_holders(
-        self, item_id: str, doc: dict[str, Any], *, bounded: bool
+        self,
+        item_id: str,
+        doc: dict[str, Any],
+        holders: _HashHolders,
+        *,
+        bounded: bool,
     ) -> tuple[list[str], bool, bool]:
         """Other live documents holding ``doc``'s text that the caller may read.
 
         Holders are walked with ``get_by_hash``'s ``exclude_ids`` (passed
-        only when non-empty, the #1378 convention). ``item_id`` never counts.
+        only when non-empty, the #1378 convention), each answer asked once
+        per batch through ``holders`` (#1401). ``item_id`` never counts.
         A holder the caller may not read (:meth:`_row_hidden`, the predicate
         the restore itself is judged by) is ignored outright, as
         ``save_memory`` dedup treats one above the caller's clearance as
@@ -1160,21 +1270,16 @@ class RetentionRestoreHandler:
         way the holders seen so far are all that is judged.
         """
         digest = content_hash(str(doc.get("content") or ""))
-        docs = self._registry.knowledge.document_store
         excluded: list[str] = []
         live: list[str] = []
         others = 0
         while True:
             try:
-                row = (
-                    docs.get_by_hash(digest, exclude_ids=excluded)
-                    if excluded
-                    else docs.get_by_hash(digest)
-                )
+                row = holders.answer(digest, excluded)
             except TypeError:
                 logger.warning(
                     "restore_successor_text_walk_unsupported",
-                    holders_seen=len(excluded),
+                    holders_seen=others,
                 )
                 return live, True, False
             if row is None:
@@ -1183,7 +1288,7 @@ class RetentionRestoreHandler:
             if row_id in excluded:
                 logger.warning(
                     "restore_successor_text_exclude_ids_ignored",
-                    holders_seen=len(excluded),
+                    holders_seen=others,
                 )
                 return live, False, False
             excluded.append(row_id)
@@ -1196,7 +1301,13 @@ class RetentionRestoreHandler:
                 live.append(row_id)
 
     def _refuse_successor_text_live(
-        self, item_id: str, doc: dict[str, Any], *, named: bool, command: Command
+        self,
+        item_id: str,
+        doc: dict[str, Any],
+        *,
+        named: bool,
+        command: Command,
+        holders: _HashHolders,
     ) -> None:
         """Refuse a successor whose text another live document holds (#1380).
 
@@ -1210,7 +1321,9 @@ class RetentionRestoreHandler:
         failing closed would refuse every legitimate finisher restore, and
         says so in the result's warnings as well as the log.
         """
-        live, cut_short, _ = self._live_text_holders(item_id, doc, bounded=False)
+        live, cut_short, _ = self._live_text_holders(
+            item_id, doc, holders, bounded=False
+        )
         if not live:
             if cut_short:
                 command.metadata.setdefault("handler_warnings", []).append(
@@ -1236,7 +1349,11 @@ class RetentionRestoreHandler:
         )
 
     def _advise_duplicate_text(
-        self, item_id: str, doc: dict[str, Any], command: Command
+        self,
+        item_id: str,
+        doc: dict[str, Any],
+        command: Command,
+        holders: _HashHolders,
     ) -> None:
         """Run :meth:`_warn_duplicate_text`, which must never fail a restore.
 
@@ -1247,7 +1364,7 @@ class RetentionRestoreHandler:
         log keeps the exception's type only, never row text.
         """
         try:
-            self._warn_duplicate_text(item_id, doc, command)
+            self._warn_duplicate_text(item_id, doc, command, holders)
         except Exception as exc:
             logger.warning(
                 "restore_duplicate_text_check_failed",
@@ -1261,7 +1378,11 @@ class RetentionRestoreHandler:
             )
 
     def _warn_duplicate_text(
-        self, item_id: str, doc: dict[str, Any], command: Command
+        self,
+        item_id: str,
+        doc: dict[str, Any],
+        command: Command,
+        holders: _HashHolders,
     ) -> None:
         """Warn that a restored plain document's text is already live (#1392).
 
@@ -1274,7 +1395,9 @@ class RetentionRestoreHandler:
         live says so, since a live copy may lie past it; the bound counts
         readable rows only, so that note reveals nothing hidden.
         """
-        live, _, truncated = self._live_text_holders(item_id, doc, bounded=True)
+        live, _, truncated = self._live_text_holders(
+            item_id, doc, holders, bounded=True
+        )
         if not live:
             if truncated:
                 command.metadata.setdefault("handler_warnings", []).append(
@@ -1294,7 +1417,13 @@ class RetentionRestoreHandler:
             "semantic_dedup withholds all but one copy from each pack"
         )
 
-    def _restore(self, item_id: str, command: Command, restamps: _RestampLog) -> bool:
+    def _restore(
+        self,
+        item_id: str,
+        command: Command,
+        restamps: _RestampLog,
+        holders: _HashHolders,
+    ) -> bool:
         """Un-archive one item. Returns False if it was not archived.
 
         A document above the caller's ``clearance`` reads as missing
@@ -1326,7 +1455,9 @@ class RetentionRestoreHandler:
             if not isinstance(record, dict) or record.get("state") != ARCHIVED_STATE:
                 return False
             self._refuse_unrestorable_row(item_id, doc)
-            successor = self._refuse_superseded_successor(item_id, doc, command)
+            successor = self._refuse_superseded_successor(
+                item_id, doc, command, holders
+            )
             metadata[LIFECYCLE_KEY] = current
             # Metadata-only, and unmasked (#406). Restore exists to make the
             # item servable again, so unlike the archive it undoes there is
@@ -1358,9 +1489,18 @@ class RetentionRestoreHandler:
                 metadata,
                 preserve_updated_at=True,
             )
+            try:
+                holders.refresh(item_id, doc)
+            except Exception as exc:
+                # The row is written; a failed re-read only costs the cache.
+                holders.forget()
+                logger.warning(
+                    "restore_holder_cache_refresh_failed",
+                    error_type=type(exc).__name__,
+                )
             if not successor:
-                self._advise_duplicate_text(item_id, doc, command)
-            self._rebuild_cleared_stamps(item_id, record, command, restamps)
+                self._advise_duplicate_text(item_id, doc, command, holders)
+            self._rebuild_cleared_stamps(item_id, record, command, restamps, holders)
             return True
 
         def restore(node: dict[str, Any]) -> dict[str, Any] | None:
@@ -1431,6 +1571,7 @@ class RetentionRestoreHandler:
         archived_record: dict[str, Any],
         command: Command,
         restamps: _RestampLog,
+        holders: _HashHolders,
     ) -> None:
         """Put back the superseded stamps the archival of ``doc_id`` cleared.
 
@@ -1485,6 +1626,10 @@ class RetentionRestoreHandler:
                 restamps.unnamed[(doc_id, reason)] += 1
             else:
                 restamps.skip(target_id, doc_id, reason)
+        if live and records:
+            # A re-stamp is an ``evidence.ingest`` through the executor, whose
+            # writes the holder answers cannot follow row by row.
+            holders.forget()
 
     def _restamp_one(
         self, doc_id: str, entry: dict[str, Any], command: Command

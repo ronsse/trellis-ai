@@ -3179,11 +3179,16 @@ naming the document, and the proposal's `CORRECTION_APPLIED` or
   live holder here is any unarchived one, including one stamped superseded,
   so the warning says the text is held twice, not that it is served twice.
   The warning walks at most 50 other holders of the text that the caller may
-  read, archived ones included (the `content_exists` bound), so a batch
-  restoring many copies of one text makes a number of `get_by_hash` calls
-  linear in the readable holders, plus one call per holder the caller may not
-  read. Those hidden holders are skipped before the count, so the output
-  reveals nothing about them; only the run time grows with them. Past the
+  read, archived ones included (the `content_exists` bound). One restore
+  command shares its `get_by_hash` answers across its items and both walks,
+  refreshing a row the batch itself restores, so each answer is asked for
+  once per command: restoring many plain copies of one text asks the store
+  about it at most 52 times in all, plus once per holder the caller may not
+  read, and a successor's unbounded walk adds only the answers past those; a
+  second command asks afresh. Those hidden holders
+  are skipped before the count, so the output reveals nothing about them;
+  only the run time grows with them, now by a per-item check of each cached
+  row rather than a store call. Past the
   bound the count is a lower bound ("more than 50 other documents hold the
   same text, at least N of them live"; at `restricted` the named form ends
   "..., among more than 50 other documents holding it"); when none of the 50

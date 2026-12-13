@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog
 from typer.testing import CliRunner
 
 import trellis.mutate.handlers.retention_handlers as retention_mod
@@ -4259,3 +4260,484 @@ class TestRestoreHolderWalkBoundsAndHiding:
         else:
             (warning,) = _duplicate_warnings(result)
             assert "1 other live document(s) already hold the same text" in warning
+
+
+class _AskEveryTime(retention_mod._HashHolders):
+    """The holder walk as it ran before #1401: every answer from the store."""
+
+    def answer(self, digest: str, excluded: list[str]) -> dict[str, Any] | None:
+        docs = self._registry.knowledge.document_store
+        return (
+            docs.get_by_hash(digest, exclude_ids=excluded)
+            if excluded
+            else docs.get_by_hash(digest)
+        )
+
+    def refresh(self, doc_id: str, before: dict[str, Any]) -> None:
+        """Nothing is cached, so nothing is re-read (the pre-#1401 walk never
+        read a row after writing it)."""
+
+
+Y_TEXT = "the licence header every generated file carries"
+
+
+def _archived_copies(reg: StoreRegistry, text: str, *sids: str) -> None:
+    for sid in sids:
+        reg.knowledge.document_store.put(sid, text, {LIFECYCLE_KEY: _ARCHIVED})
+
+
+def _warning_for(result: CommandResult, sid: str) -> list[str]:
+    return [w for w in _duplicate_warnings(result) if f"{sid} was restored" in w]
+
+
+def _fault_the_re_read_of(
+    monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry, sid: str
+) -> None:
+    """``get(sid)`` raises once, right after ``sid``'s restore is written."""
+    docs = reg.knowledge.document_store
+    real_put, real_get = docs.put, docs.get
+    armed = [False]
+
+    def put(doc_id: str | None, *args: Any, **kwargs: Any) -> str:
+        out = real_put(doc_id, *args, **kwargs)
+        armed[0] = armed[0] or doc_id == sid
+        return out
+
+    def get(doc_id: str) -> dict[str, Any] | None:
+        if armed[0] and doc_id == sid:
+            armed[0] = False
+            msg = "connection reset"
+            raise RuntimeError(msg)
+        return real_get(doc_id)
+
+    monkeypatch.setattr(docs, "put", put)
+    monkeypatch.setattr(docs, "get", get)
+
+
+def _rewrite_text_on_put(
+    monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry, sid: str, text: str
+) -> None:
+    """A store whose write of ``sid`` stores ``text`` instead (a plugin
+    store that normalizes content); no built-in store does this."""
+    docs = reg.knowledge.document_store
+    real_put = docs.put
+
+    def put(doc_id: str | None, content: str, *args: Any, **kwargs: Any) -> str:
+        return real_put(doc_id, text if doc_id == sid else content, *args, **kwargs)
+
+    monkeypatch.setattr(docs, "put", put)
+
+
+def _old_signature_get_by_hash(
+    monkeypatch: pytest.MonkeyPatch, reg: StoreRegistry
+) -> None:
+    """A store whose ``get_by_hash`` predates ``exclude_ids``."""
+    docs = reg.knowledge.document_store
+    real = docs.get_by_hash
+
+    def get_by_hash(digest: str, **kwargs: Any) -> dict[str, Any] | None:
+        if kwargs:
+            msg = "get_by_hash() got an unexpected keyword argument 'exclude_ids'"
+            raise TypeError(msg)
+        return real(digest)
+
+    monkeypatch.setattr(docs, "get_by_hash", get_by_hash)
+
+
+def _archive_by_executor(reg: StoreRegistry, doc_id: str) -> None:
+    from trellis.mutate import build_curate_executor
+
+    build_curate_executor(reg, clearance="restricted").execute(  # type: ignore[arg-type]
+        Command(
+            operation=Operation.RETENTION_ARCHIVE,
+            args={"doc_id": doc_id, "reason": "withdrawn"},
+            target_id=doc_id,
+            target_type="document",
+            requested_by="test:archive",
+        )
+    )
+
+
+_Shape = tuple[str, list[str], dict[str, str]]
+
+
+def _shape_copies(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    sids = [f"doc-q{i:02d}" for i in range(60)]
+    _archived_copies(reg, X_TEXT, *sids)
+    return "restricted", sids, {}
+
+
+def _shape_mixed(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    sids = [f"doc-q{i:02d}" for i in range(60)]
+    for i, sid in enumerate(sids):
+        _archived_copies(reg, Y_TEXT if i % 3 == 0 else X_TEXT, sid)
+    return "restricted", sids, {}
+
+
+def _shape_hidden(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    for i in range(20):
+        reg.knowledge.document_store.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+    sids = [f"doc-q{i:02d}" for i in range(60)]
+    _archived_copies(reg, X_TEXT, *sids)
+    return "confidential", sids, {}
+
+
+def _successor_batch(
+    reg: StoreRegistry, patch: pytest.MonkeyPatch, plain: list[str]
+) -> tuple[str, dict[str, str]]:
+    pid, old, s2 = _finish_past_a_lowered_successor(patch, reg, stamped=False)
+    for sid in plain:
+        reg.knowledge.document_store.put(sid, X_TEXT, {})
+    _archive_by_cli(patch, reg, s2, *plain)
+    return s2, {s2: "<S2>", old: "<OLD>", pid: "<PID>"}
+
+
+def _shape_successor(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    s2, subs = _successor_batch(reg, patch, ["doc-p0", "doc-p1"])
+    return "restricted", ["doc-p0", s2, "doc-p1"], subs
+
+
+def _shape_old_signature(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    s2, subs = _successor_batch(reg, patch, ["doc-p0", "doc-p1"])
+    _old_signature_get_by_hash(patch, reg)
+    return "restricted", ["doc-p0", s2, "doc-p1"], subs
+
+
+def _shape_duplicates_and_refusals(
+    reg: StoreRegistry, patch: pytest.MonkeyPatch
+) -> _Shape:
+    s2, subs = _successor_batch(reg, patch, ["doc-p0", "doc-p1", "doc-p2"])
+    sids = ["doc-p0", "doc-p0", s2, "doc-p1", "doc-nope", "doc-p0", s2, "doc-p2"]
+    return "restricted", sids, subs
+
+
+def _shape_restamp(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    """A restored successor re-stamps a target that is itself a holder."""
+    docs = reg.knowledge.document_store
+    stamp = Lifecycle(state="superseded", superseded_by="doc-succ")
+    docs.put("doc-tgt", X_TEXT, {LIFECYCLE_KEY: stamp.model_dump(mode="json")})
+    docs.put("doc-succ", X_TEXT, {})
+    _archive_by_executor(reg, "doc-succ")
+    _archived_copies(reg, X_TEXT, "doc-q0", "doc-q1", "doc-q2")
+    return "restricted", ["doc-q0", "doc-succ", "doc-q1", "doc-q2"], {}
+
+
+def _shape_transient_error(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    """One ``get_by_hash`` fails once mid-walk; the next walk asks again."""
+    docs = reg.knowledge.document_store
+    sids = [f"doc-q{i}" for i in range(6)]
+    _archived_copies(reg, X_TEXT, *sids)
+    real = docs.get_by_hash
+    fired = [False]
+
+    def flaky(digest: str, **kwargs: Any) -> dict[str, Any] | None:
+        if not fired[0] and len(kwargs.get("exclude_ids", ())) == 2:
+            fired[0] = True
+            msg = "connection reset"
+            raise RuntimeError(msg)
+        return real(digest, **kwargs)
+
+    patch.setattr(docs, "get_by_hash", flaky)
+    return "restricted", sids, {}
+
+
+def _small_bound(clearance: str) -> Any:
+    def shape(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+        """Hidden holders interleaved with copies past a bound of 2."""
+        patch.setattr(retention_mod, "MAX_HASH_HOLDERS", 2)
+        docs = reg.knowledge.document_store
+        sids = []
+        for i in range(8):
+            if i % 2:
+                docs.put(f"doc-h{i}", X_TEXT, _restricted_meta())
+            sids.append(f"doc-q{i}")
+            _archived_copies(reg, X_TEXT, f"doc-q{i}")
+        docs.put("doc-live-late", X_TEXT, {})
+        return clearance, list(reversed(sids)), {}
+
+    return shape
+
+
+def _shape_chunks(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    """A chunk holder is judged by its parent's label."""
+    from trellis.ingest_corpus.models import chunk_doc_id
+
+    docs = reg.knowledge.document_store
+    docs.put("doc-par-hidden", "parent body", _restricted_meta())
+    docs.put("doc-par-open", "parent body two", {})
+    docs.put(chunk_doc_id("doc-par-hidden", 0), X_TEXT, {})
+    _archived_copies(reg, X_TEXT, chunk_doc_id("doc-par-open", 0), "doc-q0", "doc-q1")
+    return "confidential", ["doc-q0", chunk_doc_id("doc-par-open", 0), "doc-q1"], {}
+
+
+def _precedent(node_hidden: bool) -> Any:
+    def shape(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+        """A promoted precedent's row is judged by its graph node."""
+        meta = (
+            {"data_classification": {"sensitivity": "restricted"}}
+            if node_hidden
+            else {}
+        )
+        _precedent_holder(reg, node_meta=meta)
+        _archived_copies(reg, X_TEXT, "doc-q0", "doc-q1", "doc-q2")
+        _archived_copies(reg, Y_TEXT, "doc-y0")
+        return "confidential", ["doc-q0", "doc-y0", "doc-q1", "doc-q2"], {}
+
+    return shape
+
+
+def _shape_read_fault(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    sids = ["doc-q0", "doc-q1", "doc-q2"]
+    _archived_copies(reg, X_TEXT, *sids)
+    _fault_the_re_read_of(patch, reg, "doc-q1")
+    return "restricted", sids, {}
+
+
+def _shape_text_rewrite(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    _archived_copies(reg, X_TEXT, "doc-q0", "doc-q1")
+    _archived_copies(reg, Y_TEXT, "doc-y0", "doc-y1")
+    _rewrite_text_on_put(patch, reg, "doc-q1", Y_TEXT)
+    return "restricted", ["doc-y0", "doc-q0", "doc-q1", "doc-y1"], {}
+
+
+def _shape_text_rewrite_unseen(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    """As ``text_rewrite``, but no earlier walk returned the rewritten row:
+    its write moves it into a text whose answers are already cached."""
+    _archived_copies(reg, X_TEXT, "doc-q1")
+    _archived_copies(reg, Y_TEXT, "doc-y0", "doc-y1")
+    _rewrite_text_on_put(patch, reg, "doc-q1", Y_TEXT)
+    return "restricted", ["doc-y0", "doc-q1", "doc-y1"], {}
+
+
+def _without_cache_logs(blob: str) -> str:
+    """``blob`` less the cache's own fault log, which a walk with no cache
+    cannot emit; the direct read-fault test pins that line."""
+    data = json.loads(blob)
+    data["logs"] = [
+        e for e in data["logs"] if e["event"] != "restore_holder_cache_refresh_failed"
+    ]
+    return json.dumps(data, sort_keys=True)
+
+
+_EQUIVALENCE_SHAPES = {
+    "copies": _shape_copies,
+    "mixed": _shape_mixed,
+    "hidden": _shape_hidden,
+    "successor": _shape_successor,
+    "old_signature": _shape_old_signature,
+    "duplicates_and_refusals": _shape_duplicates_and_refusals,
+    "restamp": _shape_restamp,
+    "transient_error": _shape_transient_error,
+    "small_bound_confidential": _small_bound("confidential"),
+    "small_bound_internal": _small_bound("internal"),
+    "chunks": _shape_chunks,
+    "precedent_hidden": _precedent(True),
+    "precedent_open": _precedent(False),
+    "read_fault": _shape_read_fault,
+    "text_rewrite": _shape_text_rewrite,
+    "text_rewrite_unseen": _shape_text_rewrite_unseen,
+}
+
+
+class TestRestoreAsksEachTextOncePerBatch:
+    """#1401: a batch's holder walks share its ``get_by_hash`` answers, and
+    what each item is told is what a walk asking the store afresh is told."""
+
+    def test_a_bulk_batch_asks_the_store_about_one_text_a_bounded_number_of_times(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sids = [f"doc-bp{i:03d}" for i in range(120)]
+        _archived_copies(registry, X_TEXT, *sids)
+        calls = _count_hash_reads(monkeypatch, registry)
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 120 item(s)" in result.message
+        # The bound, the probe past it, and the first answer: once per batch.
+        assert calls[0] == retention_mod.MAX_HASH_HOLDERS + 2
+        assert len(_duplicate_warnings(result)) == len(sids)
+
+    def test_hidden_holders_cost_one_read_each_per_batch_not_per_item(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counts = []
+        for k in (0, 30):
+            reg = _fresh_registry(tmp_path, f"c{k}", monkeypatch)
+            docs = reg.knowledge.document_store
+            for i in range(k):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+            sids = [f"doc-r{i:02d}" for i in range(10)]
+            _archived_copies(reg, X_TEXT, *sids)
+            calls = _count_hash_reads(monkeypatch, reg)
+            result = _restore_many(reg, sids, "confidential")
+            assert result.status is CommandStatus.SUCCESS, result.message
+            counts.append(calls[0])
+        assert counts[1] - counts[0] == 30
+
+    def test_an_item_restored_earlier_is_a_live_holder_for_a_later_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        """(a) The first item's walk read the second and third archived; the
+        third is still told the second is live once the batch restored it."""
+        _archived_copies(registry, X_TEXT, "doc-copy-a", "doc-copy-b", "doc-copy-c")
+        result = _restore_many(registry, ["doc-copy-a", "doc-copy-b", "doc-copy-c"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _warning_for(result, "doc-copy-a") == []
+        (second,) = _warning_for(result, "doc-copy-b")
+        assert "live document(s) doc-copy-a already hold" in second
+        (third,) = _warning_for(result, "doc-copy-c")
+        assert "live document(s) doc-copy-a, doc-copy-b already hold" in third
+
+    def test_a_holder_restored_mid_batch_refuses_a_later_successor(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(b) A plain item's warning walk read the holder archived; the batch
+        then restores that holder, and rule 3, judged before the successor's
+        write, still counts it live."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        docs = registry.knowledge.document_store
+        docs.put("doc-d-plain", X_TEXT, {})
+        docs.put("doc-h-plain", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, s2, "doc-d-plain", "doc-h-plain")
+        result = _restore_many(registry, ["doc-d-plain", "doc-h-plain", s2])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 2 item(s)" in result.message
+        (refused,) = _restore_refusals(registry)
+        assert refused["item_id"] == s2
+        assert refused["code"] == "retention_restore_successor_text_live"
+        assert (
+            "live document(s) doc-d-plain, doc-h-plain already hold"
+            in refused["message"]
+        )
+
+    def test_mixed_texts_in_one_batch_are_walked_apart(
+        self, registry: StoreRegistry
+    ) -> None:
+        """(c) Two texts interleaved: each item is told only of its own text."""
+        _archived_copies(registry, X_TEXT, "doc-x1", "doc-x2")
+        _archived_copies(registry, Y_TEXT, "doc-y1", "doc-y2")
+        result = _restore_many(registry, ["doc-x1", "doc-y1", "doc-x2", "doc-y2"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _warning_for(result, "doc-x1") == []
+        assert _warning_for(result, "doc-y1") == []
+        (x2,) = _warning_for(result, "doc-x2")
+        assert "live document(s) doc-x1 already hold" in x2
+        (y2,) = _warning_for(result, "doc-y2")
+        assert "live document(s) doc-y1 already hold" in y2
+
+    def test_a_second_command_does_not_reuse_the_first_ones_answers(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Answers live for one command: a holder made live between two
+        restores is seen by the second."""
+        _archived_copies(registry, X_TEXT, "doc-copy-a", "doc-copy-b", "doc-copy-c")
+        first = _restore_many(registry, ["doc-copy-a"])
+        assert _warning_for(first, "doc-copy-a") == []
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-c", X_TEXT, {})
+        second = _restore_many(registry, ["doc-copy-b"])
+        (warning,) = _warning_for(second, "doc-copy-b")
+        assert "live document(s) doc-copy-a, doc-copy-c already hold" in warning
+
+    def test_a_failed_re_read_after_a_write_drops_the_cache_not_the_batch(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The cache's re-read after a restore's write is advisory: a store
+        error there drops the cache, logs its type only, and the batch goes on
+        as if the walk had asked the store every time."""
+        sids = ["doc-q0", "doc-q1", "doc-q2"]
+        _archived_copies(registry, X_TEXT, *sids)
+        _fault_the_re_read_of(monkeypatch, registry, "doc-q1")
+        reset_structlog_global_state()
+        with structlog.testing.capture_logs() as logs:
+            result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 3 item(s)" in result.message
+        (third,) = _warning_for(result, "doc-q2")
+        assert "live document(s) doc-q0, doc-q1 already hold" in third
+        failed = [
+            e for e in logs if e["event"] == "restore_holder_cache_refresh_failed"
+        ]
+        assert failed == [
+            {
+                "event": "restore_holder_cache_refresh_failed",
+                "log_level": "warning",
+                "error_type": "RuntimeError",
+            }
+        ]
+        assert "connection reset" not in json.dumps(logs, default=str)
+
+    def test_a_restore_that_changes_a_rows_text_drops_every_texts_answers(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A plugin store whose write rewrites the text moves the row into
+        another text's walk; that walk is asked again, not replayed."""
+        _archived_copies(registry, X_TEXT, "doc-q0", "doc-q1")
+        _archived_copies(registry, Y_TEXT, "doc-y0", "doc-y1")
+        _rewrite_text_on_put(monkeypatch, registry, "doc-q1", Y_TEXT)
+        result = _restore_many(registry, ["doc-y0", "doc-q0", "doc-q1", "doc-y1"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (last,) = _warning_for(result, "doc-y1")
+        assert "doc-q1" in last
+        assert "doc-y0" in last
+
+    def test_a_rewrite_into_a_cached_text_is_seen_though_no_walk_returned_the_row(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The changed-hash check compares with the row as read before the
+        write, so it fires for a row no earlier walk returned, too."""
+        _archived_copies(registry, X_TEXT, "doc-q1")
+        _archived_copies(registry, Y_TEXT, "doc-y0", "doc-y1")
+        _rewrite_text_on_put(monkeypatch, registry, "doc-q1", Y_TEXT)
+        result = _restore_many(registry, ["doc-y0", "doc-q1", "doc-y1"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (last,) = _warning_for(result, "doc-y1")
+        assert "doc-q1" in last
+        assert "doc-y0" in last
+
+    def test_the_holder_count_in_a_walk_log_counts_readable_holders_only(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``holders_seen`` on the old-signature path counts holders the
+        caller may read, so a hidden holder walked first is not counted."""
+        docs = registry.knowledge.document_store
+        docs.put("doc-hid-000", X_TEXT, _restricted_meta())
+        docs.put("doc-open-a", X_TEXT, {})
+        _archived_copies(registry, X_TEXT, "doc-q0")
+        _old_signature_get_by_hash(monkeypatch, registry)
+        reset_structlog_global_state()
+        with structlog.testing.capture_logs() as logs:
+            result = _restore_many(registry, ["doc-q0"], "confidential")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        unsupported = [
+            e for e in logs if e["event"] == "restore_successor_text_walk_unsupported"
+        ]
+        assert unsupported
+        assert {e["holders_seen"] for e in unsupported} == {0}
+
+    @pytest.mark.parametrize("shape", sorted(_EQUIVALENCE_SHAPES))
+    def test_the_output_matches_a_walk_that_asks_the_store_every_time(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+    ) -> None:
+        """Byte for byte, result, events and logs, against the pre-#1401 walk
+        (a ``_HashHolders`` that replays nothing)."""
+        out = []
+        for arm in ("shared", "fresh"):
+            reg = _fresh_registry(tmp_path, f"{shape}-{arm}", monkeypatch)
+            with monkeypatch.context() as patch:
+                clearance, sids, subs = _EQUIVALENCE_SHAPES[shape](reg, patch)
+                if arm == "fresh":
+                    patch.setattr(retention_mod, "_HashHolders", _AskEveryTime)
+                blob = _normalized_restore(reg, clearance, sids, subs)
+                dropped = sum(
+                    e["event"] == "restore_holder_cache_refresh_failed"
+                    for e in json.loads(blob)["logs"]
+                )
+                # The exclusion below hides exactly the fault shape's line.
+                assert dropped == (shape == "read_fault" and arm == "shared")
+                out.append(_without_cache_logs(blob))
+        assert out[0] == out[1]
+        assert "restored" in out[0]
+        if shape == "restamp":
+            assert "re-stamped" in out[0]
