@@ -84,6 +84,7 @@ jobs:
   live-infra:
     name: live-infra (containerized Neo4j + ArcadeDB + Postgres)
     runs-on: ubuntu-latest
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
     timeout-minutes: 20
 
     services:

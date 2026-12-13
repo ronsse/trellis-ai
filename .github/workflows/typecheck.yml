@@ -11,6 +11,8 @@ jobs:
     # leg keeps that name so the matrix does not orphan the required check.
     name: ${{ matrix.python-version == '3.11' && 'typecheck' || format('typecheck ({0})', matrix.python-version) }}
     runs-on: ubuntu-latest
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
+    timeout-minutes: 10
     # The release workflow type-checks every supported Python, and each one can
     # resolve a different numpy whose stubs disagree; checking only 3.11 here let
     # a 3.12-only error reach a tag.

@@ -8,6 +8,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
+    # One value for every leg: the slowest leg's p95 was about 27 min.
+    # pyproject's faulthandler_timeout names a hung test before this ends the job.
+    timeout-minutes: 70
     strategy:
       matrix:
         include:

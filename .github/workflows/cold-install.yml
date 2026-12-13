@@ -18,6 +18,8 @@ permissions:
 jobs:
   cold-install:
     runs-on: ubuntu-latest
+    # Kept above the #1407 rule (2.5x p95): this job installs from the network, whose
+    # time varies more than the recorded runs show (#1407).
     timeout-minutes: 20
     strategy:
       fail-fast: false
