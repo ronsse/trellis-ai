@@ -312,3 +312,22 @@ class TestStreamIsResolvedAtWriteTime:
             emit("on_stderr")
 
         assert _events(stream) == ["on_stderr"]
+
+
+def test_configure_logging_removes_the_asyncio_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``trellis serve`` runs uvicorn inside the CLI process (#1394).
+
+    The CLI's root group filters the ``asyncio`` logger for the loops its
+    commands own. uvicorn owns this one, and the filter's empty ``exc_info``
+    would reach the root ``ProcessorFormatter`` in place of the traceback.
+    """
+    from trellis.logging import StoreDriverTextFilter, install_asyncio_withholding
+
+    asyncio_logger = logging.getLogger("asyncio")
+    monkeypatch.setattr(asyncio_logger, "filters", list(asyncio_logger.filters))
+    install_asyncio_withholding()
+    assert any(isinstance(f, StoreDriverTextFilter) for f in asyncio_logger.filters)
+    configure_logging()
+    assert not any(isinstance(f, StoreDriverTextFilter) for f in asyncio_logger.filters)

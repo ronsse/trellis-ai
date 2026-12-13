@@ -24,9 +24,12 @@ not render through get the same withholding from
 
 Tracebacks printed outside logging, by an uncaught crash, use the same
 rendering (#1387): :func:`install_crash_withholding` wraps
-``sys.excepthook`` and ``threading.excepthook`` for the ``trellis-mcp`` and
-``trellis-api`` entry points, and the CLI's root group writes it through
-:func:`write_withheld_crash` before typer's pretty exceptions can print.
+``sys.excepthook``, ``threading.excepthook`` and ``sys.unraisablehook``
+(#1394) at every entry point, and the CLI's root group writes it through
+:func:`write_withheld_crash_or_marker` before typer's pretty exceptions can
+print. Where an entry point owns its event loop,
+:func:`install_asyncio_withholding` covers asyncio's "Task exception was
+never retrieved" record too.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import contextlib
 import copy
 import logging
 import os
+import re
 import sys
 import threading
 import traceback
@@ -64,6 +68,34 @@ GUARD_FIRED_MARKER = (
     "store-driver-text guard fired: withheld text survived rendering, "
     "so the traceback was replaced"
 )
+
+#: Rendered lines the post-render guard never counts as a leak (#1398),
+#: compared by exact equality after :func:`_guard_line`, never as a
+#: substring or prefix. Each is a constant that carries no runtime data, so a
+#: withheld text equal to one discloses nothing, and each prints in a safe
+#: traceback on its own, where counting it would replace a good rendering.
+#: A line that adds a host, port, user or DSN to one of these is not equal to
+#: it and is still searched.
+_GUARD_CONSTANT_LINES: frozenset[str] = frozenset(
+    {
+        # traceback's separator above an explicit ``__cause__``: fixed text.
+        "The above exception was the direct cause of the following exception:",
+        # traceback's separator above an implicit ``__context__``: fixed text.
+        "During handling of the above exception, another exception occurred:",
+        # traceback's header line: fixed text.
+        "Traceback (most recent call last):",
+        # libpq's hint under a refused TCP connection. The host, address and
+        # port print on the line above it, never on this one.
+        "Is the server running on that host and accepting TCP/IP connections?",
+    }
+)
+
+#: A printed frame line that only marks a span (``^^^`` or ``~~^^``) under
+#: the source line above it.
+_CARET_LINE = re.compile(r"[\^~]+")
+
+#: What Python 3.13 prints in place of the middle lines of a long statement.
+_ELIDED_LINES = re.compile(r"\.\.\.<\d+ lines?>\.\.\.")
 
 #: The ``TracebackException`` fields a ``SyntaxError`` prints its location
 #: and source line from, besides ``msg``.
@@ -203,15 +235,28 @@ def _guard_line(line: str) -> str:
 def _frame_source_lines(te: traceback.TracebackException) -> set[str]:
     """The source lines *te*'s frames print, normalized by :func:`_guard_line`.
 
-    ``FrameSummary.line`` is the first line of the statement. Python 3.13
-    prints every line of a multi-line statement and keeps them in
-    ``_original_lines``, which is read when present.
+    Only lines that actually print (#1398). Python 3.11 and 3.12 print the
+    first line of a statement. Python 3.13 prints a multi-line statement's
+    significant lines and replaces the rest with ``...<N lines>...``, so its
+    ``FrameSummary._original_lines`` holds lines that never print. Each frame
+    is therefore formatted with ``StackSummary.format_frame_summary``, the
+    method ``TracebackException.format`` prints every frame with on 3.11 to
+    3.13, and its source lines are read from that output: the first line (the
+    ``File "...", line N, in name`` header), caret lines and the elision
+    marker are left out.
     """
     lines: set[str] = set()
     for frame in te.stack:
-        source = getattr(frame, "_original_lines", None) or frame.line or ""
-        lines.update(_guard_line(raw) for raw in source.splitlines())
-    lines.discard("")
+        printed = te.stack.format_frame_summary(frame)
+        if not printed:
+            continue
+        for raw in printed.splitlines()[1:]:
+            line = _guard_line(raw)
+            if not line or _CARET_LINE.fullmatch(line):
+                continue
+            if _ELIDED_LINES.fullmatch(line):
+                continue
+            lines.add(line)
     return lines
 
 
@@ -230,6 +275,7 @@ def _survives_rendering(
     skipped: a driver that raises a fixed message, as psycopg's
     ``raise e.InterfaceError("the cursor is closed")`` does, prints that
     message on its own ``raise`` line, which is source text and no secret.
+    So is a line in :data:`_GUARD_CONSTANT_LINES`, compared exactly (#1398).
     Each line of a withheld text is searched for on its own, and a line
     shorter than :data:`GUARD_MIN_CHARS` (8) characters is not searched for:
     texts such as ``""`` or ``"boom"`` occur in ordinary traceback text by
@@ -240,7 +286,7 @@ def _survives_rendering(
         return False
     for raw in rendering.splitlines():
         line = _guard_line(raw)
-        if line in frame_lines:
+        if line in frame_lines or line in _GUARD_CONSTANT_LINES:
             continue
         if any(needle in line for needle in needles):
             return True
@@ -374,14 +420,17 @@ class StoreDriverTextFilter(logging.Filter):
     Every other record passes through unchanged. It never drops a record.
 
     Attach it to a *handler*: a logger's filters do not run for records that
-    propagate to it from a child logger.
+    propagate to it from a child logger. The one logger it is attached to,
+    ``asyncio`` (:func:`install_asyncio_withholding`), is the logger asyncio
+    logs its records on.
 
     A rewritten record suits ``logging.Formatter``, which prints
     ``exc_text``. Handed later to a structlog ``ProcessorFormatter``, it
     loses its traceback: that formatter reads ``exc_info``, not ``exc_text``,
     and finds the empty triple. No shipped path reaches one: the API's
     ``ProcessorFormatter`` sits on the root handler, which this filter is
-    not attached to.
+    not attached to, and ``trellis_api.logging.configure_logging`` removes
+    the ``asyncio`` logger's filter before installing it.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -426,6 +475,25 @@ def _write_crash_fallback(exc_type: type[BaseException]) -> None:
         stream.flush()
 
 
+def write_withheld_crash_or_marker(exc: BaseException, *, header: str = "") -> bool:
+    """:func:`write_withheld_crash`, failing closed if it raises (#1398).
+
+    Writing the withheld traceback is an advisory step on a crash path, so it
+    is wrapped whole: whatever it raises, the one fixed line
+    ``<class>: <traceback withheld: rendering failed>`` is written in its
+    place and ``True`` is returned, because a raise escaping here would print
+    the crash's chain raw. Returns ``False``, having written nothing, only
+    when :func:`write_withheld_crash` found no ``StoreDriverError`` to
+    withhold. Every crash hook here and the CLI and ``extract_refresh``
+    boundaries use it.
+    """
+    try:
+        return write_withheld_crash(exc, header=header)
+    except Exception:  # wrapped whole: a raise here prints the chain raw
+        _write_crash_fallback(type(exc))
+        return True
+
+
 def _withholding_excepthook(
     previous: Callable[[type[BaseException], BaseException, TracebackType | None], Any],
 ) -> Callable[[type[BaseException], BaseException, TracebackType | None], None]:
@@ -434,12 +502,7 @@ def _withholding_excepthook(
         exc_value: BaseException,
         tb: TracebackType | None,
     ) -> None:
-        try:
-            handled = write_withheld_crash(exc_value)
-        except Exception:  # a hook that raises prints the chain raw
-            _write_crash_fallback(exc_type)
-            return
-        if not handled:
+        if not write_withheld_crash_or_marker(exc_value):
             previous(exc_type, exc_value, tb)
 
     setattr(hook, _CRASH_HOOK_MARK, True)
@@ -455,36 +518,100 @@ def _withholding_threading_excepthook(
             previous(args)
             return
         name = args.thread.name if args.thread is not None else threading.get_ident()
-        try:
-            handled = write_withheld_crash(
-                exc_value, header=f"Exception in thread {name}:\n"
-            )
-        except Exception:  # a hook that raises prints the chain raw
-            _write_crash_fallback(args.exc_type)
-            return
-        if not handled:
+        header = f"Exception in thread {name}:\n"
+        if not write_withheld_crash_or_marker(exc_value, header=header):
             previous(args)
 
     setattr(hook, _CRASH_HOOK_MARK, True)
     return hook
 
 
-def install_crash_withholding() -> None:
-    """Withhold driver text from uncaught crash tracebacks (#1387).
+def _unraisable_header(unraisable: Any) -> str:
+    """The line ``sys.__unraisablehook__`` prints above the traceback."""
+    err_msg = unraisable.err_msg or "Exception ignored in"
+    if unraisable.object is None:
+        return f"{err_msg}:\n"
+    try:
+        shown = repr(unraisable.object)
+    except Exception:  # what the default hook prints for a failing repr()
+        shown = "<object repr() failed>"
+    return f"{err_msg}: {shown}\n"
 
-    Wraps ``sys.excepthook`` and ``threading.excepthook``: a crash whose
-    traceback prints a ``StoreDriverError`` is written by
-    :func:`write_withheld_crash`, and any other goes to the hook that was
-    installed before, so its output is unchanged. Idempotent. Call it where
-    a process starts (the ``trellis-mcp`` and ``trellis-api`` console-script
-    functions), not at import of a library module. The CLI does not use it:
-    typer replaces ``sys.excepthook`` on every call, so the root group
-    withholds there instead.
+
+def _withholding_unraisablehook(
+    previous: Callable[[Any], Any],
+) -> Callable[[Any], None]:
+    # ``Any`` because ``sys.UnraisableHookArgs`` is a typeshed-only name.
+    def hook(unraisable: Any) -> None:
+        exc_value = unraisable.exc_value
+        if exc_value is None:
+            previous(unraisable)
+            return
+        header = _unraisable_header(unraisable)
+        if not write_withheld_crash_or_marker(exc_value, header=header):
+            previous(unraisable)
+
+    setattr(hook, _CRASH_HOOK_MARK, True)
+    return hook
+
+
+def install_crash_withholding() -> None:
+    """Withhold driver text from uncaught crash tracebacks (#1387, #1394).
+
+    Wraps ``sys.excepthook``, ``threading.excepthook`` and
+    ``sys.unraisablehook``: a crash whose traceback prints a
+    ``StoreDriverError`` is written by :func:`write_withheld_crash_or_marker`,
+    and any other goes to the hook that was installed before, so its output
+    is unchanged. Idempotent. Call it where a process starts (the
+    ``trellis-mcp``, ``trellis-api`` and ``trellis-session-capture`` entry
+    functions and ``python -m trellis_cli.extract_refresh``), not at import
+    of a library module. The CLI calls it from its root group's ``invoke``:
+    ``Typer.__call__`` replaces ``sys.excepthook`` with typer's own hook on
+    every call, before ``invoke`` runs, so installing there wraps typer's
+    hook, and a crash the group does not catch (a ``BaseExceptionGroup``)
+    still prints withheld.
     """
     if not getattr(sys.excepthook, _CRASH_HOOK_MARK, False):
         sys.excepthook = _withholding_excepthook(sys.excepthook)
     if not getattr(threading.excepthook, _CRASH_HOOK_MARK, False):
         threading.excepthook = _withholding_threading_excepthook(threading.excepthook)
+    if not getattr(sys.unraisablehook, _CRASH_HOOK_MARK, False):
+        sys.unraisablehook = _withholding_unraisablehook(sys.unraisablehook)
+
+
+#: The stdlib logger asyncio's default exception handler logs on.
+_ASYNCIO_LOGGER = "asyncio"
+
+
+def install_asyncio_withholding() -> None:
+    """Withhold driver text from asyncio's unretrieved-task record (#1394).
+
+    asyncio's default exception handler logs "Task exception was never
+    retrieved" on the ``asyncio`` logger with ``exc_info``. This adds
+    :class:`StoreDriverTextFilter` to that *logger*, so the record is
+    withheld before any handler sees it, whichever handler that is.
+    Idempotent.
+
+    Call it only where the entry point owns its event loop: the CLI (whose
+    commands run ``asyncio.run``), ``python -m trellis_cli.extract_refresh``
+    and ``trellis-session-capture``. Not under uvicorn or the MCP framework,
+    which own their loops: the API's root handler renders through structlog's
+    ``ProcessorFormatter``, which reads ``exc_info`` and would print the
+    filter's empty triple instead of the traceback, so
+    ``trellis_api.logging.configure_logging`` removes the filter with
+    :func:`remove_asyncio_withholding` (``trellis serve`` starts uvicorn
+    inside the CLI process).
+    """
+    logger = logging.getLogger(_ASYNCIO_LOGGER)
+    if not any(isinstance(f, StoreDriverTextFilter) for f in logger.filters):
+        logger.addFilter(StoreDriverTextFilter())
+
+
+def remove_asyncio_withholding() -> None:
+    """Undo :func:`install_asyncio_withholding`; a no-op when it is absent."""
+    logger = logging.getLogger(_ASYNCIO_LOGGER)
+    for f in [f for f in logger.filters if isinstance(f, StoreDriverTextFilter)]:
+        logger.removeFilter(f)
 
 
 def _attach_filter(handler: logging.Handler) -> None:
@@ -691,10 +818,13 @@ __all__ = [
     "WITHHELD_MESSAGE",
     "StoreDriverTextFilter",
     "configure_stderr_logging",
+    "install_asyncio_withholding",
     "install_crash_withholding",
     "install_store_driver_filter",
     "lazy_stderr_stream",
+    "remove_asyncio_withholding",
     "uvicorn_log_config",
     "withhold_store_driver_text",
     "write_withheld_crash",
+    "write_withheld_crash_or_marker",
 ]

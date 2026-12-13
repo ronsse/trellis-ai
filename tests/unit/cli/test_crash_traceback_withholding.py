@@ -5,29 +5,36 @@ Typer's pretty exceptions print every exception's message even with
 every call, so the root group writes the withheld plain traceback itself and
 exits ``1``. A crash with no ``StoreDriverError`` in it still reaches typer.
 
+#1394: the group also installs the thread, unraisable and ``sys.excepthook``
+hooks and the asyncio filter, so a ``BaseExceptionGroup`` the group does not
+catch, a crash in a thread, an unraisable exception and an unretrieved task
+exception print withheld. #1398: a raise while writing the withheld
+traceback writes a fixed marker and still exits ``1``.
+
 ``trellis admin version`` is the crashing command: ``trellis.core.base.get_version``,
 which it imports when it runs, is patched to raise.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 import textwrap
-from typing import TYPE_CHECKING, NoReturn
+import threading
+from typing import NoReturn
 
+import pytest
 from typer.testing import CliRunner
 
 import trellis.core.base as core_base
+import trellis.logging as trellis_logging_mod
 from tests.cli_output import plain
 from tests.integration._live_server import repo_src_pythonpath
 from trellis.errors import StoreDriverError
 from trellis.logging import GUARD_FIRED_MARKER, WITHHELD_MESSAGE
 from trellis_cli.main import app
-
-if TYPE_CHECKING:
-    import pytest
 
 # Obviously fake, and joined at runtime so no scanner reads a literal.
 _PASSWORD = "SECRET" + "PW"
@@ -35,6 +42,16 @@ _DSN = "postgresql://u:" + _PASSWORD + "@h/db"
 _ORDINARY = "ordinary crash text 7c2e"
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _restore_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each invoke installs the crash hooks; the process gets its own back."""
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(sys, "unraisablehook", sys.unraisablehook)
+    asyncio_logger = logging.getLogger("asyncio")
+    monkeypatch.setattr(asyncio_logger, "filters", list(asyncio_logger.filters))
 
 
 def _raise_chained_from_driver_error() -> NoReturn:
@@ -139,11 +156,9 @@ _ENTRY = textwrap.dedent(
     from trellis_cli.main import app
 
     DSN = "postgresql://u:" + "SECRET" + "PW" + "@h/db"
-    WITH_DRIVER = sys.argv.pop() == "driver"
+    MODE = sys.argv.pop()
 
-    def crash():
-        if not WITH_DRIVER:
-            raise RuntimeError("ordinary crash text 7c2e")
+    def chained():
         try:
             try:
                 text = f"connection to {DSN} failed"
@@ -157,6 +172,38 @@ _ENTRY = textwrap.dedent(
                 ) from driver
         except StoreDriverError as wrapped:
             raise RuntimeError("version lookup gave up") from wrapped
+
+    def crash():
+        if MODE == "ordinary":
+            raise RuntimeError("ordinary crash text 7c2e")
+        if MODE == "group":
+            try:
+                chained()
+            except RuntimeError as exc:
+                raise BaseExceptionGroup("interrupted", [KeyboardInterrupt(), exc])
+        if MODE == "interrupt":
+            raise KeyboardInterrupt
+        if MODE == "asyncio":
+            import asyncio
+            import gc
+            import logging
+
+            # A root handler, as a command or library may add one.
+            logging.basicConfig()
+
+            async def main():
+                task = asyncio.get_running_loop().create_task(_async_crash())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                del task
+
+            async def _async_crash():
+                chained()
+
+            asyncio.run(main())
+            gc.collect()
+            return "0.0.0"
+        chained()
 
     core_base.get_version = crash
     sys.argv = ["trellis", "admin", "version"]
@@ -200,3 +247,144 @@ def test_the_console_entry_still_uses_typer_for_an_ordinary_crash() -> None:
     # Typer's rich rendering, not the plain one this fix writes.
     assert "Traceback (most recent call last)" in err
     assert "╭" in err
+
+
+def test_a_failing_withheld_write_prints_the_marker_and_exits_1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The group's write is wrapped whole, as the hooks' are (#1398)."""
+
+    def _broken(_exc: BaseException) -> NoReturn:
+        msg = "walk failed"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(core_base, "get_version", _raise_chained_from_driver_error)
+    monkeypatch.setattr(trellis_logging_mod, "_withheld_rendering", _broken)
+    result = runner.invoke(app, ["admin", "version"])
+    assert result.exit_code == 1
+    assert plain(result.output) == (
+        "RuntimeError: <traceback withheld: rendering failed>\n"
+    )
+
+
+def _raise_group_over_driver_error() -> NoReturn:
+    try:
+        _raise_chained_from_driver_error()
+    except RuntimeError as crash:
+        msg = "command interrupted"
+        raise BaseExceptionGroup(msg, [KeyboardInterrupt(), crash]) from None
+
+
+def test_a_base_exception_group_reaches_the_withholding_hook(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not an ``Exception``: the group lets it pass, and the hook prints it (#1394).
+
+    ``CliRunner`` re-raises a ``BaseException`` it does not handle, so the
+    test hands it to ``sys.excepthook`` as the interpreter would.
+    """
+    monkeypatch.setattr(core_base, "get_version", _raise_group_over_driver_error)
+    with pytest.raises(BaseExceptionGroup) as raised:
+        runner.invoke(app, ["admin", "version"])
+    exc = raised.value
+    sys.excepthook(type(exc), exc, exc.__traceback__)
+    err = plain(capsys.readouterr().err)
+    assert _PASSWORD not in err
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in err
+    assert "BaseExceptionGroup: command interrupted" in err
+    assert GUARD_FIRED_MARKER not in err
+
+
+def test_a_keyboard_interrupt_below_one_keeps_its_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Click's exit ``130``, as before; no traceback is printed."""
+
+    def _interrupt() -> NoReturn:
+        try:
+            _raise_chained_from_driver_error()
+        except RuntimeError as crash:
+            raise KeyboardInterrupt from crash
+
+    monkeypatch.setattr(core_base, "get_version", _interrupt)
+    result = runner.invoke(app, ["admin", "version"])
+    out = plain(result.output)
+    assert result.exit_code == 130
+    assert "Traceback" not in out
+    assert _PASSWORD not in out
+
+
+def test_a_thread_crash_in_a_command_is_withheld(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The group installs ``threading.excepthook`` too (#1394)."""
+
+    def _crash_in_a_thread() -> str:
+        thread = threading.Thread(
+            target=_raise_chained_from_driver_error, name="cli-worker"
+        )
+        thread.start()
+        thread.join()
+        return "0.0.0"
+
+    monkeypatch.setattr(core_base, "get_version", _crash_in_a_thread)
+    result = runner.invoke(app, ["admin", "version"])
+    assert result.exit_code == 0
+    # The hook writes to ``sys.stderr``, which ``CliRunner`` captures.
+    err = plain(result.output + capsys.readouterr().err)
+    assert "Exception in thread cli-worker:\nTraceback" in err
+    assert _PASSWORD not in err
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in err
+
+
+class _DropsAChainedCrash:
+    def __del__(self) -> None:
+        _raise_chained_from_driver_error()
+
+
+def test_an_unraisable_exception_in_a_command_is_withheld(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """And ``sys.unraisablehook`` (#1394)."""
+
+    def _drop_one() -> str:
+        dropped = _DropsAChainedCrash()
+        del dropped
+        return "0.0.0"
+
+    monkeypatch.setattr(core_base, "get_version", _drop_one)
+    result = runner.invoke(app, ["admin", "version"])
+    assert result.exit_code == 0
+    err = plain(result.output + capsys.readouterr().err)
+    assert "Exception ignored in: <function _DropsAChainedCrash.__del__" in err
+    assert _PASSWORD not in err
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in err
+
+
+def test_a_base_exception_group_at_the_console_entry_is_withheld() -> None:
+    """Printed by the interpreter through the hook the group installed (#1394)."""
+    done = _run_entry("group")
+    err = plain(done.stderr)
+    assert done.returncode == 1, err
+    assert _PASSWORD not in err
+    assert _PASSWORD not in plain(done.stdout)
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in err
+    assert "BaseExceptionGroup: interrupted" in err
+
+
+def test_a_keyboard_interrupt_at_the_console_entry_keeps_its_exit_code() -> None:
+    """Click's exit ``130``, unchanged by the hooks."""
+    done = _run_entry("interrupt")
+    err = plain(done.stderr)
+    assert done.returncode == 130, err
+    assert "Traceback" not in err
+
+
+def test_an_unretrieved_task_exception_in_a_command_is_withheld() -> None:
+    """The CLI's commands own their loops, so asyncio's logger is filtered (#1394)."""
+    done = _run_entry("asyncio")
+    err = plain(done.stderr)
+    assert done.returncode == 0, err
+    assert "Task exception was never retrieved" in err
+    assert _PASSWORD not in err
+    assert f"ConnectionError: {WITHHELD_MESSAGE}" in err

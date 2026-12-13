@@ -73,7 +73,11 @@ from typing import Any
 
 import structlog
 
-from trellis.logging import lazy_stderr_stream, withhold_store_driver_text
+from trellis.logging import (
+    lazy_stderr_stream,
+    remove_asyncio_withholding,
+    withhold_store_driver_text,
+)
 
 #: Uvicorn loggers we route through structlog. ``uvicorn`` is the
 #: lifecycle/startup logger, ``uvicorn.error`` is general output, and
@@ -167,6 +171,11 @@ def configure_logging() -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)
+    # ``trellis serve`` runs this inside the CLI process, whose root group
+    # filtered asyncio's logger for the loops CLI commands own. uvicorn owns
+    # this loop, and that filter's empty ``exc_info`` triple would print here
+    # in place of the traceback this chain already withholds (#1394).
+    remove_asyncio_withholding()
 
     for name in _UVICORN_LOGGERS:
         uvicorn_logger = logging.getLogger(name)

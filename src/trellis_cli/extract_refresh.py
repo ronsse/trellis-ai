@@ -49,8 +49,9 @@ from trellis.extract.sources import SourceEntry, load_sources
 from trellis.extract.trace_ingest_hook import extract_trace_batch
 from trellis.logging import (
     configure_stderr_logging,
+    install_asyncio_withholding,
     install_crash_withholding,
-    write_withheld_crash,
+    write_withheld_crash_or_marker,
 )
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import CommandResult, CommandStatus
@@ -928,14 +929,22 @@ def _main() -> None:
     ``sys.excepthook`` on every call, replacing any hook installed before
     it. So a crash whose chain prints a ``StoreDriverError`` is caught here,
     printed withheld, and exits ``1``; every other crash propagates to
-    typer's rendering. The hooks are installed as well, for threads.
+    typer's rendering. If writing the withheld traceback raises, a fixed
+    marker line is written in its place and the exit is still ``1`` (#1398).
+    The hooks are installed as well, for threads and unraisable exceptions,
+    and the asyncio filter, since the command runs its own event loop.
+
+    ``except Exception``, never ``BaseException``: ``extract_app()`` turns a
+    deliberate ``typer.Exit`` into ``SystemExit`` carrying its code, and one
+    raised inside an ``except StoreDriverError`` must keep that code.
     """
     install_crash_withholding()
+    install_asyncio_withholding()
     configure_stderr_logging()
     try:
         extract_app()
     except Exception as exc:
-        if not write_withheld_crash(exc):
+        if not write_withheld_crash_or_marker(exc):
             raise
         sys.exit(1)
 
