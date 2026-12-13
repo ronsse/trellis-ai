@@ -495,7 +495,9 @@ class TestAForgedSuccessorIsNeverApplied:
     so the event-log ownership rule is tested past the door.
     """
 
-    @pytest.mark.parametrize("key", ["correction_proposal_id", "correction_of"])
+    @pytest.mark.parametrize(
+        "key", ["correction_proposal_id", "correction_of", "correction_evidence_uri"]
+    )
     def test_save_memory_refuses_the_correction_keys(
         self, temp_registry: StoreRegistry, key: str
     ) -> None:

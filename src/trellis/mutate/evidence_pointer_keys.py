@@ -8,11 +8,12 @@ carries ``metadata.evidence_ref`` becomes the successor another item's
 reach an item other than the document, so a caller does not get to set them.
 Each has a governed writer, named in its refusal message.
 
-``correction_proposal_id`` and ``correction_of`` are refused the same way, as
-defence in depth: ``trellis curate corrections apply`` writes them on the
-successor it stores, as a note for people. Its ownership rule reads only the
-``CORRECTION_APPLY_STARTED`` events, never these keys, and its write goes
-through the executor directly, not through any door below.
+``correction_proposal_id``, ``correction_of`` and ``correction_evidence_uri``
+are refused the same way, as defence in depth: ``trellis curate corrections
+apply`` writes them on the successor it stores, as a note for people. Its
+ownership rule reads only the ``CORRECTION_APPLY_STARTED`` events, never these
+keys, and its write goes through the executor directly, not through any door
+below.
 
 The handler cannot hold this rule for every door:
 ``save_memory(supersedes=)`` stamps a document's ``lifecycle`` through
@@ -85,6 +86,12 @@ DOCUMENT_POINTER_REFUSALS: Final[dict[str, str]] = {
         "trellis curate corrections apply writes it, on the successor it "
         "stores. Propose a correction with MCP propose_correction. "
         "Nothing was written"
+    ),
+    "correction_evidence_uri": (
+        "metadata.correction_evidence_uri may not be set on a document write: "
+        "only trellis curate corrections apply writes it, on the successor it "
+        "stores. Propose a correction with MCP "
+        "propose_correction(evidence_uri=...). Nothing was written"
     ),
 }
 

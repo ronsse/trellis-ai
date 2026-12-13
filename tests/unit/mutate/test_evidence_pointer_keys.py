@@ -130,6 +130,28 @@ class TestRestoreForm:
         )
 
 
+#: The notes ``trellis curate corrections apply`` writes on a successor, read by
+#: hand from ``_successor_metadata`` (#1404), not from the table under test.
+CORRECTION_KEYS = ("correction_of", "correction_proposal_id", "correction_evidence_uri")
+
+
+class TestTheCorrectionNotes:
+    @pytest.mark.parametrize("key", CORRECTION_KEYS)
+    def test_strict_refuses_each_with_its_own_words(self, key):
+        refusal = pointer_key_refusal({key: "corr-anything"}, strict=True)
+        assert refusal is not None
+        assert refusal.key == key
+        assert refusal.message.startswith(f"metadata.{key} may not be set")
+        assert "trellis curate corrections apply" in refusal.message
+        assert refusal.message.endswith("Nothing was written")
+
+    @pytest.mark.parametrize("key", CORRECTION_KEYS)
+    def test_the_restore_form_accepts_only_the_stored_value(self, key):
+        assert pointer_key_refusal({key: "a"}) is not None
+        assert pointer_key_refusal({key: "a"}, stored_metadata={key: "b"}) is not None
+        assert pointer_key_refusal({key: "a"}, stored_metadata={key: "a"}) is None
+
+
 def _command(args, *, target_id=None, idempotency_key=None):
     """The command a door builds from ``args``, as the doors build it."""
     return build_evidence_ingest_command_from_args(
