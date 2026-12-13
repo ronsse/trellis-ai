@@ -565,6 +565,81 @@ class TestSeedWarning:
         events = [event for _level, event, _kw in recorded]
         assert "minhash_index_seed_all_archived" not in events
 
+    def test_a_bound_one_row_short_of_the_store_still_warns(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1402 item 3: the walk saw every row but one, and that one is live.
+
+        Stored 3, bound 2: the newest-first walk reads the two archived rows
+        and stops before the oldest, live one. It pins the comparison at the
+        edge, ``archived == stored - 1``, where ``archived + 1 >= stored``
+        would read the store as all archived.
+        """
+        store = temp_registry.knowledge.document_store
+        store.put("live-old", _TEXT)
+        store.put("arch-new-1", _NEAR_B)
+        store.put("arch-new-2", "an invented, unrelated archived note, again")
+        _archive(temp_registry, "arch-new-1")
+        _archive(temp_registry, "arch-new-2")
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "2")
+        recorded = self._record(monkeypatch)
+
+        index = server_mod._get_minhash_index(temp_registry)
+
+        assert index.size == 0
+        (fields,) = [
+            kw
+            for level, event, kw in recorded
+            if (level, event) == ("warning", "minhash_index_seed_empty")
+        ]
+        assert fields["archived_rows"] == 2
+        assert fields["rows_read"] == 2
+        assert fields["stored_documents"] == 3
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_all_archived" not in events
+
+    def test_overlapping_pages_that_skip_a_live_row_still_warn(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1402 item 4: the distinct tally decides, never ``rows_read``.
+
+        Offset paging over a tie-prone order can repeat a row and skip
+        another. Here the second page repeats an archived row and the live
+        row is never listed: three rows read against three stored, but only
+        two distinct, both archived. ``rows_read >= stored`` would call that
+        store all archived while a live row went unindexed.
+        """
+        store = temp_registry.knowledge.document_store
+        store.put("live-1", _TEXT)
+        store.put("arch-1", _NEAR_B)
+        store.put("arch-2", "an invented, unrelated archived note, again")
+        _archive(temp_registry, "arch-1")
+        _archive(temp_registry, "arch-2")
+        listing = [store.get("arch-1"), store.get("arch-2"), store.get("arch-2")]
+        assert all(row is not None for row in listing)
+        monkeypatch.setattr(wiring_mod, "_MINHASH_SEED_PAGE_SIZE", 2)
+        monkeypatch.setattr(
+            store,
+            "list_documents",
+            lambda *, limit, offset, include_chunks: listing[offset : offset + limit],
+        )
+        monkeypatch.setenv(MINHASH_SEED_MAX_DOCS_ENV, "500")
+        recorded = self._record(monkeypatch)
+
+        index = server_mod._get_minhash_index(temp_registry)
+
+        assert index.size == 0
+        (fields,) = [
+            kw
+            for level, event, kw in recorded
+            if (level, event) == ("warning", "minhash_index_seed_empty")
+        ]
+        assert fields["rows_read"] == 3
+        assert fields["archived_rows"] == 2
+        assert fields["stored_documents"] == 3
+        events = [event for _level, event, _kw in recorded]
+        assert "minhash_index_seed_all_archived" not in events
+
     def test_the_402_shape_listing_reads_nothing_still_warns(
         self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:

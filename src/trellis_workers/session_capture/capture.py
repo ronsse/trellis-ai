@@ -158,6 +158,10 @@ class _SweepWrites:
     #: Doc id of every record handed to the write seam so far. Reconciliation
     #: must not see these; see :func:`reconcile_pass.adjudicate`.
     flushed_doc_ids: set[str] = field(default_factory=set)
+    #: Doc id of every target a checkpoint stale-marked. Reconciliation still
+    #: judges these, as the current rows they were when the sweep began; see
+    #: :func:`reconcile_pass.adjudicate`.
+    superseded_doc_ids: set[str] = field(default_factory=set)
     #: Session ids with at least one memory that landed.
     memory_sessions: set[str] = field(default_factory=set)
     #: One near-duplicate index across every write pass, so the warnings are the
@@ -470,6 +474,7 @@ def run_capture(
                         reconcile_enabled=reconcile_enabled,
                         dry_run=dry_run,
                         hidden_doc_ids=writes.flushed_doc_ids,
+                        swept_superseded=writes.superseded_doc_ids,
                         judge_system_prompt=judge_system_prompt,
                         judge_completion_tokens=judge_completion_tokens,
                         prior_context=plan.prior_context,
@@ -1155,6 +1160,7 @@ def _capture_session(
     reconcile_enabled: bool,
     dry_run: bool,
     hidden_doc_ids: AbstractSet[str] = frozenset(),
+    swept_superseded: AbstractSet[str] = frozenset(),
     judge_system_prompt: str | None = None,
     judge_completion_tokens: int | None = None,
     prior_context: str | None = None,
@@ -1252,6 +1258,7 @@ def _capture_session(
             report=report,
             dry_run=dry_run,
             hidden_doc_ids=hidden_doc_ids,
+            swept_superseded=swept_superseded,
         )
     for candidate in survivors:
         candidate.reconciliation = MARKER_PENDING
@@ -1477,6 +1484,7 @@ def _checkpoint(
         registry,
         report,
         watermark,
+        writes,
         complete=complete,
         landed=landed,
         paired=paired,
@@ -1489,6 +1497,7 @@ def _advance(
     registry: StoreRegistry,
     report: CaptureReport,
     watermark: WatermarkStore,
+    writes: _SweepWrites,
     *,
     complete: list[_PendingSession],
     landed: list[CandidateMemory],
@@ -1521,6 +1530,7 @@ def _advance(
             landed,
             report,
             vector_store=resolve_vector_store(registry),
+            stamped=writes.superseded_doc_ids,
         )
     except Exception as exc:
         for session in complete:
