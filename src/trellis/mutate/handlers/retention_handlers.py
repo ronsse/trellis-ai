@@ -617,7 +617,8 @@ class _HashHolders:
     A replayed answer is only as fresh as the batch's own writes allow, so
     every write the batch makes to a document reaches this object: a
     restore re-reads its row (:meth:`refresh`) and a re-stamp, which writes
-    through the governed executor, drops everything (:meth:`forget`). Built
+    through the governed executor, drops everything (:meth:`forget`).
+    Dropping is always safe, since the next walk asks the store again. Built
     by :meth:`RetentionRestoreHandler.handle` for one command, never shared
     across commands or callers.
     """
@@ -625,6 +626,9 @@ class _HashHolders:
     def __init__(self, registry: StoreRegistry) -> None:
         self._registry = registry
         self._answers: dict[str, list[object]] = {}
+        # Where each returned row sits, so a refresh touches only its own
+        # answers and a batch of distinct texts stays linear.
+        self._places: dict[str, list[tuple[str, int]]] = {}
 
     def answer(self, digest: str, excluded: list[str]) -> dict[str, Any] | None:
         """``get_by_hash(digest, exclude_ids=excluded)``, asked once per batch.
@@ -653,6 +657,8 @@ class _HashHolders:
         except TypeError:
             seen.append(_NO_EXCLUDE_IDS)
             raise
+        if row is not None:
+            self._places.setdefault(str(row["doc_id"]), []).append((digest, len(seen)))
         seen.append(row)
         return row
 
@@ -661,31 +667,30 @@ class _HashHolders:
 
         Called after the batch writes the row. The row keeps its place
         while its text and ``created_at`` (the store's order) are unchanged;
-        otherwise that text's answers are dropped and asked again.
+        otherwise every answer is dropped, since the row may now belong to
+        another text's walk too, and asked again.
         """
-        for digest, seen in list(self._answers.items()):
-            stale = [
-                (i, hit)
-                for i, hit in enumerate(seen)
-                if isinstance(hit, dict) and str(hit["doc_id"]) == doc_id
-            ]
-            if not stale:
-                continue
-            fresh = self._registry.knowledge.document_store.get(doc_id)
-            old = stale[0][1]
-            if (
-                fresh is None
-                or fresh.get("content_hash") != old.get("content_hash")
-                or fresh.get("created_at") != old.get("created_at")
-            ):
-                del self._answers[digest]
-                continue
-            for i, _ in stale:
-                seen[i] = fresh
+        places = self._places.get(doc_id)
+        if not places:
+            return
+        fresh = self._registry.knowledge.document_store.get(doc_id)
+        digest, step = places[0]
+        old = self._answers[digest][step]
+        if (
+            not isinstance(old, dict)
+            or fresh is None
+            or fresh.get("content_hash") != old.get("content_hash")
+            or fresh.get("created_at") != old.get("created_at")
+        ):
+            self.forget()
+            return
+        for digest, step in places:
+            self._answers[digest][step] = fresh
 
     def forget(self) -> None:
         """Drop every answer, after a write this object cannot follow."""
         self._answers.clear()
+        self._places.clear()
 
 
 def _archived_since(record: dict[str, Any]) -> datetime | None:
@@ -1277,7 +1282,7 @@ class RetentionRestoreHandler:
             except TypeError:
                 logger.warning(
                     "restore_successor_text_walk_unsupported",
-                    holders_seen=len(excluded),
+                    holders_seen=others,
                 )
                 return live, True, False
             if row is None:
@@ -1286,7 +1291,7 @@ class RetentionRestoreHandler:
             if row_id in excluded:
                 logger.warning(
                     "restore_successor_text_exclude_ids_ignored",
-                    holders_seen=len(excluded),
+                    holders_seen=others,
                 )
                 return live, False, False
             excluded.append(row_id)
@@ -1487,7 +1492,15 @@ class RetentionRestoreHandler:
                 metadata,
                 preserve_updated_at=True,
             )
-            holders.refresh(item_id)
+            try:
+                holders.refresh(item_id)
+            except Exception as exc:
+                # The row is written; a failed re-read only costs the cache.
+                holders.forget()
+                logger.warning(
+                    "restore_holder_cache_refresh_failed",
+                    error_type=type(exc).__name__,
+                )
             if not successor:
                 self._advise_duplicate_text(item_id, doc, command, holders)
             self._rebuild_cleared_stamps(item_id, record, command, restamps, holders)
