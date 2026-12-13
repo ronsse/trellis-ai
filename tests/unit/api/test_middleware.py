@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import TYPE_CHECKING, NoReturn
 
 import pytest
@@ -11,9 +10,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from tests.stdlib_logging_isolation import preserved_stdlib_logging
 from tests.structlog_isolation import reset_structlog_global_state
 from trellis.errors import StoreError, TrellisError
-from trellis_api.logging import _UVICORN_LOGGERS, configure_logging
+from trellis_api.logging import configure_logging
 from trellis_api.middleware import (
     REQUEST_ID_HEADER,
     request_id_middleware,
@@ -147,24 +147,12 @@ class TestErrorLogLines:
     def _isolate_logging(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         """Leave no configured chain, root handler or uvicorn wiring behind."""
         monkeypatch.setenv("TRELLIS_LOG_LEVEL", "INFO")
-        root = logging.getLogger()
-        root_state = (list(root.handlers), root.level)
-        uvicorn = {name: logging.getLogger(name) for name in _UVICORN_LOGGERS}
-        uvicorn_state = {
-            name: (list(lg.handlers), lg.propagate, lg.level)
-            for name, lg in uvicorn.items()
-        }
-        reset_structlog_global_state()
-        try:
-            yield
-        finally:
+        with preserved_stdlib_logging():
             reset_structlog_global_state()
-            root.handlers, level = root_state
-            root.setLevel(level)
-            for name, (handlers, propagate, lg_level) in uvicorn_state.items():
-                uvicorn[name].handlers = handlers
-                uvicorn[name].propagate = propagate
-                uvicorn[name].setLevel(lg_level)
+            try:
+                yield
+            finally:
+                reset_structlog_global_state()
 
     def test_a_typed_failure_logs_its_type_and_message_and_not_its_cause(
         self,

@@ -49,7 +49,7 @@ from trellis.logging import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from types import TracebackType
 
 # Obviously fake, and joined at runtime so no scanner reads a literal.
@@ -1009,6 +1009,28 @@ class _ListHandler(logging.Handler):
         self.lines.append(logging.Formatter().format(record))
 
 
+@pytest.fixture
+def _asyncio_logger_open(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Let an ERROR record from the ``asyncio`` logger reach its handlers.
+
+    The handler-level asserts below read nothing if the record is dropped
+    before the handler, and any test elsewhere in the worker can do that
+    by raising the root level (``configure_logging`` under
+    ``TRELLIS_LOG_LEVEL=CRITICAL`` did), disabling the logger or calling
+    ``logging.disable``. Pinning all three here keeps these tests about
+    the filter.
+    """
+    asyncio_logger = logging.getLogger("asyncio")
+    saved_level = asyncio_logger.level
+    monkeypatch.setattr(asyncio_logger, "disabled", False)
+    monkeypatch.setattr(logging.root.manager, "disable", logging.NOTSET)
+    asyncio_logger.setLevel(logging.ERROR)
+    try:
+        yield
+    finally:
+        asyncio_logger.setLevel(saved_level)
+
+
 async def _crash_in_a_task() -> NoReturn:
     raise _crash_over(_raise_connection_error)
 
@@ -1043,7 +1065,7 @@ def _report_an_unretrieved_task() -> None:
         loop.close()
 
 
-@pytest.mark.usefixtures("_restore_hooks")
+@pytest.mark.usefixtures("_restore_hooks", "_asyncio_logger_open")
 @pytest.mark.parametrize("installed", [True, False])
 @pytest.mark.parametrize(
     "leave_unretrieved",
@@ -1070,7 +1092,7 @@ def test_an_unretrieved_task_exception_is_withheld_where_the_loop_is_owned(
         _assert_withheld(out)
 
 
-@pytest.mark.usefixtures("_restore_hooks")
+@pytest.mark.usefixtures("_restore_hooks", "_asyncio_logger_open")
 def test_the_asyncio_record_survives_a_failing_filter_as_the_marker(
     render_failure: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:

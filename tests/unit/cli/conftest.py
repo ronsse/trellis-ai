@@ -8,6 +8,7 @@ from collections.abc import Iterator
 import pytest
 import structlog
 
+from tests.stdlib_logging_isolation import preserved_stdlib_logging
 from tests.structlog_isolation import clear_cached_logger_proxies
 from trellis.logging import configure_stderr_logging
 from trellis_cli.stores import _reset_registry
@@ -31,6 +32,18 @@ def _restore_asyncio_logger_filters() -> Iterator[None]:
     saved = list(asyncio_logger.filters)
     yield
     asyncio_logger.filters[:] = saved
+
+
+@pytest.fixture(autouse=True)
+def _restore_stdlib_logging() -> Iterator[None]:
+    """Put the root and uvicorn loggers back after each CLI test.
+
+    ``trellis serve`` calls ``trellis_api.logging.configure_logging``, which
+    sets the root level from this suite's ``TRELLIS_LOG_LEVEL=CRITICAL``;
+    left in place, it drops every ERROR record in later files.
+    """
+    with preserved_stdlib_logging():
+        yield
 
 
 @pytest.fixture(autouse=True)
