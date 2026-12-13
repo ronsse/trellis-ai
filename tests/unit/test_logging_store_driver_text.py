@@ -32,6 +32,7 @@ import uvicorn
 
 import trellis.logging as trellis_logging_mod
 from tests.integration._live_server import repo_src_pythonpath
+from tests.stdlib_logging_isolation import preserved_stdlib_logging
 from tests.structlog_isolation import reset_structlog_global_state
 from trellis.errors import StoreDriverError
 from trellis.logging import (
@@ -48,7 +49,7 @@ from trellis.retrieve.pack_builder import PackBuilder
 from trellis.retrieve.strategies import SearchStrategy
 from trellis.schemas.pack import PackItem
 from trellis.stores.driver_errors import store_error_from_driver
-from trellis_api.logging import _UVICORN_LOGGERS, configure_logging
+from trellis_api.logging import configure_logging
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -130,24 +131,12 @@ def _isolate_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A freshly configured chain per test, and none left behind."""
     monkeypatch.setenv("TRELLIS_LOG_LEVEL", "INFO")
     monkeypatch.delenv("TRELLIS_LOG_FORMAT", raising=False)
-    root = logging.getLogger()
-    root_state = (list(root.handlers), root.level)
-    uvicorn = {name: logging.getLogger(name) for name in _UVICORN_LOGGERS}
-    uvicorn_state = {
-        name: (list(lg.handlers), lg.propagate, lg.level)
-        for name, lg in uvicorn.items()
-    }
-    reset_structlog_global_state()
-    try:
-        yield
-    finally:
+    with preserved_stdlib_logging():
         reset_structlog_global_state()
-        root.handlers, level = root_state
-        root.setLevel(level)
-        for name, (handlers, propagate, lg_level) in uvicorn_state.items():
-            uvicorn[name].handlers = handlers
-            uvicorn[name].propagate = propagate
-            uvicorn[name].setLevel(lg_level)
+        try:
+            yield
+        finally:
+            reset_structlog_global_state()
 
 
 def _console_api() -> None:

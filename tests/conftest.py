@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import os
 import re
+import sys
+import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -131,6 +133,25 @@ def pytest_configure(config: pytest.Config) -> None:
             for marker in markers:
                 expr = _strip_not_marker(expr, marker)
     config.option.markexpr = expr
+
+
+@pytest.fixture(autouse=True)
+def _restore_crash_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the three crash hooks back after every test (#1408).
+
+    ``install_crash_withholding`` replaces ``sys.excepthook``,
+    ``threading.excepthook`` and ``sys.unraisablehook`` for the process, and
+    every entry point a test drives in-process runs it: the CLI's root group
+    on each ``CliRunner.invoke``, ``trellis_api.app.console_main`` (``trellis
+    serve``), the MCP server's and the session-capture worker's mains. Left
+    in place, a later test that checks an entry point installs them passes
+    whether or not it does, depending on collection order. Root, not the CLI
+    conftest, because ``tests/unit/api`` and ``tests/unit/mcp`` leak them too
+    and run before ``tests/unit/cli``.
+    """
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(sys, "unraisablehook", sys.unraisablehook)
 
 
 @pytest.fixture(autouse=True)
