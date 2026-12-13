@@ -4209,3 +4209,165 @@ class TestRestoreHolderWalkBoundsAndHiding:
         else:
             (warning,) = _duplicate_warnings(result)
             assert "1 other live document(s) already hold the same text" in warning
+
+
+class _AskEveryTime(retention_mod._HashHolders):
+    """The holder walk as it ran before #1401: every answer from the store."""
+
+    def answer(self, digest: str, excluded: list[str]) -> dict[str, Any] | None:
+        docs = self._registry.knowledge.document_store
+        return (
+            docs.get_by_hash(digest, exclude_ids=excluded)
+            if excluded
+            else docs.get_by_hash(digest)
+        )
+
+
+Y_TEXT = "the licence header every generated file carries"
+
+
+def _archived_copies(reg: StoreRegistry, text: str, *sids: str) -> None:
+    for sid in sids:
+        reg.knowledge.document_store.put(sid, text, {LIFECYCLE_KEY: _ARCHIVED})
+
+
+def _warning_for(result: CommandResult, sid: str) -> list[str]:
+    return [w for w in _duplicate_warnings(result) if f"{sid} was restored" in w]
+
+
+class TestRestoreAsksEachTextOncePerBatch:
+    """#1401: a batch's holder walks share its ``get_by_hash`` answers, and
+    what each item is told is what a walk asking the store afresh is told."""
+
+    def test_a_bulk_batch_asks_the_store_about_one_text_a_bounded_number_of_times(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sids = [f"doc-bp{i:03d}" for i in range(120)]
+        _archived_copies(registry, X_TEXT, *sids)
+        calls = _count_hash_reads(monkeypatch, registry)
+        result = _restore_many(registry, sids)
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 120 item(s)" in result.message
+        # The bound, the probe past it, and the first answer: once per batch.
+        assert calls[0] == retention_mod.MAX_HASH_HOLDERS + 2
+        assert len(_duplicate_warnings(result)) == len(sids)
+
+    def test_hidden_holders_cost_one_read_each_per_batch_not_per_item(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counts = []
+        for k in (0, 30):
+            reg = _fresh_registry(tmp_path, f"c{k}", monkeypatch)
+            docs = reg.knowledge.document_store
+            for i in range(k):
+                docs.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+            sids = [f"doc-r{i:02d}" for i in range(10)]
+            _archived_copies(reg, X_TEXT, *sids)
+            calls = _count_hash_reads(monkeypatch, reg)
+            result = _restore_many(reg, sids, "confidential")
+            assert result.status is CommandStatus.SUCCESS, result.message
+            counts.append(calls[0])
+        assert counts[1] - counts[0] == 30
+
+    def test_an_item_restored_earlier_is_a_live_holder_for_a_later_one(
+        self, registry: StoreRegistry
+    ) -> None:
+        """(a) The first item's walk read the second and third archived; the
+        third is still told the second is live once the batch restored it."""
+        _archived_copies(registry, X_TEXT, "doc-copy-a", "doc-copy-b", "doc-copy-c")
+        result = _restore_many(registry, ["doc-copy-a", "doc-copy-b", "doc-copy-c"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _warning_for(result, "doc-copy-a") == []
+        (second,) = _warning_for(result, "doc-copy-b")
+        assert "live document(s) doc-copy-a already hold" in second
+        (third,) = _warning_for(result, "doc-copy-c")
+        assert "live document(s) doc-copy-a, doc-copy-b already hold" in third
+
+    def test_a_holder_restored_mid_batch_refuses_a_later_successor(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(b) A plain item's warning walk read the holder archived; the batch
+        then restores that holder, and rule 3, judged before the successor's
+        write, still counts it live."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        docs = registry.knowledge.document_store
+        docs.put("doc-d-plain", X_TEXT, {})
+        docs.put("doc-h-plain", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, s2, "doc-d-plain", "doc-h-plain")
+        result = _restore_many(registry, ["doc-d-plain", "doc-h-plain", s2])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert "restored 2 item(s)" in result.message
+        (refused,) = _restore_refusals(registry)
+        assert refused["item_id"] == s2
+        assert refused["code"] == "retention_restore_successor_text_live"
+        assert (
+            "live document(s) doc-d-plain, doc-h-plain already hold"
+            in refused["message"]
+        )
+
+    def test_mixed_texts_in_one_batch_are_walked_apart(
+        self, registry: StoreRegistry
+    ) -> None:
+        """(c) Two texts interleaved: each item is told only of its own text."""
+        _archived_copies(registry, X_TEXT, "doc-x1", "doc-x2")
+        _archived_copies(registry, Y_TEXT, "doc-y1", "doc-y2")
+        result = _restore_many(registry, ["doc-x1", "doc-y1", "doc-x2", "doc-y2"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _warning_for(result, "doc-x1") == []
+        assert _warning_for(result, "doc-y1") == []
+        (x2,) = _warning_for(result, "doc-x2")
+        assert "live document(s) doc-x1 already hold" in x2
+        (y2,) = _warning_for(result, "doc-y2")
+        assert "live document(s) doc-y1 already hold" in y2
+
+    def test_a_second_command_does_not_reuse_the_first_ones_answers(
+        self, registry: StoreRegistry
+    ) -> None:
+        """Answers live for one command: a holder made live between two
+        restores is seen by the second."""
+        _archived_copies(registry, X_TEXT, "doc-copy-a", "doc-copy-b", "doc-copy-c")
+        first = _restore_many(registry, ["doc-copy-a"])
+        assert _warning_for(first, "doc-copy-a") == []
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-c", X_TEXT, {})
+        second = _restore_many(registry, ["doc-copy-b"])
+        (warning,) = _warning_for(second, "doc-copy-b")
+        assert "live document(s) doc-copy-a, doc-copy-c already hold" in warning
+
+    @pytest.mark.parametrize("shape", ["copies", "mixed", "hidden", "successor"])
+    def test_the_output_matches_a_walk_that_asks_the_store_every_time(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+    ) -> None:
+        """Byte for byte, result, events and logs, against the pre-#1401 walk."""
+        out = []
+        for arm in ("shared", "fresh"):
+            reg = _fresh_registry(tmp_path, f"{shape}-{arm}", monkeypatch)
+            docs = reg.knowledge.document_store
+            clearance = "restricted"
+            subs: dict[str, str] = {}
+            if shape == "successor":
+                pid, old, s2 = _finish_past_a_lowered_successor(
+                    monkeypatch, reg, stamped=False
+                )
+                docs.put("doc-p0", X_TEXT, {})
+                docs.put("doc-p1", X_TEXT, {})
+                _archive_by_cli(monkeypatch, reg, "doc-p0", s2, "doc-p1")
+                sids = ["doc-p0", s2, "doc-p1"]
+                subs = {s2: "<S2>", old: "<OLD>", pid: "<PID>"}
+            else:
+                if shape == "hidden":
+                    clearance = "confidential"
+                    for i in range(20):
+                        docs.put(f"doc-hid-{i:03d}", X_TEXT, _restricted_meta())
+                sids = [f"doc-q{i:02d}" for i in range(60)]
+                for i, sid in enumerate(sids):
+                    text = Y_TEXT if shape == "mixed" and i % 3 == 0 else X_TEXT
+                    _archived_copies(reg, text, sid)
+            with monkeypatch.context() as patch:
+                if arm == "fresh":
+                    patch.setattr(retention_mod, "_HashHolders", _AskEveryTime)
+                out.append(_normalized_restore(reg, clearance, sids, subs))
+        assert out[0] == out[1]
+        assert "hold the same text" in out[0]
