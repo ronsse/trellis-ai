@@ -148,6 +148,26 @@ class TestAWithholdingLifecycleIsRefused:
         assert _footprint(temp_registry, "doc-old") == before
 
 
+#: The notes ``trellis curate corrections apply`` writes on a successor (#1404).
+CORRECTION_KEYS = ("correction_of", "correction_proposal_id", "correction_evidence_uri")
+
+
+class TestTheCorrectionNotesAreRefused:
+    @pytest.mark.parametrize("key", CORRECTION_KEYS)
+    @pytest.mark.parametrize("doc_id", ["doc-fresh", "doc-old"])
+    def test_a_new_value_is_refused_and_nothing_is_written(
+        self, temp_registry: StoreRegistry, key: str, doc_id: str
+    ) -> None:
+        before = _footprint(temp_registry, "doc-fresh", "doc-old")
+        err = _refused(_ingest({key: "corr-x"}, doc_id=doc_id))
+        assert f"metadata.{key} may not be set" in err.error.message
+        assert err.error.data == {
+            "field": f"args.evidence.metadata.{key}",
+            "operation": "evidence.ingest",
+        }
+        assert _footprint(temp_registry, "doc-fresh", "doc-old") == before
+
+
 class TestAnEvidenceRefThatIsNewOrChangedIsRefused:
     def test_a_new_evidence_ref_is_refused(self, temp_registry: StoreRegistry) -> None:
         before = _footprint(temp_registry, "doc-fresh")
