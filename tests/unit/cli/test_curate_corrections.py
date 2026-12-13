@@ -3968,6 +3968,22 @@ class TestRestoreHolderWalkBoundsAndHiding:
         assert out[0] == out[1]
         assert "none of the 50 checked is live" in out[0]
 
+    def test_a_successor_past_the_bound_gets_no_none_live_note(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rule 3 walked every holder of a successor's text and found none
+        live, so the warning's "may exist unchecked" note would be false."""
+        _, _, s2 = _finish_past_a_lowered_successor(
+            monkeypatch, registry, stamped=False
+        )
+        _archive_by_cli(monkeypatch, registry, s2)
+        docs = registry.knowledge.document_store
+        for i in range(55):
+            docs.put(f"doc-rarch-{i:03d}", X_TEXT, {LIFECYCLE_KEY: _ARCHIVED})
+        result = _restore_as(registry, s2, "restricted")
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert _duplicate_warnings(result) == []
+
     def test_a_store_error_in_the_warning_does_not_fail_the_restore(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:
