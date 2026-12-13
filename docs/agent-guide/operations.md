@@ -3173,7 +3173,9 @@ naming the document, and the proposal's `CORRECTION_APPLIED` or
   read. Those hidden holders are skipped before the count, so the output
   reveals nothing about them; only the run time grows with them. Past the
   bound the count is a lower bound ("more than 50 other documents hold the
-  same text, at least N of them live"); when none of the 50 checked is live,
+  same text, at least N of them live"; at `restricted` the named form ends
+  "..., among more than 50 other documents holding it"); when none of the 50
+  checked is live,
   the warning says a live copy past them may exist unchecked. A named list
   names at most 5 ids and counts the rest. If the check itself fails (a
   store error), the restore still succeeds and `warnings` says the check
