@@ -17,6 +17,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from trellis.core.document_write import REDACTION_TOMBSTONE_REASON
+from trellis.core.precedent_document import PRECEDENT_ENTITY_ID_PREFIX
 from trellis.retrieve.lifecycle import declared_successor
 from trellis.stores.base.event_log import EventType
 from trellis_workers.session_capture import reconcile_pass
@@ -865,6 +867,68 @@ class TestApplySupersessionsNeverRepoints:
         row = docs.get("new-doc")
         assert "supersedes_doc_id" not in row["metadata"]
         assert row["metadata"]["reconciliation"] == "stale_recheck"
+
+    @pytest.mark.parametrize(
+        ("target_id", "content", "lifecycle"),
+        [
+            pytest.param(
+                "old-doc",
+                "",
+                {"state": "archived", "deprecation_reason": REDACTION_TOMBSTONE_REASON},
+                id="redaction-tombstone",
+            ),
+            pytest.param(
+                f"{PRECEDENT_ENTITY_ID_PREFIX}old",
+                "precedent",
+                {"state": "deprecated"},
+                id="deprecated-precedent",
+            ),
+        ],
+    )
+    def test_a_protected_target_stays_a_protected_failure(
+        self,
+        tmp_path: Path,
+        target_id: str,
+        content: str,
+        lifecycle: dict[str, Any],
+    ) -> None:
+        """A protected row is not a race, even when its state is not current.
+
+        A tombstone reads ``archived``, so the not-current refusal would claim
+        it and file the successor under ``stale_recheck``; it is the #994
+        ``target_protected`` failure instead.
+        """
+        from trellis.stores.sqlite.document import SQLiteDocumentStore
+
+        docs = SQLiteDocumentStore(tmp_path / "docs.db")
+        docs.put(target_id, content, {"lifecycle": lifecycle})
+        docs.put("new-doc", "successor", {"supersedes_doc_id": target_id})
+        before = docs.get(target_id)
+        report = CaptureReport(transcripts_root="/nowhere")
+        stamped: set[str] = set()
+
+        reconcile_pass.apply_supersessions(
+            docs,
+            [_candidate("new-doc", supersedes=target_id)],
+            report,
+            vector_store=None,
+            stamped=stamped,
+        )
+
+        assert docs.get(target_id) == before
+        assert stamped == set()
+        assert report.supersessions_failed == 1
+        assert report.supersessions_refused == 0
+        assert report.warnings == [
+            {
+                "kind": "supersede_target_protected",
+                "old_doc_id": target_id,
+                "new_doc_id": "new-doc",
+            }
+        ]
+        row = docs.get("new-doc")
+        assert "supersedes_doc_id" not in row["metadata"]
+        assert row["metadata"]["reconciliation"] == "target_protected"
 
     def test_an_applied_stamp_is_recorded_for_the_sweep(self, tmp_path: Path) -> None:
         from trellis.stores.sqlite.document import SQLiteDocumentStore

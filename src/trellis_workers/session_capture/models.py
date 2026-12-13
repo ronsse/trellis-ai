@@ -617,10 +617,11 @@ class CaptureReport:
     #: landed. What
     #: :func:`~trellis.mcp.reconcile.mark_document_superseded` returns used to
     #: be discarded here, so a supersession that did not happen was recorded
-    #: as one that did (#407). Applied count is
-    #: ``candidates_reconciled_supersede - supersessions_failed -
-    #: supersessions_refused`` on a live sweep; every verdict is attempted,
-    #: since a superseding candidate is always a survivor.
+    #: as one that did (#407). Together with ``supersessions_refused`` this
+    #: bounds how many SUPERSEDE verdicts were not applied; it is not an exact
+    #: complement of ``candidates_reconciled_supersede``, since a reused
+    #: stored verdict can be refused without being counted there, and a
+    #: candidate whose record write failed never reaches the apply step.
     supersessions_failed: int = 0
     #: SUPERSEDE verdicts declined because the target was no longer current
     #: when they were applied: it already names a different successor (never

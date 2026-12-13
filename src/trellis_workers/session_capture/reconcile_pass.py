@@ -51,8 +51,9 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from trellis.classify.dedup.minhash import MinHashIndex
-from trellis.core.document_write import put_document
+from trellis.core.document_write import is_redaction_tombstone, put_document
 from trellis.core.hashing import content_hash
+from trellis.core.precedent_document import is_promoted_precedent_document
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.ingest_corpus.models import is_chunk_doc_id
 from trellis.ingest_corpus.sync import record_landed
@@ -118,8 +119,8 @@ def _load_existing(
 
     The exception is a capture whose supersession this sweep applied at an
     earlier checkpoint, an id in *swept_superseded*: it stays in, so a sweep
-    that checkpoints judges the captures a single pass would have (the store
-    as the sweep found it), and a second claim on it is refused at
+    that checkpoints judges the captures a single pass would have, and a
+    second claim on it is refused at
     :func:`apply_supersessions` instead. *hidden_doc_ids* cannot answer that
     question: it holds every id handed to the write seam, which includes a
     pre-sweep capture the sweep re-put, so a capture superseded before the
@@ -458,11 +459,18 @@ def apply_supersessions(
       targets. Warned as ``supersede_target_not_current`` with
       ``target_state``.
 
-    Either way the successor's claim is withdrawn under ``stale_recheck``:
-    it was judged against a capture that is not the current one now, so a
-    later reconciliation sweep is the place to judge it again. A target that
-    already names *this* successor is the same link applied again: it is
-    left as it is, and is neither a failure nor a refusal.
+    Either way the successor's claim is withdrawn under ``stale_recheck``,
+    which records that it was judged against a capture that is not the
+    current one now; nothing re-judges it automatically (the re-judge sweep
+    reads only the skipped marker). A target that already names *this*
+    successor is the same link applied again: it is left as it is, and is
+    neither a failure nor a refusal.
+
+    A protected target (a redaction tombstone, whose state reads
+    ``archived``, or a promoted precedent's row) is checked first and goes
+    to :func:`mark_document_superseded`, which declines it: that stays a
+    ``supersede_target_protected`` failure under ``target_protected`` (#994),
+    not a refusal.
     """
     for candidate in written:
         match_id = candidate.supersedes_doc_id
@@ -484,7 +492,10 @@ def apply_supersessions(
             holder = declared_successor(metadata)
             if holder == candidate.doc_id:
                 continue
-            if state != "current":
+            protected = is_redaction_tombstone(
+                target
+            ) or is_promoted_precedent_document(match_id)
+            if not protected and state != "current":
                 _refuse_supersession(
                     doc_store,
                     report,
@@ -658,9 +669,10 @@ def _withdraw_supersede_claim(
     a vanished target or one no longer current, ``target_protected`` for a
     precedent's row or a redaction tombstone — through the same
     :func:`~trellis.mcp.reconcile.marker_for_fallback` ``mcp.server`` uses for
-    a verdict it declined to apply. ``stale_recheck`` is also the queue a
-    later reconciliation sweep reads, which is why a protected target is not
-    filed there: re-judging it would be refused again. Metadata-only, so
+    a verdict it declined to apply. The two stay distinct so a reader can
+    tell a target that changed under the verdict from one that may never be
+    stamped; neither is re-judged automatically, since the re-judge sweep
+    reads only the skipped marker. Metadata-only, so
     ``preserve_updated_at`` (#397): withdrawing a claim is not a modification
     of the memory and must not reset its recency clock.
     """
