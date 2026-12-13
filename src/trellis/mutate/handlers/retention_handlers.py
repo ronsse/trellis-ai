@@ -52,9 +52,12 @@ logger = structlog.get_logger(__name__)
 
 MAX_RETENTION_REASON_CHARS = 2000
 
-#: Most other holders of a restored document's text that one restore walks
-#: (#1392). The same bound ``content_exists`` puts on its walk, so a batch
-#: restoring many copies of one text costs linear store reads, not quadratic.
+#: Most other readable holders of a restored plain document's text that its
+#: duplicate-text warning walks (#1392). The same bound ``content_exists`` puts
+#: on its walk, so a batch restoring many copies of one text makes a linear
+#: number of ``get_by_hash`` calls, not a quadratic one. Rule 3
+#: (``retention_restore_successor_text_live``) walks unbounded: a refusal must
+#: not depend on how many archived copies sit before the live one.
 MAX_HASH_HOLDERS = 50
 
 #: Most holder ids one restore message or warning names; the rest are counted.
@@ -1134,23 +1137,25 @@ class RetentionRestoreHandler:
         return bool(roles)
 
     def _live_text_holders(
-        self, item_id: str, doc: dict[str, Any]
+        self, item_id: str, doc: dict[str, Any], *, bounded: bool
     ) -> tuple[list[str], bool, bool]:
         """Other live documents holding ``doc``'s text that the caller may read.
 
         Holders are walked with ``get_by_hash``'s ``exclude_ids`` (passed
-        only when non-empty, the #1378 convention), at most
-        :data:`MAX_HASH_HOLDERS` of them besides ``item_id``, which never
-        counts. A holder the caller may not read (:meth:`_row_hidden`, the
-        predicate the restore itself is judged by) is ignored outright, as
+        only when non-empty, the #1378 convention). ``item_id`` never counts.
+        A holder the caller may not read (:meth:`_row_hidden`, the predicate
+        the restore itself is judged by) is ignored outright, as
         ``save_memory`` dedup treats one above the caller's clearance as
-        absent (#1397), so neither a refusal nor a warning reveals it.
+        absent (#1397), so neither a refusal nor a warning reveals it; it is
+        skipped before the bound is counted, so the bound cannot reveal it
+        either. ``bounded`` stops after :data:`MAX_HASH_HOLDERS` readable
+        holders, archived ones included.
 
         Returns ``(live, cut_short, truncated)``. ``cut_short``: a store whose
         ``get_by_hash`` predates ``exclude_ids`` raised ``TypeError`` once the
-        walk needed it. ``truncated``: the walk reached the bound and the
-        store holds at least one more row with the text. Either way the
-        holders seen so far are all that is judged.
+        walk needed it. ``truncated``: a bounded walk reached the bound and
+        the store holds at least one more readable row with the text. Either
+        way the holders seen so far are all that is judged.
         """
         digest = content_hash(str(doc.get("content") or ""))
         docs = self._registry.knowledge.document_store
@@ -1179,15 +1184,13 @@ class RetentionRestoreHandler:
                     holders_seen=len(excluded),
                 )
                 return live, False, False
-            if row_id != item_id and others == MAX_HASH_HOLDERS:
-                return live, False, True
             excluded.append(row_id)
-            if row_id == item_id:
+            if row_id == item_id or self._row_hidden(row_id, row):
                 continue
+            if bounded and others == MAX_HASH_HOLDERS:
+                return live, False, True
             others += 1
-            if not is_archived(row.get("metadata")) and not self._row_hidden(
-                row_id, row
-            ):
+            if not is_archived(row.get("metadata")):
                 live.append(row_id)
 
     def _refuse_successor_text_live(
@@ -1205,7 +1208,7 @@ class RetentionRestoreHandler:
         failing closed would refuse every legitimate finisher restore, and
         says so in the result's warnings as well as the log.
         """
-        live, cut_short, truncated = self._live_text_holders(item_id, doc)
+        live, cut_short, _ = self._live_text_holders(item_id, doc, bounded=False)
         if not live:
             if cut_short:
                 command.metadata.setdefault("handler_warnings", []).append(
@@ -1214,16 +1217,8 @@ class RetentionRestoreHandler:
                     "its text (its get_by_hash takes no exclude_ids), so another "
                     "live document holding the same text may exist unchecked"
                 )
-            elif truncated:
-                command.metadata.setdefault("handler_warnings", []).append(
-                    f"retention.restore: {item_id} is a correction successor and "
-                    f"more than {MAX_HASH_HOLDERS} other documents hold its text; "
-                    f"none of the first {MAX_HASH_HOLDERS} checked is live, so "
-                    "another live document holding the same text may exist "
-                    "unchecked"
-                )
             return
-        held = _held_phrase(live, truncated=truncated, named=named)
+        held = _held_phrase(live, truncated=False, named=named)
         msg = (
             f"retention.restore will not un-archive {item_id}: it is a "
             f"correction successor, and {held}, so restoring it would serve the "
@@ -1250,7 +1245,7 @@ class RetentionRestoreHandler:
         :meth:`_live_text_holders`; readable ones are named at ``restricted``
         and counted below it.
         """
-        live, _, truncated = self._live_text_holders(item_id, doc)
+        live, _, truncated = self._live_text_holders(item_id, doc, bounded=True)
         if not live:
             return
         named = self._clearance == "restricted"
