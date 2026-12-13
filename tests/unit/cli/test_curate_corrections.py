@@ -4223,6 +4223,10 @@ class _AskEveryTime(retention_mod._HashHolders):
             else docs.get_by_hash(digest)
         )
 
+    def refresh(self, doc_id: str, before: dict[str, Any]) -> None:
+        """Nothing is cached, so nothing is re-read (the pre-#1401 walk never
+        read a row after writing it)."""
+
 
 Y_TEXT = "the licence header every generated file carries"
 
@@ -4446,6 +4450,15 @@ def _shape_text_rewrite(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape
     return "restricted", ["doc-y0", "doc-q0", "doc-q1", "doc-y1"], {}
 
 
+def _shape_text_rewrite_unseen(reg: StoreRegistry, patch: pytest.MonkeyPatch) -> _Shape:
+    """As ``text_rewrite``, but no earlier walk returned the rewritten row:
+    its write moves it into a text whose answers are already cached."""
+    _archived_copies(reg, X_TEXT, "doc-q1")
+    _archived_copies(reg, Y_TEXT, "doc-y0", "doc-y1")
+    _rewrite_text_on_put(patch, reg, "doc-q1", Y_TEXT)
+    return "restricted", ["doc-y0", "doc-q1", "doc-y1"], {}
+
+
 def _without_cache_logs(blob: str) -> str:
     """``blob`` less the cache's own fault log, which a walk with no cache
     cannot emit; the direct read-fault test pins that line."""
@@ -4472,6 +4485,7 @@ _EQUIVALENCE_SHAPES = {
     "precedent_open": _precedent(False),
     "read_fault": _shape_read_fault,
     "text_rewrite": _shape_text_rewrite,
+    "text_rewrite_unseen": _shape_text_rewrite_unseen,
 }
 
 
@@ -4618,6 +4632,20 @@ class TestRestoreAsksEachTextOncePerBatch:
         assert "doc-q1" in last
         assert "doc-y0" in last
 
+    def test_a_rewrite_into_a_cached_text_is_seen_though_no_walk_returned_the_row(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The changed-hash check compares with the row as read before the
+        write, so it fires for a row no earlier walk returned, too."""
+        _archived_copies(registry, X_TEXT, "doc-q1")
+        _archived_copies(registry, Y_TEXT, "doc-y0", "doc-y1")
+        _rewrite_text_on_put(monkeypatch, registry, "doc-q1", Y_TEXT)
+        result = _restore_many(registry, ["doc-y0", "doc-q1", "doc-y1"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        (last,) = _warning_for(result, "doc-y1")
+        assert "doc-q1" in last
+        assert "doc-y0" in last
+
     def test_the_holder_count_in_a_walk_log_counts_readable_holders_only(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4651,9 +4679,14 @@ class TestRestoreAsksEachTextOncePerBatch:
                 clearance, sids, subs = _EQUIVALENCE_SHAPES[shape](reg, patch)
                 if arm == "fresh":
                     patch.setattr(retention_mod, "_HashHolders", _AskEveryTime)
-                out.append(
-                    _without_cache_logs(_normalized_restore(reg, clearance, sids, subs))
+                blob = _normalized_restore(reg, clearance, sids, subs)
+                dropped = sum(
+                    e["event"] == "restore_holder_cache_refresh_failed"
+                    for e in json.loads(blob)["logs"]
                 )
+                # The exclusion below hides exactly the fault shape's line.
+                assert dropped == (shape == "read_fault" and arm == "shared")
+                out.append(_without_cache_logs(blob))
         assert out[0] == out[1]
         assert "restored" in out[0]
         if shape == "restamp":

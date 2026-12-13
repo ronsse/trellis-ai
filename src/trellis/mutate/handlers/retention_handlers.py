@@ -662,29 +662,26 @@ class _HashHolders:
         seen.append(row)
         return row
 
-    def refresh(self, doc_id: str) -> None:
-        """Re-read ``doc_id`` wherever an earlier answer returned it.
+    def refresh(self, doc_id: str, before: dict[str, Any]) -> None:
+        """Re-read ``doc_id`` after the batch wrote it.
 
-        Called after the batch writes the row. The row keeps its place
-        while its text and ``created_at`` (the store's order) are unchanged;
-        otherwise every answer is dropped, since the row may now belong to
-        another text's walk too, and asked again.
+        *before* is the row as read before the write. The row keeps its
+        places while its hash and ``created_at`` (the store's order) are
+        unchanged; otherwise every answer is dropped and asked again, since
+        the row may now belong to another text's walk. The comparison runs
+        whether or not an earlier answer returned the row: a write can move
+        a row no walk has seen into a text whose answers are cached, and a
+        cached "no more holders" would then hide it.
         """
-        places = self._places.get(doc_id)
-        if not places:
-            return
         fresh = self._registry.knowledge.document_store.get(doc_id)
-        digest, step = places[0]
-        old = self._answers[digest][step]
         if (
-            not isinstance(old, dict)
-            or fresh is None
-            or fresh.get("content_hash") != old.get("content_hash")
-            or fresh.get("created_at") != old.get("created_at")
+            fresh is None
+            or fresh.get("content_hash") != before.get("content_hash")
+            or fresh.get("created_at") != before.get("created_at")
         ):
             self.forget()
             return
-        for digest, step in places:
+        for digest, step in self._places.get(doc_id, ()):
             self._answers[digest][step] = fresh
 
     def forget(self) -> None:
@@ -1493,7 +1490,7 @@ class RetentionRestoreHandler:
                 preserve_updated_at=True,
             )
             try:
-                holders.refresh(item_id)
+                holders.refresh(item_id, doc)
             except Exception as exc:
                 # The row is written; a failed re-read only costs the cache.
                 holders.forget()
