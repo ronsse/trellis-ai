@@ -54,8 +54,10 @@ MAX_RETENTION_REASON_CHARS = 2000
 
 #: Most other readable holders of a restored plain document's text that its
 #: duplicate-text warning walks (#1392). The same bound ``content_exists`` puts
-#: on its walk, so a batch restoring many copies of one text makes a linear
-#: number of ``get_by_hash`` calls, not a quadratic one. Rule 3
+#: on its walk, so a batch restoring many copies of one text makes a number of
+#: ``get_by_hash`` calls linear in the readable holders (plus one per holder
+#: the caller cannot read, which the walk skips uncounted), not a quadratic
+#: one. Rule 3
 #: (``retention_restore_successor_text_live``) walks unbounded: a refusal must
 #: not depend on how many archived copies sit before the live one.
 MAX_HASH_HOLDERS = 50
@@ -1233,6 +1235,31 @@ class RetentionRestoreHandler:
             msg, errors=[msg], code="retention_restore_successor_text_live"
         )
 
+    def _advise_duplicate_text(
+        self, item_id: str, doc: dict[str, Any], command: Command
+    ) -> None:
+        """Run :meth:`_warn_duplicate_text`, which must never fail a restore.
+
+        It runs after the row is written, so an exception escaping it would
+        mark the batch failed with this item already live, skip its stamp
+        rebuild and abort the items after it. The step is advisory, so it is
+        wrapped whole rather than guarded by a list of exception types; the
+        log keeps the exception's type only, never row text.
+        """
+        try:
+            self._warn_duplicate_text(item_id, doc, command)
+        except Exception as exc:
+            logger.warning(
+                "restore_duplicate_text_check_failed",
+                item_id=item_id,
+                error_type=type(exc).__name__,
+            )
+            command.metadata.setdefault("handler_warnings", []).append(
+                f"retention.restore: {item_id} was restored, but the "
+                f"duplicate-text check could not run ({type(exc).__name__}), so "
+                "another live document may hold the same text unchecked"
+            )
+
     def _warn_duplicate_text(
         self, item_id: str, doc: dict[str, Any], command: Command
     ) -> None:
@@ -1243,10 +1270,19 @@ class RetentionRestoreHandler:
         flag, and pack-level ``semantic_dedup`` already serves one copy per
         pack. Holders the caller may not read are ignored entirely, as in
         :meth:`_live_text_holders`; readable ones are named at ``restricted``
-        and counted below it.
+        and counted below it. A walk that reaches the bound with none of them
+        live says so, since a live copy may lie past it; the bound counts
+        readable rows only, so that note reveals nothing hidden.
         """
         live, _, truncated = self._live_text_holders(item_id, doc, bounded=True)
         if not live:
+            if truncated:
+                command.metadata.setdefault("handler_warnings", []).append(
+                    f"retention.restore: {item_id} was restored, but more than "
+                    f"{MAX_HASH_HOLDERS} other documents you can read hold the "
+                    f"same text and none of the {MAX_HASH_HOLDERS} checked is "
+                    "live, so a live copy past them may exist unchecked"
+                )
             return
         named = self._clearance == "restricted"
         held = _held_phrase(live, truncated=truncated, named=named) + (
@@ -1323,7 +1359,7 @@ class RetentionRestoreHandler:
                 preserve_updated_at=True,
             )
             if not successor:
-                self._warn_duplicate_text(item_id, doc, command)
+                self._advise_duplicate_text(item_id, doc, command)
             self._rebuild_cleared_stamps(item_id, record, command, restamps)
             return True
 
