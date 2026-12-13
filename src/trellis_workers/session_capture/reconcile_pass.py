@@ -73,7 +73,7 @@ from trellis.mcp.reconcile import (
     marker_for_fallback,
     reconcile_timeout_seconds,
 )
-from trellis.retrieve.lifecycle import is_archived
+from trellis.retrieve.lifecycle import declared_successor
 from trellis.schemas.classification import lifecycle_state_of
 
 if TYPE_CHECKING:
@@ -104,13 +104,27 @@ def _load_existing(
     """Return ``({doc_id: content}, withheld)`` for stored captures under *id_prefix*.
 
     A doc id in *hidden_doc_ids* is left out; see :func:`adjudicate`. So is
-    an archived capture (:func:`is_archived`, the predicate the write tiers'
-    MinHash walk and the collect seam use, #1395 and #1400): it is not
-    served, so a NOOP verdict against it would drop a candidate whose only
-    near-duplicate nobody can retrieve (#1402). A deleted capture is not
-    listed at all. The exact-duplicate check in :func:`adjudicate` does not
-    read this snapshot and still sees archived rows, because a capture's id
-    is derived from its text and re-putting it would un-archive the row.
+    every capture whose lifecycle is not ``current``
+    (:func:`lifecycle_state_of`), which is the set ``save_memory``'s reconcile
+    tier passes over (``current_only``, #1409):
+
+    * an archived capture is not served, so a NOOP verdict against it would
+      drop a candidate whose only near-duplicate nobody can retrieve (#1402);
+    * a superseded (or deprecated) capture already has its verdict: a
+      SUPERSEDE against it would re-point its ``superseded_by`` away from the
+      successor that holds it (#1411), and a NOOP would drop a candidate for a
+      row that a pack withholds whenever its successor is served.
+
+    The exception is a capture this sweep superseded itself, its successor in
+    *hidden_doc_ids*: it stays in, so a sweep that checkpoints judges the
+    captures a single pass would have (the store as the sweep found it), and
+    a second claim on it is refused at :func:`apply_supersessions` instead.
+
+    This snapshot is read only to choose what the judge is shown, so nothing
+    is lost by leaving these rows out of it. A deleted capture is not listed
+    at all. The exact-duplicate check in :func:`adjudicate` does not read this
+    snapshot and still sees every stored row, because a capture's id is
+    derived from its text and re-putting it would un-archive the row.
     ``withheld`` is the subset of the returned ids that *egress* refuses to
     send to the judge (:mod:`trellis.llm.egress`): they are still loaded, so
     a near-duplicate of one is recognised as a match, but the judge is never
@@ -133,7 +147,7 @@ def _load_existing(
                 doc_id.startswith(id_prefix)
                 and not is_chunk_doc_id(doc_id)
                 and doc_id not in hidden_doc_ids
-                and not is_archived(doc.get("metadata"))
+                and _judged_as_of_sweep_start(doc.get("metadata"), hidden_doc_ids)
             ):
                 existing[doc_id] = doc.get("content", "")
                 if not gate.permits(doc_id, doc.get("metadata")):
@@ -141,6 +155,16 @@ def _load_existing(
         if len(page) < _LIST_PAGE_SIZE:
             break
     return existing, withheld
+
+
+def _judged_as_of_sweep_start(
+    metadata: dict[str, Any] | None, hidden_doc_ids: AbstractSet[str]
+) -> bool:
+    """Whether a stored capture read as current when the sweep began."""
+    if lifecycle_state_of(metadata) == "current":
+        return True
+    successor = declared_successor(metadata)
+    return successor is not None and successor in hidden_doc_ids
 
 
 def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring lays out
@@ -235,7 +259,8 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
                     _repair_supersession(registry, exact, report)
                 continue
             if exact_id == candidate.doc_id:
-                # Already in ``existing`` and ``index``, which loaded it.
+                # Already in ``existing`` and ``index`` when it reads as
+                # current, which loaded it; a non-current one is not judged.
                 _take_stored_verdict(candidate, exact)
                 target_id = candidate.supersedes_doc_id
                 if target_id:
@@ -385,6 +410,19 @@ def apply_supersessions(
     from :func:`_load_existing`, which reads only the capture id prefix, so
     the second is not reachable from a sweep today; it is mapped here so a
     wider loader cannot report a protected target as missing.
+
+    **A target that already names a different successor is never re-pointed**
+    (#1411). Stamping it would overwrite ``superseded_by``, losing the link
+    to the successor that holds it, and with supersession pairwise
+    (:func:`~trellis.retrieve.lifecycle.partition_superseded`) that successor
+    and this one would both read as current. :func:`_load_existing` keeps
+    such a row away from the judge, so this is reached when another writer
+    superseded the target between the load and this call, or by a caller
+    with a wider loader. It is counted as ``supersede_target_already_superseded``
+    with the successor that holds it, and this successor's claim is
+    withdrawn under ``stale_recheck``, since the target changed after the
+    verdict. A target that already names *this* successor is the same link
+    applied again: it is left as it is and is not a failure.
     """
     for candidate in written:
         match_id = candidate.supersedes_doc_id
@@ -397,6 +435,34 @@ def apply_supersessions(
             # way. There is no stored claim to withdraw either.
             _record_supersede_failure(
                 report, "supersede_successor_missing", match_id, candidate.doc_id
+            )
+            continue
+        target = doc_store.get(match_id)
+        holder = (
+            declared_successor(target.get("metadata")) if target is not None else None
+        )
+        if holder == candidate.doc_id:
+            continue
+        if holder is not None:
+            logger.warning(
+                "supersede_target_already_superseded",
+                old_doc_id=match_id,
+                new_doc_id=candidate.doc_id,
+                existing_successor_id=holder,
+            )
+            _record_supersede_failure(
+                report,
+                "supersede_target_already_superseded",
+                match_id,
+                candidate.doc_id,
+                existing_successor_id=holder,
+            )
+            _withdraw_supersede_claim(
+                doc_store,
+                candidate.doc_id,
+                successor,
+                reason=ReconcileFallbackReason.STALE_RECHECK,
+                vector_store=vector_store,
             )
             continue
         _stamp_or_withdraw(
@@ -491,13 +557,22 @@ def _repair_supersession(
 
 
 def _record_supersede_failure(
-    report: CaptureReport, kind: str, old_doc_id: str, new_doc_id: str
+    report: CaptureReport,
+    kind: str,
+    old_doc_id: str,
+    new_doc_id: str,
+    *,
+    existing_successor_id: str | None = None,
 ) -> None:
-    """Count and describe one supersession that could not be applied."""
+    """Count and describe one supersession that could not be applied.
+
+    Ids only, never text: the warnings reach the CLI and structured logs.
+    """
     report.supersessions_failed += 1
-    report.warnings.append(
-        {"kind": kind, "old_doc_id": old_doc_id, "new_doc_id": new_doc_id}
-    )
+    warning = {"kind": kind, "old_doc_id": old_doc_id, "new_doc_id": new_doc_id}
+    if existing_successor_id is not None:
+        warning["existing_successor_id"] = existing_successor_id
+    report.warnings.append(warning)
 
 
 def _withdraw_supersede_claim(

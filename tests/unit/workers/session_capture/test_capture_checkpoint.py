@@ -987,11 +987,32 @@ def test_supersessions_against_stored_documents_are_the_same_at_any_cadence(
     cadence = _store_arm(tmp_path, f"every{every}", monkeypatch, every=every)
 
     assert once["report"]["candidates_reconciled_supersede"] == 3
-    assert once["report"]["supersessions_failed"] == 0
+    # All three claims name old-y1. The first holds it, and the other two are
+    # refused rather than re-pointing it (#1411), at every cadence: a capture
+    # this sweep superseded is still judged after a checkpoint, as in one pass.
+    assert once["report"]["supersessions_failed"] == 2
+    refused = [
+        w
+        for w in once["report"]["warnings"]
+        if w["kind"] == "supersede_target_already_superseded"
+    ]
+    assert len({w["existing_successor_id"] for w in refused}) == 1
     old = [d for d in once["documents"] if d[0].endswith(("old-y1", "old-y2"))]
     assert any('"state": "superseded"' in d[3] for d in old)
+    # A refusal is raised where its batch's supersessions are applied, so it
+    # lands at the checkpoint that applies it: the same warnings, in batch order.
+    for arm in (once, cadence):
+        arm["report"]["warnings"] = _split_refusals(arm["report"]["warnings"])
     for key in once:
         assert cadence[key] == once[key], key
+
+
+def _split_refusals(warnings: list[dict]) -> tuple[list[dict], list[str]]:
+    kind = "supersede_target_already_superseded"
+    return (
+        [w for w in warnings if w["kind"] != kind],
+        sorted(json.dumps(w, sort_keys=True) for w in warnings if w["kind"] == kind),
+    )
 
 
 def test_two_transcripts_with_one_session_id_are_the_same_run_at_any_cadence(
