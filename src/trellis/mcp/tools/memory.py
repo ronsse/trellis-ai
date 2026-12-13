@@ -523,6 +523,27 @@ def _live_fuzzy_match(
 ) -> tuple[str, float] | None:
     """The best MinHash near-match that is still a live document, or ``None``.
 
+    The ``(doc_id, similarity)`` half of :func:`_live_fuzzy_candidate`, for
+    the deterministic stage 2.
+    """
+    candidate = _live_fuzzy_candidate(
+        registry, minhash_index, content, exclude_ids=exclude_ids
+    )
+    if candidate is None:
+        return None
+    match_id, similarity, _doc = candidate
+    return match_id, similarity
+
+
+def _live_fuzzy_candidate(
+    registry: StoreRegistry,
+    minhash_index: Any,
+    content: str,
+    *,
+    exclude_ids: set[str] | None,
+) -> tuple[str, float, dict[str, Any]] | None:
+    """The best live MinHash near-match with the row it was read from.
+
     The index is in-process and only ever added to by this process, while
     ``trellis curate archive`` runs in another one, so a long-lived server
     keeps matching a document after it was archived, or deleted (#1391).
@@ -530,15 +551,20 @@ def _live_fuzzy_match(
     one (:func:`is_archived`, the collect-seam predicate) or a missing one is
     no match and is dropped from the index, and the walk moves to the next.
     The first live candidate is the answer, exactly as the top match was
-    before. A store error on that read is not swallowed: it propagates, and
-    the caller fails the save with the stage's internal error, as a store
+    before. A superseded row is still live here: it is a lifecycle state, not
+    a withdrawal. A store error on that read is not swallowed: it propagates,
+    and the caller fails the save with the stage's internal error, as a store
     error in stage 1 fails it.
+
+    Both write tiers take their candidate from here (#1396): the reconcile
+    tier used to read only the top match, so an archived one reached the
+    label check and the judge, and a live lower-ranked one was never judged.
     """
     document_store = registry.knowledge.document_store
     for match_id, similarity in minhash_index.query(content, exclude_ids=exclude_ids):
         doc = document_store.get(match_id)
         if doc is not None and not is_archived(doc.get("metadata")):
-            return match_id, similarity
+            return match_id, similarity, doc
         minhash_index.remove(match_id)
         logger.debug(
             "save_memory_fuzzy_match_not_live",
@@ -666,21 +692,31 @@ def _store_new_memory(
 def _gather_reconcile_candidate(
     registry: StoreRegistry, document_store: Any, content: str
 ) -> ReconcileCandidate | None:
-    """Return the top MinHash near-match to adjudicate, or ``None`` if clean.
+    """Return the best live MinHash near-match to adjudicate, or ``None``.
 
     Runs under ``_save_memory_lock`` — the same near-dup scan the deterministic
-    tier does, but it hands the match to the model instead of auto-dropping it.
+    tier does (:func:`_live_fuzzy_candidate`: archived and missing rows are
+    skipped and evicted, #1396), but it hands the match to the model instead
+    of auto-dropping it. A store error on the candidate read fails the save
+    with the internal error stage 2 raises.
     """
     minhash_index = _get_minhash_index(registry)
     if minhash_index is None:
         return None
-    matches = minhash_index.query(content)
-    if not matches:
+    try:
+        match = _live_fuzzy_candidate(
+            registry, minhash_index, content, exclude_ids=None
+        )
+    except Exception as exc:
+        logger.exception("save_memory_minhash_failed")
+        _raise_internal(
+            f"fuzzy dedup query failed: {_exception_detail(exc)}",
+            cause=exc,
+            data={"stage": "minhash_find"},
+        )
+    if match is None:
         return None
-    match_id, similarity = matches[0]
-    doc = document_store.get(match_id)
-    if doc is None:
-        return None
+    match_id, similarity, doc = match
     if not candidate_is_cleared(document_store, match_id, doc, current_clearance()):
         return None
     return ReconcileCandidate(
