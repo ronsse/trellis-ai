@@ -25,20 +25,20 @@ traceback text only appears when a chain's ``format_exc_info`` renders it.
 from __future__ import annotations
 
 import json
-import logging
 import sqlite3
 from typing import TYPE_CHECKING, NoReturn
 from unittest.mock import MagicMock, call
 
 import pytest
 
+from tests.stdlib_logging_isolation import preserved_stdlib_logging
 from tests.structlog_isolation import reset_structlog_global_state
 from trellis.errors import StoreError
 from trellis.logging import configure_stderr_logging
 from trellis.mutate.commands import Command, CommandStatus, Operation
 from trellis.mutate.executor import MutationExecutor
 from trellis.stores.base.event_log import EventType
-from trellis_api.logging import _UVICORN_LOGGERS, configure_logging
+from trellis_api.logging import configure_logging
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -96,24 +96,12 @@ def _isolate_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """
     monkeypatch.setenv("TRELLIS_LOG_LEVEL", "INFO")
     monkeypatch.delenv("TRELLIS_LOG_FORMAT", raising=False)
-    root = logging.getLogger()
-    root_state = (list(root.handlers), root.level)
-    uvicorn = {name: logging.getLogger(name) for name in _UVICORN_LOGGERS}
-    uvicorn_state = {
-        name: (list(lg.handlers), lg.propagate, lg.level)
-        for name, lg in uvicorn.items()
-    }
-    reset_structlog_global_state()
-    try:
-        yield
-    finally:
+    with preserved_stdlib_logging():
         reset_structlog_global_state()
-        root.handlers, level = root_state
-        root.setLevel(level)
-        for name, (handlers, propagate, lg_level) in uvicorn_state.items():
-            uvicorn[name].handlers = handlers
-            uvicorn[name].propagate = propagate
-            uvicorn[name].setLevel(lg_level)
+        try:
+            yield
+        finally:
+            reset_structlog_global_state()
 
 
 def _rendered_log(

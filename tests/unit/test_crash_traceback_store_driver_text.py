@@ -782,6 +782,48 @@ def test_the_frame_lines_are_the_lines_each_frame_prints() -> None:
     assert not any(line.startswith("File ") for line in lines)
 
 
+def _raise_through_a_call_that_prints_carets() -> None:
+    # Assigned, so the call is not the whole line and 3.11+ marks it with carets.
+    result_of_the_call = _raise_a_fixed_multi_line_message()
+    del result_of_the_call
+
+
+def test_a_caret_line_is_not_a_frame_line() -> None:
+    """Carets mark a span; they are not source, so they exempt nothing (#1408)."""
+    exc = _crash_over(_raise_through_a_call_that_prints_carets)
+    driver = exc.__cause__.__cause__  # type: ignore[union-attr]
+    te = traceback.TracebackException.from_exception(driver)
+    printed = [
+        trellis_logging_mod._guard_line(raw)
+        for chunk in te.stack.format()
+        for raw in chunk.splitlines()[1:]
+    ]
+    carets = {line for line in printed if line and set(line) <= {"^", "~"}}
+    assert carets, printed  # the case is real: a caret line prints
+    lines = trellis_logging_mod._frame_source_lines(te)
+    assert "result_of_the_call = _raise_a_fixed_multi_line_message()" in lines
+    assert not lines & carets
+
+
+class _ElidingStack(traceback.StackSummary):
+    """Prints every frame as 3.13 prints a long statement, middle elided."""
+
+    def format_frame_summary(self, *_args: object, **_kwargs: object) -> str:
+        return '  File "x.py", line 1, in f\n    call(\n    ...<3 lines>...\n    )\n'
+
+
+def test_the_elision_marker_is_not_a_frame_line() -> None:
+    """``...<N lines>...`` replaces source; it is not source itself (#1408).
+
+    Built by hand so it holds on 3.11 and 3.12, which never print the marker.
+    """
+    exc = _crash_over(_raise_a_fixed_multi_line_message)
+    driver = exc.__cause__.__cause__  # type: ignore[union-attr]
+    te = traceback.TracebackException.from_exception(driver)
+    te.stack = _ElidingStack(te.stack)
+    assert trellis_logging_mod._frame_source_lines(te) == {"call(", ")"}
+
+
 def _fail_with_a_message_like_a_middle_argument(*_args: object) -> NoReturn:
     raise ConnectionError("x\nthird_middle_arg_x,")  # noqa: EM101, TRY003
 
