@@ -18,6 +18,8 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

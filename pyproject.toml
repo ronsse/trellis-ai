@@ -276,6 +276,11 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 pythonpath = ["src", "."]
+# A test still running after this many seconds gets every thread's traceback
+# dumped to stderr (stdlib faulthandler, built into pytest), naming the hung
+# test. It does not stop the test: the workflow's job-level `timeout-minutes`
+# ends the job (#1407).
+faulthandler_timeout = 600
 # Default-exclude opt-in markers. Each marker has an --include-<name> flag
 # (and TRELLIS_TEST_<NAME> env var) wired in tests/conftest.py that relaxes
 # its corresponding "not <marker>" constraint. See docs/agent-guide/testing.md.

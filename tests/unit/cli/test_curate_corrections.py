@@ -2942,9 +2942,20 @@ def _interrupt_a_second_apply(
 def _leak_blob(
     reg: StoreRegistry, clearance: str, sids: list[str]
 ) -> tuple[CommandResult, str]:
-    """Restore ``sids`` and gather everything the caller or a log can see."""
+    """Restore ``sids`` and gather everything the caller or a log can see.
+
+    Every caller also gets a check that no stored row's text reaches the
+    result, an event or a log entry, on the success path as on the error
+    path (#1406 item 4): the hidden-id checks alone pass a log line that
+    prints row content.
+    """
     import structlog
 
+    texts = {
+        str(d["content"])
+        for d in reg.knowledge.document_store.list_documents(limit=10000)
+        if d["content"]
+    }
     log = reg.operational.event_log
     before = len(log.get_events(limit=10000))
     # An earlier CLI call in the test pinned the module loggers; unpinned,
@@ -2966,6 +2977,8 @@ def _leak_blob(
         },
         default=str,
     )
+    leaked = sorted(t for t in texts if t in blob)
+    assert leaked == [], f"row text reached the restore's output: {leaked}"
     return result, blob
 
 
@@ -4014,13 +4027,108 @@ class TestRestoreHolderWalkBoundsAndHiding:
                 f"retention.restore: {sid} was restored, but the duplicate-text "
                 "check could not run (RuntimeError)" in "\n".join(result.warnings)
             )
+        # The warning names the exception's type only, never its message
+        # (#1406 item 1).
+        assert "driver hiccup" not in json.dumps(result.warnings)
+        assert "driver hiccup" not in result.message
         event = "restore_duplicate_text_check_failed"
         failed = [e for e in logs if e["event"] == event]
         assert [e["item_id"] for e in failed] == ["doc-copy-a", "doc-other"]
         assert all(e["error_type"] == "RuntimeError" for e in failed)
+        # ``capture_logs`` keeps ``exc_info`` as a flag, not rendered text, so
+        # the substring checks below cannot see a traceback the production
+        # renderer would print, message and all (#1406 item 3).
+        assert [e for e in failed if "exc_info" in e] == []
         blob = json.dumps(logs, default=str)
         assert "driver hiccup" not in blob
         assert X_TEXT not in blob
+
+    def test_a_store_error_in_the_warning_stays_out_of_cli_output(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1406 item 1: the text and json output carry the warning with the
+        exception's type, and never its message."""
+        from trellis_cli import curate as curate_cli
+
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a", "doc-copy-b")
+
+        def boom(*_a: Any, **_k: Any) -> Any:
+            msg = "driver hiccup"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(docs, "get_by_hash", boom)
+        monkeypatch.setattr(curate_cli, "_get_registry", lambda: registry)
+        reason = ["--reason", "want it"]
+        text = runner.invoke(
+            app, ["curate", "restore", "--item-id", "doc-copy-a", *reason]
+        )
+        js = runner.invoke(
+            app,
+            [
+                "curate",
+                "restore",
+                "--item-id",
+                "doc-copy-b",
+                *reason,
+                "--format",
+                "json",
+            ],
+        )
+        assert text.exit_code == js.exit_code == EXIT_OK, text.output + js.output
+        assert "could not run (RuntimeError)" in plain(text.output)
+        body = json.loads(js.output)
+        assert "could not run (RuntimeError)" in json.dumps(body)
+        for out in (text.output, js.output):
+            assert "driver hiccup" not in out
+        for sid in ("doc-copy-a", "doc-copy-b"):
+            assert not is_archived(docs.get(sid)["metadata"])
+
+    @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit, GeneratorExit])
+    def test_a_base_exception_in_the_warning_propagates(
+        self,
+        registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+        exc_type: type[BaseException],
+    ) -> None:
+        """#1406 item 2: the advisory wrapper catches ``Exception`` only, so an
+        interrupt or exit raised in the warning walk is never swallowed into
+        a "could not run" warning."""
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+
+        def interrupt(*_a: Any, **_k: Any) -> Any:
+            raise exc_type
+
+        monkeypatch.setattr(docs, "get_by_hash", interrupt)
+        with pytest.raises(exc_type):
+            _restore_many(registry, ["doc-copy-a"])
+
+    def test_the_warning_walk_runs_after_the_row_is_written(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1406 item 5: a "was restored" warning never precedes the write it
+        reports, so every holder read sees the restored row already live."""
+        docs = registry.knowledge.document_store
+        docs.put("doc-copy-a", X_TEXT, {})
+        docs.put("doc-copy-b", X_TEXT, {})
+        _archive_by_cli(monkeypatch, registry, "doc-copy-a")
+        real = docs.get_by_hash
+        seen: list[bool] = []
+
+        def watched(*args: Any, **kwargs: Any) -> Any:
+            seen.append(is_archived(docs.get("doc-copy-a")["metadata"]))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(docs, "get_by_hash", watched)
+        result = _restore_many(registry, ["doc-copy-a"])
+        assert result.status is CommandStatus.SUCCESS, result.message
+        assert len(_duplicate_warnings(result)) == 1
+        assert seen
+        assert not any(seen)
 
     def test_rule_three_fails_closed_on_a_store_error(
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch

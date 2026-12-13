@@ -13,6 +13,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
+    # Serial pytest (no -n auto), so about twice the Tests job.
+    timeout-minutes: 125
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
@@ -37,6 +40,8 @@ jobs:
       id-token: write   # OIDC token for PyPI trusted publishing
       contents: read    # required by actions/checkout (explicit perms block otherwise denies it)
     environment: pypi
+    # About 2.5x the job's p95 over recent successful runs, rounded up to 5 min, floor 10 (#1407).
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
