@@ -445,6 +445,44 @@ class TestWhatStaysAccepted:
         assert restored["metadata"][LIFECYCLE_KEY].get("superseded_by") is None
 
 
+#: The notes ``trellis curate corrections apply`` writes on a successor (#1404).
+CORRECTION_KEYS = ("correction_of", "correction_proposal_id", "correction_evidence_uri")
+
+
+class TestTheCorrectionNotesAreRefused:
+    @pytest.mark.parametrize("key", CORRECTION_KEYS)
+    @pytest.mark.parametrize("doc_id", ["doc-fresh", "doc-old"])
+    def test_batch_refuses_a_new_value_and_nothing_is_written(
+        self, client, registry, key, doc_id
+    ):
+        before = _footprint(registry, "doc-fresh", "doc-old")
+        resp = _batch(
+            client, _headers(registry), _ingest({key: "corr-x"}, doc_id=doc_id)
+        )
+        assert resp.status_code == 422, resp.text
+        assert f"metadata.{key} may not be set" in resp.json()["detail"]
+        assert _footprint(registry, "doc-fresh", "doc-old") == before
+
+    @pytest.mark.parametrize("key", CORRECTION_KEYS)
+    def test_batch_accepts_a_round_tripped_value(self, client, registry, key):
+        registry.knowledge.document_store.put("doc-old", OLD, {key: "corr-x"})
+        resp = _batch(
+            client, _headers(registry), _ingest({key: "corr-x"}, doc_id="doc-old")
+        )
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.parametrize("key", CORRECTION_KEYS)
+    def test_post_documents_refuses_any_value(self, client, registry, key):
+        resp = client.post(
+            "/api/v1/documents",
+            json={"doc_id": "doc-new", "content": NEW, "metadata": {key: "corr-x"}},
+            headers=_headers(registry),
+        )
+        assert resp.status_code == 422, resp.text
+        assert f"metadata.{key} may not be set" in resp.json()["detail"]
+        assert registry.knowledge.document_store.get("doc-new") is None
+
+
 class TestOtherDoorsAreUnchanged:
     SUPERSEDED_BAG: ClassVar[dict[str, Any]] = {LIFECYCLE_KEY: SUPERSEDED}
 
