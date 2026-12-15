@@ -4,6 +4,10 @@ All notable changes to Trellis will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **The container image installs the `llm-anthropic` extra beside `llm-openai`.** An `llm:` tier with `provider: anthropic` used to raise `BackendNotInstalledError` inside the container, so only host processes could route a consumer to a Claude model. Serving change: none; no route changes until a deployment's config names one.
+
 ### Fixed
 
 - **A restore batch asks the store about each text once, not about 51 times per item (#1401).** `trellis curate restore`'s duplicate-text warning and the `retention_restore_successor_text_live` rule each walked a text's holders with fresh `get_by_hash` calls for every restored item, so a batch of N copies of one text cost about 51·N calls, each scanning every holder. A per-command `_HashHolders` in `retention_handlers.py` now keeps each answer the walk asked for, keyed by content hash and walk step, and both walks read it; after each restore's write the restored row is re-read and compared with the row as read before the write: unchanged, it replaces itself wherever an earlier answer returned it (indexed by row, so a batch of distinct texts stays linear), so a later item sees it live; a restamp, a changed hash or `created_at` (whether or not a walk had returned the row), or a failed re-read clears the cache. The re-read is advisory and wrapped whole: a store error there logs `restore_holder_cache_refresh_failed` with `error_type` only and the batch goes on. Restoring 1,600 identical copies went from 35.1 s and 81,651 calls to 1.3 s and 52; a `confidential` restore of 200 copies beside 400 `restricted` holders from 34.0 s and 90,251 calls to 1.3 s and 452. Hidden holders still cost run time (about 1.1 s in that case, down from about 32.7 s), so the timing channel is reduced, not removed. The cache never outlives the command. The `holders_seen` field of the `restore_successor_text_walk_unsupported` and `restore_successor_text_exclude_ids_ignored` log lines now counts the other holders the caller may read, where it counted every row walked, the restored item and hidden holders included. Serving change: none.

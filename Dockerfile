@@ -39,11 +39,14 @@ ENV VIRTUAL_ENV=/opt/venv \
 # than asserting a version it cannot vouch for.
 ARG TRELLIS_BUILD_VERSION=""
 
+# Both reference LLM providers ship in the image, so a tier in the llm: block
+# can name either provider without a rebuild. Without llm-anthropic, a route
+# with `provider: anthropic` raises BackendNotInstalledError in the container.
 RUN uv venv /opt/venv \
  && if [ -n "$TRELLIS_BUILD_VERSION" ]; then \
       export SETUPTOOLS_SCM_PRETEND_VERSION="$TRELLIS_BUILD_VERSION"; \
     fi \
- && uv pip install ".[cloud,llm-openai]"
+ && uv pip install ".[cloud,llm-openai,llm-anthropic]"
 
 # ---------- runtime ----------
 FROM python:3.12-slim AS runtime
