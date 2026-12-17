@@ -6,6 +6,10 @@ All notable changes to Trellis will be documented in this file.
 
 ### Changed
 
+- **Memory extraction's output cap rises from 400 to 1,000 tokens.** One constant, `MEMORY_EXTRACT_MAX_TOKENS` in `trellis.extract.save_memory`, now sets the cap for MCP `save_memory`, the ingest hook (`run_memory_extraction`) and the extraction eval. On an entity-dense memory a Claude model's complete reply ran to about 420 tokens. At 400 it was cut off mid-JSON, and the parse failure wrote no entity at all: the save succeeded and the graph got nothing. Short memories still get short replies; the cap is a ceiling. Serving change: none (extraction is write-side, and unconfirmed mints stay out of packs by default).
+
+- **The `typer` floor is `>=0.27.2`, the first release with `typer.exceptions`.** The CLI's root group imports `TyperException` from that module, so an install that kept an older `typer` under the old `>=0.9` floor failed at import. `uv.lock` moves to typer 0.29.4, and the same refresh brings mypy and ruff up to the versions `pyproject.toml` already pins. Serving change: none.
+
 - **The container image installs the `llm-anthropic` extra beside `llm-openai`.** An `llm:` tier with `provider: anthropic` used to raise `BackendNotInstalledError` inside the container, so only host processes could route a consumer to a Claude model. Serving change: none; no route changes until a deployment's config names one.
 
 ### Fixed

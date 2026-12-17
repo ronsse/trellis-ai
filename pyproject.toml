@@ -31,7 +31,9 @@ dependencies = [
     "ulid-py>=1.1",
     "python-dateutil>=2.8",
     "pyyaml>=6.0",
-    "typer>=0.9",
+    # 0.27.2 is the first release with `typer.exceptions` (the CLI root group
+    # imports `TyperException` from it); 0.27.1 and older fail at import.
+    "typer>=0.27.2",
     "rich>=13.0",
     "httpx>=0.27",
     # The upper bound is what actually holds the fastmcp major. It was

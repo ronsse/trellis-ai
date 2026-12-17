@@ -35,6 +35,7 @@ import structlog
 
 from trellis.core.write_config import MEMORY_EXTRACTION_FLAG, resolve_write_behaviour
 from trellis.extract.entity_resolution import build_name_alias_resolver
+from trellis.extract.save_memory import MEMORY_EXTRACT_MAX_TOKENS
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
 
 if TYPE_CHECKING:
@@ -58,7 +59,7 @@ __all__ = [
 # LLM budget per document — one call, short residue prompt. Matches the
 # save_memory path so cost per extracted document is identical.
 _MAX_LLM_CALLS = 1
-_MAX_EXTRACT_TOKENS = 400
+_MAX_EXTRACT_TOKENS = MEMORY_EXTRACT_MAX_TOKENS
 
 
 def memory_extraction_env_enabled(registry: StoreRegistry | None = None) -> bool:
