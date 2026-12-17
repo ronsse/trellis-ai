@@ -29,13 +29,19 @@ from trellis.extract.prompts.extraction import MEMORY_EXTRACTION_V1
 if TYPE_CHECKING:
     from trellis.llm.protocol import LLMClient
 
+#: Output-token cap for the one LLM call a memory gets. 400 truncated a
+#: Claude reply on an entity-dense memory (a complete one needed ~420), and a
+#: truncated reply is a JSON parse failure that writes no entity at all. The
+#: cap is a ceiling, not a spend: a short memory's reply stays short.
+MEMORY_EXTRACT_MAX_TOKENS = 1000
+
 
 def build_save_memory_extractor(
     *,
     alias_resolver: AliasResolver,
     llm_client: LLMClient,
     model: str | None = None,
-    max_tokens: int = 400,
+    max_tokens: int = MEMORY_EXTRACT_MAX_TOKENS,
     confidence_threshold: float = 0.7,
     name: str = "save_memory",
     version: str = "0.1.0",
@@ -61,8 +67,8 @@ def build_save_memory_extractor(
         model: Optional model override for the LLM stage.  Leave
             ``None`` to use the provider's default — for memory
             extraction that's typically a cheaper, lower-latency model.
-        max_tokens: Per-call LLM budget.  Defaults to 400 tokens — most
-            memories are 1-3 sentences and don't need more.
+        max_tokens: Per-call LLM output cap.  Defaults to
+            :data:`MEMORY_EXTRACT_MAX_TOKENS`.
         confidence_threshold: Passed through to the hybrid wrapper.
             Defaults to 0.7 — AliasMatch typically returns 1.0 when all
             mentions resolve, so the LLM only fires on partial or empty

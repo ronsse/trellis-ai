@@ -101,6 +101,20 @@ class TestFactoryStructure:
         assert ext._llm._model == "fast-tiny"
         assert ext._llm._max_tokens == 123
 
+    def test_default_cap_is_shared_with_the_ingest_hook(self) -> None:
+        # A 400 cap truncated a complete Claude reply (~420 tokens) into a
+        # JSON parse failure that wrote nothing; both paths read one constant.
+        from trellis.extract import memory_ingest_hook
+        from trellis.extract.save_memory import (
+            MEMORY_EXTRACT_MAX_TOKENS,
+        )
+
+        ext = build_save_memory_extractor(
+            alias_resolver=_resolver({}), llm_client=_FakeLLMClient()
+        )
+        assert ext._llm._max_tokens == MEMORY_EXTRACT_MAX_TOKENS == 1000
+        assert memory_ingest_hook._MAX_EXTRACT_TOKENS == MEMORY_EXTRACT_MAX_TOKENS
+
 
 class TestEndToEnd:
     async def test_fully_resolved_skips_llm(self) -> None:

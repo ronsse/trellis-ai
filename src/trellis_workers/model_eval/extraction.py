@@ -478,7 +478,7 @@ class GuardedClient:
 
 
 def extraction_context() -> ExtractionContext:
-    """The context :func:`run_memory_extraction` builds: one call, 400 tokens."""
+    """The context :func:`run_memory_extraction` builds: one call, its token cap."""
     return ExtractionContext(
         allow_llm_fallback=True,
         max_llm_calls=_MAX_LLM_CALLS,

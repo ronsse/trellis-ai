@@ -15,6 +15,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from trellis.extract.draft_policy import apply_memory_draft_policy
+from trellis.extract.save_memory import MEMORY_EXTRACT_MAX_TOKENS
 from trellis.llm.types import LLMResponse, TokenUsage
 from trellis.schemas.extraction import (
     EdgeDraft,
@@ -435,7 +436,7 @@ def test_the_production_prompt_and_budget_reach_the_model(tmp_path: Path) -> Non
         build_client=lambda arm: Recording([]),
     )
     assert len(seen) == 1
-    assert seen[0]["max_tokens"] == 400
+    assert seen[0]["max_tokens"] == MEMORY_EXTRACT_MAX_TOKENS == 1000
     assert "Do not produce edges" in seen[0]["messages"][0].content
     assert "Public note about Quillfeather Press." in seen[0]["messages"][-1].content
     assert report["arms"]["llm-a"]["llm_calls"] == 1
