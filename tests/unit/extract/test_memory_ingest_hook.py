@@ -469,3 +469,78 @@ class TestSyncRecordsWiring:
             requested_by="test",
         )
         assert report.counts()["entities_extracted"] == 0
+
+
+class _TruncatingLLM:
+    """LLM double whose reply is cut off mid-object (#1424)."""
+
+    async def generate(self, **kwargs: Any) -> LLMResponse:
+        return LLMResponse(
+            content='{"entities": [{"entity_id": null, "na',
+            model="fake",
+            usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+
+
+class TestExtractionFailureIsRecorded:
+    """#1424: the ingest hook's extractor writes ``extraction.failed``.
+
+    Before, ``build_memory_extractor`` built an extractor with no event log, so
+    an unparseable reply raised, ``run_memory_extraction`` swallowed it, and
+    nothing outside a log line nobody prints said the document lost its
+    entities.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _unsampled(self, monkeypatch):
+        from trellis.extract.telemetry import reset_extraction_failure_state
+
+        monkeypatch.setenv("EXTRACTION_FAILURE_NO_SAMPLE", "1")
+        reset_extraction_failure_state()
+        yield
+        reset_extraction_failure_state()
+
+    def _extractor(self, registry, monkeypatch):
+        monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+        llm = _TruncatingLLM()
+        monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
+        extractor = build_memory_extractor(registry, opt_in=True)
+        assert extractor is not None
+        return extractor
+
+    def test_unparseable_reply_writes_extraction_failed(self, registry, monkeypatch):
+        extractor = self._extractor(registry, monkeypatch)
+
+        # Best-effort: the failure returns zero counts, it does not raise.
+        assert run_memory_extraction(
+            registry,
+            extractor,
+            "doc-1424",
+            "Replaced the filter in the basement unit.",
+            requested_by="test",
+        ) == (0, 0)
+
+        (event,) = registry.operational.event_log.get_events(
+            event_type=EventType.EXTRACTION_FAILED
+        )
+        assert event.payload["failure_kind"] == "parse_error"
+        assert event.payload["source_hint"] == "save_memory"
+        assert event.payload["document_id"] == "doc-1424"
+        assert "basement" not in repr(event.payload)
+
+    def test_a_raising_event_log_still_returns_zero(self, registry, monkeypatch):
+        extractor = self._extractor(registry, monkeypatch)
+
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            msg = "event log down"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(registry.operational.event_log, "emit", _boom)
+
+        assert run_memory_extraction(
+            registry,
+            extractor,
+            "doc-1424b",
+            "Replaced the filter in the attic unit.",
+            requested_by="test",
+        ) == (0, 0)

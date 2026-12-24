@@ -3081,6 +3081,39 @@ class TestAnalyzeHealthMemoryExtraction:
         assert payload["memory_extraction"]["state"] == "available"
         assert not any("memory extraction" in r for r in payload["reasons"])
 
+    def test_failed_extraction_calls_are_counted_with_their_documents(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        """#1424: an extractor that was built but whose replies fail is named."""
+        self._seed(temp_stores, "available")
+        temp_stores.operational.event_log.emit(
+            EventType.EXTRACTION_FAILED,
+            source="extraction_failure_helper",
+            payload={
+                "extractor_id": "LLMExtractor",
+                "extractor_tier": "llm",
+                "failure_kind": "parse_error",
+                "source_hint": "save_memory",
+                "document_id": "doc-1424",
+            },
+        )
+
+        result = runner.invoke(app, ["analyze", "health", "--format", "json"])
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["status"] == "warn"
+        block = payload["memory_extraction"]
+        assert block["failures_by_kind"] == {"parse_error": 1}
+        assert block["lost_extractions"] == 1
+        assert block["lost_document_ids"] == ["doc-1424"]
+        assert any("extraction call(s) failed" in r for r in payload["reasons"])
+
+        text = runner.invoke(app, ["analyze", "health"])
+        assert text.exit_code == 0, text.output
+        out = " ".join(plain(text.stdout).split())
+        assert "1 save_memory extraction call(s) failed (parse_error 1)" in out
+
 
 class TestAnalyzeHealthServingBuilds:
     """``analyze health`` names the builds that served packs, and warns on a mix."""

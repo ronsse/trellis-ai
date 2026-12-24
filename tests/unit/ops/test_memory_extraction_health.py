@@ -155,3 +155,135 @@ class TestBackendHealth:
         assert report.memory_extraction.state == "available"
         assert not [r for r in report.reasons if "memory extraction" in r]
         assert report.status == "ok"
+
+
+def _failure(
+    event_log: SQLiteEventLog,
+    kind: str,
+    *,
+    hours_ago: float,
+    document_id: str | None,
+    source_hint: str | None = "save_memory",
+) -> None:
+    event_log.append(
+        Event(
+            event_type=EventType.EXTRACTION_FAILED,
+            source="extraction_failure_helper",
+            occurred_at=_now() - timedelta(hours=hours_ago),
+            payload={
+                "extractor_id": "LLMExtractor",
+                "extractor_tier": "llm",
+                "failure_kind": kind,
+                "source_hint": source_hint,
+                "document_id": document_id,
+            },
+        )
+    )
+
+
+class TestExtractionFailures:
+    """#1424: a built extractor whose calls fail is named, not read as healthy."""
+
+    def test_a_real_parse_failure_on_the_save_memory_path_is_counted(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
+        """End to end: the factory's extractor writes the row the reader counts."""
+        import asyncio
+
+        import pytest
+
+        from trellis.extract.context import ExtractionContext
+        from trellis.extract.save_memory import build_save_memory_extractor
+        from trellis.extract.telemetry import (
+            ExtractionFailureError,
+            reset_extraction_failure_state,
+        )
+        from trellis.llm.types import LLMResponse, TokenUsage
+
+        monkeypatch.setenv("EXTRACTION_FAILURE_NO_SAMPLE", "1")
+        reset_extraction_failure_state()
+
+        class _Truncating:
+            async def generate(self, **kwargs: Any) -> LLMResponse:
+                return LLMResponse(
+                    content='{"entities": [{"na',
+                    model="fake",
+                    usage=TokenUsage(
+                        prompt_tokens=1, completion_tokens=1, total_tokens=2
+                    ),
+                )
+
+        log = SQLiteEventLog(tmp_path / "e.db")
+        extractor = build_save_memory_extractor(
+            alias_resolver=lambda _alias: [],
+            llm_client=_Truncating(),
+            event_log=log,
+        )
+        with pytest.raises(ExtractionFailureError):
+            asyncio.run(
+                extractor.extract(
+                    {"doc_id": "doc-a", "text": "a short note"},
+                    source_hint="save_memory",
+                    context=ExtractionContext(allow_llm_fallback=True),
+                )
+            )
+        reset_extraction_failure_state()
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.lost_extractions == 1
+        assert report.memory_extraction.lost_document_ids == ["doc-a"]
+        assert report.status == "warn"
+        (reason,) = [r for r in report.reasons if "extraction call(s) failed" in r]
+        assert "1 save_memory extraction call(s) failed (parse_error 1)" in reason
+        assert "across 1 document(s)" in reason
+
+    def test_counts_by_kind_and_lists_documents_newest_first(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _row(log, "available", hours_ago=10)
+        _failure(log, "parse_error", hours_ago=5, document_id="doc-old")
+        _failure(log, "validation_error", hours_ago=3, document_id="doc-new")
+        _failure(log, "parse_error", hours_ago=2, document_id="doc-old")
+        # Telemetry about a pass that still wrote its entities: counted by
+        # kind, never as a lost memory.
+        _failure(log, "model_identity_missing", hours_ago=1, document_id="doc-ok")
+        # Another extraction path's failure is not this report's business.
+        _failure(
+            log, "parse_error", hours_ago=1, document_id="t-1", source_hint="trace"
+        )
+
+        report = summarize_memory_extraction(log, days=7)
+
+        assert report.state == "available"
+        assert report.failures_by_kind == {
+            "parse_error": 2,
+            "validation_error": 1,
+            "model_identity_missing": 1,
+        }
+        assert report.lost_extractions == 3
+        assert report.lost_documents == 2
+        assert report.lost_document_ids == ["doc-old", "doc-new"]
+
+    def test_failures_older_than_the_window_are_not_counted(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=24 * 8, document_id="doc-a")
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.lost_extractions == 0
+        assert report.status == "ok"
+
+    def test_a_non_lost_kind_alone_does_not_warn(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "model_identity_missing", hours_ago=1, document_id="doc-a")
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.failures_by_kind == {
+            "model_identity_missing": 1
+        }
+        assert report.status == "ok"

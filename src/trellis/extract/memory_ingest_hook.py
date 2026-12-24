@@ -114,6 +114,7 @@ def build_memory_extractor(registry: StoreRegistry, *, opt_in: bool) -> Any | No
         extractor = build_save_memory_extractor(
             alias_resolver=_graph_alias_resolver(registry),
             llm_client=llm_client,
+            event_log=registry.operational.event_log,
         )
     except Exception:
         logger.exception("memory_extractor_build_failed")
@@ -258,6 +259,7 @@ def _emit_judged_extractions(
                 extractor_tier=result.tier,
                 failure_kind="judged_op_correlation_failed",
                 source_hint="save_memory",
+                document_id=doc_id,
                 source_excerpt_hash=record.input_hash,
                 model=record.model_id,
                 error_class="JudgedOpCorrelationFailed",

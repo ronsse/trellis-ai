@@ -284,6 +284,7 @@ def emit_extraction_failure(
     error_class: str,
     error_excerpt: str,
     correlation_id: str | None = None,
+    document_id: str | None = None,
 ) -> None:
     """Emit an ``EXTRACTION_FAILED`` event with redaction + sampling.
 
@@ -294,6 +295,10 @@ def emit_extraction_failure(
     in a cluster emit in full, subsequent observations record only an
     aggregate count delta. Set ``EXTRACTION_FAILURE_NO_SAMPLE=1`` in tests
     that need deterministic per-call assertions.
+
+    ``document_id`` names the stored document whose extraction failed, when
+    the input carried one (#1424): an id, never content, so a reader can find
+    the memory that lost its entities without the event holding its text.
 
     See ``docs/design/adr-extraction-failure-telemetry.md`` §2 for the
     payload schema; this helper is the only place that constructs it.
@@ -329,6 +334,7 @@ def emit_extraction_failure(
         "error_class": error_class,
         "error_excerpt": excerpt,
         "correlation_id": correlation_id,
+        "document_id": document_id,
         "cluster_count": count,
         "sampled": not emit_full,
     }

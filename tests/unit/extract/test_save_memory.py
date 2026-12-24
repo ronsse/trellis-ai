@@ -238,3 +238,51 @@ class TestGovernedWritePath:
         doc_node = graph.get_node("mem-1")
         assert doc_node is not None
         assert doc_node["node_type"] == "CreativeWork"
+
+
+class TestEventLogWiring:
+    """#1424: the factory hands its event log to the LLM stage."""
+
+    def test_event_log_reaches_the_llm_stage(self) -> None:
+        from unittest.mock import MagicMock
+
+        event_log = MagicMock()
+        ext = build_save_memory_extractor(
+            alias_resolver=_resolver({}),
+            llm_client=_FakeLLMClient(),
+            event_log=event_log,
+        )
+        assert isinstance(ext._llm, LLMExtractor)
+        assert ext._llm._event_log is event_log
+
+    def test_a_raising_emit_keeps_the_typed_failure(self) -> None:
+        """A broken event log must not replace the extractor's own failure.
+
+        The hook catches whatever escapes, so the save survives either way;
+        what the helper's wrap protects is the ``ExtractionFailureError`` the
+        extractor's callers (the eval harness among them) classify by kind.
+        """
+        import asyncio
+        from unittest.mock import MagicMock
+
+        import pytest
+
+        from trellis.extract.telemetry import ExtractionFailureError
+
+        event_log = MagicMock()
+        event_log.emit.side_effect = RuntimeError("event log down")
+        ext = build_save_memory_extractor(
+            alias_resolver=_resolver({}),
+            llm_client=_FakeLLMClient(response_text='{"entities": [{"na'),
+            event_log=event_log,
+        )
+        with pytest.raises(ExtractionFailureError) as info:
+            asyncio.run(
+                ext.extract(
+                    {"doc_id": "doc-x", "text": "a note"},
+                    source_hint="save_memory",
+                    context=ExtractionContext(allow_llm_fallback=True),
+                )
+            )
+        assert info.value.failure_kind == "parse_error"
+        assert event_log.emit.called

@@ -37,6 +37,17 @@ newest event in the window says, and since when. Three limits are deliberate:
   background timer: the refresh is written by a save that arrives after the
   retry interval, so a broken process that stops receiving saves stops
   refreshing and its last row ages out of the window.
+
+``available`` says an extractor was built, not that its calls work. The
+second half of the report reads the ``EXTRACTION_FAILED`` rows the extractor
+writes per failed call with ``source_hint="save_memory"`` (#1424), so a
+deployment whose every reply is truncated or malformed no longer reads as
+healthy. ``parse_error`` and ``validation_error`` are the kinds that leave a
+memory with no extracted entity at all; :data:`LOST_EXTRACTION_KINDS` names
+them, and their rows carry the ``document_id`` that lost its entities. There
+is no per-call success event on this path, so the count has no denominator:
+it says how many memories lost their entities, not what share of the window
+that is.
 """
 
 from __future__ import annotations
@@ -62,12 +73,14 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 __all__ = [
+    "LOST_EXTRACTION_KINDS",
     "REASON_BUILD_FAILED",
     "REASON_NO_LLM_CLIENT",
     "STATE_AVAILABLE",
     "STATE_UNAVAILABLE",
     "MemoryExtractionHealthReport",
     "emit_memory_extraction_state",
+    "memory_extraction_failure_reasons",
     "summarize_memory_extraction",
 ]
 
@@ -85,6 +98,19 @@ STATE_UNAVAILABLE: Final = "unavailable"
 REASON_NO_LLM_CLIENT: Final = "no_llm_client"
 REASON_BUILD_FAILED: Final = "build_failed"
 UNAVAILABLE_REASONS: Final = frozenset({REASON_NO_LLM_CLIENT, REASON_BUILD_FAILED})
+
+#: The ``source_hint`` the save_memory extraction path stamps on its
+#: ``EXTRACTION_FAILED`` rows (MCP ``save_memory`` and the ingest hook).
+SAVE_MEMORY_SOURCE_HINT: Final = "save_memory"
+
+#: Failure kinds after which the memory got no extracted entity: the reply
+#: could not be read at all. Other kinds on this path (a missing model
+#: identity, a judged-op correlation miss) are telemetry about a pass that
+#: still wrote its entities, so they are counted by kind but not as lost.
+LOST_EXTRACTION_KINDS: Final = frozenset({"parse_error", "validation_error"})
+
+#: Most document ids the report lists, newest first. The count is exact.
+_FAILED_DOCUMENT_IDS_SHOWN = 20
 
 #: Rows the reader walks. State-change events are rare by construction, so
 #: this is a ceiling a healthy log never reaches; ``scan.truncated`` says
@@ -136,6 +162,18 @@ class MemoryExtractionHealthReport(TrellisModel):
     #: events, not of failed saves.
     unavailable_events: int = 0
     scan: ScanCoverage = Field(default_factory=ScanCoverage)
+    #: ``EXTRACTION_FAILED`` rows from the save_memory path in the window, by
+    #: ``failure_kind`` (#1424). Every kind the path wrote, lost or not.
+    failures_by_kind: dict[str, int] = Field(default_factory=dict)
+    #: Calls that left a memory with no extracted entity: the rows whose kind
+    #: is in :data:`LOST_EXTRACTION_KINDS`. A count of calls, not documents.
+    lost_extractions: int = 0
+    #: Distinct documents among those rows that named one.
+    lost_documents: int = 0
+    #: Up to 20 of those document ids, newest first, so they can be found and
+    #: re-extracted. Ids only; the event never carries memory text.
+    lost_document_ids: list[str] = Field(default_factory=list)
+    failure_scan: ScanCoverage = Field(default_factory=ScanCoverage)
 
 
 def summarize_memory_extraction(
@@ -167,12 +205,75 @@ def summarize_memory_extraction(
             state_since = _as_utc(event.occurred_at)
         state = row_state
         reason = payload.get("reason") if row_state == STATE_UNAVAILABLE else None
+    failures = _summarize_failures(event_log, since=since, limit=limit)
     if state is None:
-        return MemoryExtractionHealthReport(scan=scan.coverage)
+        return MemoryExtractionHealthReport(scan=scan.coverage, **failures)
     return MemoryExtractionHealthReport(
         state=state,  # type: ignore[arg-type]
         reason=reason if isinstance(reason, str) else None,
         since=state_since,
         unavailable_events=unavailable,
         scan=scan.coverage,
+        **failures,
     )
+
+
+def _summarize_failures(
+    event_log: EventLog, *, since: datetime, limit: int
+) -> dict[str, Any]:
+    """Count the save_memory path's ``EXTRACTION_FAILED`` rows since ``since``."""
+    scan = scan_events(
+        event_log,
+        event_type=EventType.EXTRACTION_FAILED,
+        since=since,
+        limit=limit,
+    )
+    by_kind: dict[str, int] = {}
+    lost = 0
+    lost_ids: list[str] = []
+    for event in scan.events:  # ascending
+        payload: dict[str, Any] = event.payload or {}
+        if payload.get("source_hint") != SAVE_MEMORY_SOURCE_HINT:
+            continue
+        kind = payload.get("failure_kind")
+        if not isinstance(kind, str):
+            continue
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        if kind not in LOST_EXTRACTION_KINDS:
+            continue
+        lost += 1
+        doc_id = payload.get("document_id")
+        if isinstance(doc_id, str) and doc_id:
+            lost_ids.append(doc_id)
+    newest_first = list(dict.fromkeys(reversed(lost_ids)))
+    return {
+        "failures_by_kind": by_kind,
+        "lost_extractions": lost,
+        "lost_documents": len(newest_first),
+        "lost_document_ids": newest_first[:_FAILED_DOCUMENT_IDS_SHOWN],
+        "failure_scan": scan.coverage,
+    }
+
+
+def memory_extraction_failure_reasons(
+    report: MemoryExtractionHealthReport, *, days: int
+) -> list[str]:
+    """The ``analyze health`` warning for memories that lost their entities.
+
+    An extractor that was built can still fail every call (#1424), and each
+    lost row is a memory stored with no entity extracted from it.
+    """
+    if not report.lost_extractions:
+        return []
+    kinds = ", ".join(
+        f"{kind} {count}"
+        for kind, count in sorted(report.failures_by_kind.items())
+        if kind in LOST_EXTRACTION_KINDS
+    )
+    reason = (
+        f"memory extraction: {report.lost_extractions} save_memory extraction "
+        f"call(s) failed ({kinds}) across {report.lost_documents} document(s) "
+        f"in {days} day(s); those memories are stored without extracted "
+        "entities (ids in memory_extraction.lost_document_ids)"
+    )
+    return [reason]

@@ -50,6 +50,7 @@ class ExtractionFailedPayload(TypedDict):
     error_excerpt: str            # first 200 chars of str(exc), redacted of any property values
     occurred_at: datetime
     correlation_id: str | None    # trace_id or run_id if available
+    document_id: str | None       # stored document whose extraction failed, when the input named one (#1424)
 ```
 
 **Privacy:** the payload deliberately stores hashes, not raw content. `error_excerpt` is bounded and redacted; full stack traces stay in structlog. Operators wanting full traces consult logs; the EventLog stays compact and shareable.

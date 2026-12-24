@@ -114,7 +114,7 @@ class LLMExtractor:
         source_hint: str | None = None,
         context: ExtractionContext | None = None,
     ) -> ExtractionResult:
-        text, _doc_id = _parse_input(raw_input)
+        text, doc_id = _parse_input(raw_input)
 
         # Budget short-circuit: max_llm_calls=0 means "no LLM this pass".
         if context is not None and context.max_llm_calls == 0:
@@ -162,6 +162,7 @@ class LLMExtractor:
         if parsed is None:
             emit_extraction_failure(
                 event_log=self._event_log,
+                document_id=doc_id,
                 extractor_id=self.__class__.__name__,
                 extractor_tier="llm",
                 failure_kind="parse_error",
@@ -221,6 +222,7 @@ class LLMExtractor:
         except ValidationError as exc:
             emit_extraction_failure(
                 event_log=self._event_log,
+                document_id=doc_id,
                 extractor_id=self.__class__.__name__,
                 extractor_tier="llm",
                 failure_kind="validation_error",
@@ -250,6 +252,7 @@ class LLMExtractor:
         if model_id is None and any(entity.entity_id is None for entity in entities):
             emit_extraction_failure(
                 event_log=self._event_log,
+                document_id=doc_id,
                 extractor_id=self.__class__.__name__,
                 extractor_tier="llm",
                 failure_kind="model_identity_missing",
