@@ -122,9 +122,8 @@ def _load_existing(
     that checkpoints judges the captures a single pass would have, and a
     second claim on it is refused at
     :func:`apply_supersessions` instead. *hidden_doc_ids* cannot answer that
-    question: it holds every id handed to the write seam, which includes a
-    pre-sweep capture the sweep re-put, so a capture superseded before the
-    sweep began would read as this sweep's own.
+    question: it holds the ids this sweep created, and says nothing about who
+    stamped a row's lifecycle.
 
     This snapshot is read only to choose what the judge is shown, so nothing
     is lost by leaving these rows out of it. A deleted capture is not listed
@@ -191,6 +190,7 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     dry_run: bool,
     hidden_doc_ids: AbstractSet[str] = frozenset(),
     swept_superseded: AbstractSet[str] = frozenset(),
+    reput_doc_ids: AbstractSet[str] = frozenset(),
 ) -> list[CandidateMemory]:
     """Reconcile candidates against stored captures; return the survivors.
 
@@ -204,12 +204,17 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     still computed, reported and returned: a dry run that stopped adjudicating
     would preview a *different* sweep from the one it is previewing.
 
-    ``hidden_doc_ids`` are documents this sweep wrote itself at an earlier
+    ``hidden_doc_ids`` are documents this sweep created at an earlier
     checkpoint. A sweep that writes once, at its end, never shows its own
     candidates to a later session's adjudication, and one that checkpoints must
     not start to: the ids are left out of the stored captures compared against
     and out of the exact-duplicate check, so a candidate is reconciled against
     what was stored before the sweep began and nothing else.
+    ``reput_doc_ids`` are the other half of what an earlier checkpoint wrote:
+    captures stored before the sweep that it only put again, a parent whose
+    chunks had not landed. They were there when the sweep began, so they stay
+    in the compared set (#1417), and the exact-duplicate check reads one as
+    still unlanded, which is what a single pass would have found.
     ``swept_superseded`` serves the same end for the stamps: the captures this
     sweep stale-marked at an earlier checkpoint, still judged as the current
     rows they were when it began (:func:`_load_existing`).
@@ -272,7 +277,11 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
             and exact_id.startswith(id_prefix)
             and exact_id not in hidden_doc_ids
         ):
-            if record_landed(doc_store, exact_id, candidate.content):
+            # A row this sweep re-put has landed since, but had not when the
+            # sweep began; a single pass would have found it unlanded.
+            if exact_id not in reput_doc_ids and record_landed(
+                doc_store, exact_id, candidate.content
+            ):
                 candidate.reconciliation = ReconcileDecision.NOOP.value
                 report.candidates_reconciled_noop += 1
                 if not dry_run:
