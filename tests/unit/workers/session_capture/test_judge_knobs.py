@@ -232,3 +232,35 @@ class TestRunSweep:
         assert exc_info.value.setting == distill.ENV_COMPLETION_TOKENS
         spy.assert_not_called()
         registry.build_llm_client.assert_not_called()
+
+
+class TestReconcileBudgetPreflight:
+    """``TRELLIS_RECONCILE_COMPLETION_TOKENS`` (#1419): refused before any
+    session is judged when the reconcile pass will run, ignored otherwise."""
+
+    @pytest.fixture
+    def registry(self) -> MagicMock:
+        return MagicMock()
+
+    def test_an_invalid_budget_fails_the_sweep_when_reconcile_is_on(
+        self, monkeypatch, registry
+    ) -> None:
+        monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+        monkeypatch.setenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", "0")
+        spy = MagicMock()
+        monkeypatch.setattr(capture_sweep, "run_capture", spy)
+        with pytest.raises(ConfigError) as exc_info:
+            capture_sweep.run_sweep(registry=registry)
+        assert exc_info.value.setting == "TRELLIS_RECONCILE_COMPLETION_TOKENS"
+        spy.assert_not_called()
+        registry.build_llm_client.assert_not_called()
+
+    def test_an_invalid_budget_is_ignored_when_reconcile_is_off(
+        self, monkeypatch, registry
+    ) -> None:
+        monkeypatch.delenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", raising=False)
+        monkeypatch.setenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", "0")
+        spy = MagicMock(return_value=MagicMock())
+        monkeypatch.setattr(capture_sweep, "run_capture", spy)
+        capture_sweep.run_sweep(registry=registry)
+        spy.assert_called_once()

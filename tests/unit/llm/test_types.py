@@ -5,7 +5,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from trellis.llm.types import EmbeddingResponse, LLMResponse, Message, TokenUsage
+from trellis.llm.types import (
+    STOP_REASON_MAX_TOKENS,
+    EmbeddingResponse,
+    LLMResponse,
+    Message,
+    TokenUsage,
+    stopped_at_max_tokens,
+)
 
 
 class TestMessage:
@@ -88,6 +95,23 @@ class TestLLMResponse:
         resp = LLMResponse(content="hi", model="gpt-4o", usage=usage)
         assert resp.model == "gpt-4o"
         assert resp.usage.total_tokens == 15
+
+    def test_stop_reason_defaults_to_none(self) -> None:
+        assert LLMResponse(content="hi").stop_reason is None
+
+
+class TestStoppedAtMaxTokens:
+    def test_only_the_normalised_reason_is_a_cut_off(self) -> None:
+        assert stopped_at_max_tokens(
+            LLMResponse(content="{", stop_reason=STOP_REASON_MAX_TOKENS)
+        )
+        assert not stopped_at_max_tokens(LLMResponse(content="{", stop_reason="stop"))
+
+    def test_no_reason_is_not_a_cut_off_whatever_the_length(self) -> None:
+        assert not stopped_at_max_tokens(LLMResponse(content="x" * 100_000))
+
+    def test_an_object_without_the_attribute_is_not_a_cut_off(self) -> None:
+        assert not stopped_at_max_tokens(object())
 
 
 class TestEmbeddingResponse:

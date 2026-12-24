@@ -35,6 +35,7 @@ class ExtractionFailedPayload(TypedDict):
     extractor_tier: Literal["deterministic", "hybrid", "llm"]
     failure_kind: Literal[
         "parse_error",            # malformed output from upstream (LLM JSON, manifest schema)
+        "max_tokens_reached",     # unparseable LLM reply the provider reports as cut off at max_tokens (§2.5)
         "validation_error",       # structurally valid but Pydantic rejected
         "policy_violation",       # MutationExecutor policy gate denied
         "low_confidence",         # deterministic classifier under threshold; not in this scope but reuses path
@@ -106,6 +107,17 @@ The design choices are deliberate:
 - **Fail-soft.** A broken event log must not fail a parse that succeeded.
 
 The event fires at the parse. A rescued value that later fails draft validation also reports that failure through its own `extraction.failed`.
+
+### 2.5 A reply cut off at the completion budget (#1419)
+
+A reasoning model can spend its whole completion budget before it writes the JSON, and the reply then fails to parse. Under `parse_error` that looks like a prompt or parser defect, and the fix is a larger budget instead. `LLMExtractor` therefore reports `max_tokens_reached` in place of `parse_error` when two things hold: the reply does not parse, and the client's `LLMResponse.stop_reason` is `"max_tokens"`.
+
+- **The stop reason alone decides.** The reply's length never does. A client that reports no stop reason leaves the kind as `parse_error`.
+- **The protocol carries it optionally.** `stop_reason: str | None = None` on `LLMResponse` keeps every existing client and test double valid. The reference providers fill it in: the Anthropic adapter passes `stop_reason` through, and the OpenAI adapter maps `finish_reason="length"` to `"max_tokens"` and passes other values through.
+- **Parse failures only.** A cut-off reply that still parses, and then fails validation, stays `validation_error`. The cap explains a reply with no JSON, not one with the wrong JSON.
+- **The reconcile judge has the same split.** An unparseable verdict whose stop reason is `"max_tokens"` falls back with `ReconcileFallbackReason.MAX_TOKENS_REACHED` instead of `MALFORMED_RESPONSE`. It counts in `JUDGE_FAILURE_REASONS`.
+
+Each budget is an operator knob in `write_config.py`: `TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS` (default 1000) and `TRELLIS_RECONCILE_COMPLETION_TOKENS` (default 200). With neither set, the requests are unchanged.
 
 ## 3. Consequences
 

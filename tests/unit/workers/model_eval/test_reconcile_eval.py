@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
+from trellis.core.write_config import DEFAULT_RECONCILE_COMPLETION_TOKENS
 from trellis.llm.types import LLMResponse, TokenUsage
 from trellis.mcp.reconcile import ReconcileCandidate, build_reconcile_messages
 from trellis_workers.model_eval import EvalConfigError
@@ -565,3 +566,33 @@ def test_the_command_is_dispatched_from_the_capture_entry_point(
     )
     assert entry.main(["eval-reconcile", "--sample", "x"]) == 0
     assert seen == [["--sample", "x"]]
+
+
+# --- the arm's completion budget (#1419) --------------------------------------
+
+
+def _sent_max_tokens(tmp_path: Path, arm: LLMReconcileArm) -> list[int]:
+    seen: list[int] = []
+
+    class Recording(FakeLLM):
+        async def generate(self, *, messages: list[Any], **kw: Any) -> LLMResponse:
+            seen.append(kw["max_tokens"])
+            return await super().generate(messages=messages)
+
+    with capture_logs():
+        run_eval(
+            _write_jsonl(tmp_path / "s.jsonl", [_row("r1", "ADD", similarity=0.9)]),
+            [arm],
+            tmp_path / "out",
+            build_client=lambda _arm: Recording([]),
+        )
+    return seen
+
+
+def test_an_arm_s_max_tokens_is_the_budget_sent(tmp_path: Path) -> None:
+    assert _sent_max_tokens(tmp_path, _arm(max_tokens=800)) == [800]
+
+
+def test_an_arm_without_max_tokens_sends_production_s(tmp_path: Path) -> None:
+    assert _sent_max_tokens(tmp_path, _arm()) == [DEFAULT_RECONCILE_COMPLETION_TOKENS]
+    assert DEFAULT_RECONCILE_COMPLETION_TOKENS == 200

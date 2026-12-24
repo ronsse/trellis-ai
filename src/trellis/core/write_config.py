@@ -39,6 +39,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from trellis.errors import ConfigError
+
 if TYPE_CHECKING:
     from trellis.stores.registry import StoreRegistry
 
@@ -213,6 +215,35 @@ KNOWLEDGE_LINK_OR_MINT_ENV = "TRELLIS_KNOWLEDGE_LINK_OR_MINT"
 #: every reply is byte-identical to a build without the knob.
 GRADING_TRAILER_ENV = "TRELLIS_GRADING_TRAILER"
 
+#: Completion budget (``max_tokens``) of the one LLM call memory extraction
+#: makes per document, on the MCP ``save_memory`` path and the ingest hook
+#: alike (:func:`trellis.extract.save_memory.build_save_memory_extractor`).
+#: Unset means :data:`DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS`, so an
+#: unset deployment sends exactly the request it sent before the knob
+#: existed.  Raise it for a model that reasons before it answers: the cap
+#: covers the reasoning as well as the JSON, and a reply cut off at it is
+#: the ``max_tokens_reached`` failure kind rather than a ``parse_error``.
+#:
+#: Unlike the sibling numeric knobs, a set value that is not a positive
+#: integer is **refused at the extractor build**, not degraded to the
+#: default, following ``TRELLIS_CAPTURE_COMPLETION_TOKENS``: an operator who
+#: raised the budget and silently got the old one would read truncated
+#: replies as the model's.  :meth:`WriteBehaviourConfig.from_env` still
+#: never raises (it runs on every event's provenance stamp), so it reports
+#: such a value as ``None`` and :func:`memory_extraction_completion_tokens`
+#: raises ``ConfigError`` where the budget is used.  The MCP server builds
+#: its extractor once, so it reads the value at that build.
+MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV = "TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS"
+
+#: Completion budget of the reconcile judge's one call per verdict
+#: (:func:`trellis.mcp.reconcile.judge_reconcile`).  Unset means
+#: :data:`DEFAULT_RECONCILE_COMPLETION_TOKENS`.  Read per verdict, and
+#: validated like :data:`MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV`: a set
+#: value that is not a positive integer is reported as ``None`` and refused
+#: by :func:`reconcile_completion_tokens`, which the judge's caller turns
+#: into a fallback ADD rather than a judged verdict.
+RECONCILE_COMPLETION_TOKENS_ENV = "TRELLIS_RECONCILE_COMPLETION_TOKENS"
+
 # ---------------------------------------------------------------------------
 # Defaults.  Unchanged from the per-module values they were lifted from.
 # ---------------------------------------------------------------------------
@@ -223,6 +254,15 @@ DEFAULT_RECONCILE_MODEL = "hermes3:8b"
 
 #: Default verdict timeout in seconds.
 DEFAULT_RECONCILE_TIMEOUT_S = 20.0
+
+#: Default memory-extraction completion budget.  400 truncated a reply on an
+#: entity-dense memory (a complete one needed ~420); the cap is a ceiling,
+#: not a spend, since a short memory's reply stays short.
+DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS = 1000
+
+#: Default reconcile-judge completion budget: the verdict is one small JSON
+#: object.
+DEFAULT_RECONCILE_COMPLETION_TOKENS = 200
 
 
 def _truthy(env: Mapping[str, str], name: str) -> bool:
@@ -434,6 +474,34 @@ def _reconcile_timeout(env: Mapping[str, str]) -> float:
     return value if value > 0 else DEFAULT_RECONCILE_TIMEOUT_S
 
 
+@functools.lru_cache(maxsize=16)
+def _parse_completion_tokens(flag: str, raw: str) -> int | None:
+    """Parse one completion-budget spelling, warning at most once for it.
+
+    ``None`` for anything but a positive integer (``int(raw)``, so ``"1e3"``
+    and ``"1000.5"`` are refused as the capture judge's budget refuses
+    them).  ``None`` is not a default: the enforcement-site readers
+    (:func:`memory_extraction_completion_tokens`,
+    :func:`reconcile_completion_tokens`) raise on it, and the operator
+    surfaces report it as the value in force.  Cached on the raw string for
+    the same reason :func:`_parse_min_confidence` is.
+    """
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        logger.warning("completion_tokens_invalid", flag=flag, value=raw)
+        return None
+    return value
+
+
+def _completion_tokens(env: Mapping[str, str], flag: str, default: int) -> int | None:
+    """A completion budget from the environment; unset or blank is ``default``."""
+    raw = env.get(flag, "").strip()
+    return _parse_completion_tokens(flag, raw) if raw else default
+
+
 @dataclass(frozen=True, slots=True)
 class WriteBehaviourConfig:
     """The write semantics a process is applying, as one value.
@@ -458,6 +526,10 @@ class WriteBehaviourConfig:
     access_log: bool = False
     knowledge_link_or_mint: bool = False
     grading_trailer: bool = False
+    memory_extraction_completion_tokens: int | None = (
+        DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS
+    )
+    reconcile_completion_tokens: int | None = DEFAULT_RECONCILE_COMPLETION_TOKENS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> WriteBehaviourConfig:
@@ -480,6 +552,16 @@ class WriteBehaviourConfig:
             access_log=_truthy(src, ACCESS_LOG_ENV),
             knowledge_link_or_mint=_truthy(src, KNOWLEDGE_LINK_OR_MINT_ENV),
             grading_trailer=_truthy(src, GRADING_TRAILER_ENV),
+            memory_extraction_completion_tokens=_completion_tokens(
+                src,
+                MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV,
+                DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS,
+            ),
+            reconcile_completion_tokens=_completion_tokens(
+                src,
+                RECONCILE_COMPLETION_TOKENS_ENV,
+                DEFAULT_RECONCILE_COMPLETION_TOKENS,
+            ),
         )
 
     @classmethod
@@ -677,7 +759,49 @@ ENV_VAR_BY_FIELD: dict[str, str] = {
     "access_log": ACCESS_LOG_ENV,
     "knowledge_link_or_mint": KNOWLEDGE_LINK_OR_MINT_ENV,
     "grading_trailer": GRADING_TRAILER_ENV,
+    "memory_extraction_completion_tokens": MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV,
+    "reconcile_completion_tokens": RECONCILE_COMPLETION_TOKENS_ENV,
 }
+
+
+def _require_completion_tokens(value: int | None, flag: str) -> int:
+    """``value``, or ``ConfigError`` naming ``flag`` when it was refused.
+
+    The message names the variable, never the value: a refused settings
+    override reaches here too, and the raw value is already in the warning
+    :func:`_parse_completion_tokens` logged.
+    """
+    if value is None:
+        msg = f"{flag} must be a positive integer"
+        raise ConfigError(msg, setting=flag)
+    return value
+
+
+def memory_extraction_completion_tokens(registry: StoreRegistry | None = None) -> int:
+    """The memory-extraction completion budget, env > settings > default.
+
+    Raises:
+        ConfigError: the effective value is set and is not a positive
+            integer. Both callers build the extractor inside a block that
+            records the failure and skips extraction, so the document is
+            still stored.
+    """
+    return _require_completion_tokens(
+        resolve_write_behaviour(registry).memory_extraction_completion_tokens,
+        MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV,
+    )
+
+
+def reconcile_completion_tokens(registry: StoreRegistry | None = None) -> int:
+    """The reconcile judge's completion budget, env > settings > default.
+
+    Raises:
+        ConfigError: the effective value is set and is not a positive integer.
+    """
+    return _require_completion_tokens(
+        resolve_write_behaviour(registry).reconcile_completion_tokens,
+        RECONCILE_COMPLETION_TOKENS_ENV,
+    )
 
 
 def knowledge_link_or_mint_enabled(registry: StoreRegistry | None = None) -> bool:
@@ -693,15 +817,19 @@ def knowledge_link_or_mint_enabled(registry: StoreRegistry | None = None) -> boo
 __all__ = [
     "ACCESS_LOG_ENV",
     "CLASSIFY_ON_INGEST_FLAG",
+    "DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS",
+    "DEFAULT_RECONCILE_COMPLETION_TOKENS",
     "DEFAULT_RECONCILE_MODEL",
     "DEFAULT_RECONCILE_TIMEOUT_S",
     "EMBED_ON_INGEST_FLAG",
     "ENV_VAR_BY_FIELD",
     "GRADING_TRAILER_ENV",
     "KNOWLEDGE_LINK_OR_MINT_ENV",
+    "MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV",
     "MEMORY_EXTRACTION_FLAG",
     "MINHASH_SEED_MAX_DOCS_ENV",
     "PACK_HOLDOUT_RATE_ENV",
+    "RECONCILE_COMPLETION_TOKENS_ENV",
     "RECONCILE_FLAG_ENV",
     "RECONCILE_MODEL_ENV",
     "RECONCILE_TIMEOUT_ENV",
@@ -712,7 +840,9 @@ __all__ = [
     "TRUTHY",
     "WriteBehaviourConfig",
     "knowledge_link_or_mint_enabled",
+    "memory_extraction_completion_tokens",
     "parse_finite_float",
+    "reconcile_completion_tokens",
     "resolve_overridden_by",
     "resolve_write_behaviour",
 ]

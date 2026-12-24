@@ -95,10 +95,11 @@ enforcement call site (``trace_ingest_hook.py``, ``memory_ingest_hook.py``,
 default-only layer beneath that — see their own entries above) via
 :func:`trellis.core.write_config.resolve_write_behaviour` or an
 equivalent per-knob settings-aware read, so ``settings_live`` is ``True``
-for every entry except ``minhash_seed_max_docs`` and
-``graph_max_subgraph_depth`` — both read once at process start (see
-their own entries) — which instead carry ``restart_required=True`` and
-state why in their descriptions.
+for every entry except ``minhash_seed_max_docs``,
+``graph_max_subgraph_depth`` and ``memory_extraction_completion_tokens`` —
+each read once per process by at least one surface (see their own
+entries) — which instead carry ``restart_required=True`` and state why in
+their descriptions.
 :mod:`tests.unit.core.test_settings_registry` proves every entry is one
 or the other, against a deliberately defective mutant entry that is
 neither.
@@ -580,6 +581,57 @@ _SPECS: tuple[SettingSpec, ...] = (
         env_var=ENV_VAR_BY_FIELD["reconcile_timeout_s"],
         minimum=0.0,
         minimum_exclusive=True,
+    ),
+    SettingSpec(
+        name="reconcile_completion_tokens",
+        label="Reconcile completion budget",
+        type="int",
+        default=200,
+        description=(
+            "The most tokens the reconcile judge may write for one verdict. "
+            "The default is 200, enough for the verdict itself. Raise it "
+            "for a model that reasons before it answers, since the budget "
+            "covers that reasoning too: a reply cut off at the budget is "
+            "recorded as cut off and the memory is stored as a new one. "
+            "Must be a positive whole number."
+        ),
+        surfaces=("mcp",),
+        restart_required=False,
+        risk="low",
+        group="ingest_tagging",
+        settings_live=True,
+        env_var=ENV_VAR_BY_FIELD["reconcile_completion_tokens"],
+        minimum=1,
+        maximum=1_000_000,
+    ),
+    SettingSpec(
+        name="memory_extraction_completion_tokens",
+        label="Memory extraction completion budget",
+        type="int",
+        default=1000,
+        description=(
+            "The most tokens the memory-extraction model may write for one "
+            "memory. The default is 1000. Raise it for a model that reasons "
+            "before it answers, since the budget covers that reasoning too: "
+            "a reply cut off at the budget extracts nothing from that memory "
+            "and is recorded as cut off. Must be a positive whole number; "
+            "any other value turns extraction off until it is fixed. The "
+            "agent server reads this once, when it first extracts, so a "
+            "change reaches it only after a restart; bulk ingest reads it "
+            "on every run."
+        ),
+        # The MCP server caches its extractor per process
+        # (trellis.mcp.wiring._get_memory_extractor), so the value is fixed
+        # at that build; the ingest hook builds per run. The upper bound is
+        # a sanity cap against a typo, not an operational ceiling.
+        surfaces=("mcp", "cli"),
+        restart_required=True,
+        risk="low",
+        group="ingest_tagging",
+        settings_live=False,
+        env_var=ENV_VAR_BY_FIELD["memory_extraction_completion_tokens"],
+        minimum=1,
+        maximum=1_000_000,
     ),
     SettingSpec(
         name="access_log",

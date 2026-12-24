@@ -58,6 +58,7 @@ from trellis.core.base import TrellisModel
 from trellis.core.document_write import is_redaction_tombstone, put_document
 from trellis.core.hashing import content_hash
 from trellis.core.vector_metadata import resolve_vector_store
+from trellis.core.write_config import reconcile_completion_tokens
 from trellis.llm.egress import EgressGate
 from trellis.llm.routing import LLMConsumer
 from trellis.mcp.reconcile import (
@@ -288,6 +289,7 @@ def _judge_pair(
     *,
     timeout: float,
     model_id: str,
+    max_tokens: int,
 ) -> ReconcileOutcome | None:
     """Ask the judge about one pair, or return ``None`` having sent nothing.
 
@@ -307,6 +309,7 @@ def _judge_pair(
         candidate=candidate,
         timeout=timeout,
         model_id=model_id,
+        max_tokens=max_tokens,
     )
 
 
@@ -320,6 +323,7 @@ def _screen_or_judge(
     apply: bool,
     timeout: float,
     model_id: str,
+    max_tokens: int,
 ) -> tuple[bool, ReconcileOutcome | None]:
     """``(permitted, outcome)`` for one pair.
 
@@ -336,6 +340,7 @@ def _screen_or_judge(
             candidate,
             timeout=timeout,
             model_id=model_id,
+            max_tokens=max_tokens,
         )
         return outcome is not None, outcome
     return _pair_permitted(gate, document_store, doc, candidate), None
@@ -549,6 +554,7 @@ def rejudge_withheld(
     gate = EgressGate.for_route(registry, LLMConsumer.RECONCILE, document_store)
     model_id = configured_model_id(registry)
     timeout = reconcile_timeout_seconds(registry)
+    max_tokens = reconcile_completion_tokens(registry)
     index: MinHashIndex | None = None
     judge = _LazyJudgeClient(registry)
     examined = 0
@@ -581,6 +587,7 @@ def rejudge_withheld(
             apply=apply,
             timeout=timeout,
             model_id=model_id,
+            max_tokens=max_tokens,
         )
         if not permitted:
             report.still_withheld += 1

@@ -232,7 +232,10 @@ always emit the JSON `CaptureReport` on stdout.
 | `TRELLIS_ENABLE_RECONCILE_ON_WRITE` | *(unset)* | When truthy, near-duplicate captures are adjudicated (ADD/UPDATE/SUPERSEDE/NOOP) instead of piling up. Off by default. |
 
 The reconcile step also honours the #263 knobs (`TRELLIS_RECONCILE_MODEL`,
-`TRELLIS_RECONCILE_TIMEOUT_S`).
+`TRELLIS_RECONCILE_TIMEOUT_S`) and the judge's completion budget,
+`TRELLIS_RECONCILE_COMPLETION_TOKENS` (default `200`). With reconcile on, a set
+value that is not a positive integer fails the sweep before any session is
+judged.
 
 ### Why `non_derivable` is recorded but not enforced
 

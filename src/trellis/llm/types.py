@@ -59,12 +59,37 @@ class TokenUsage(TrellisModel):
     reasoning_tokens: int | None = None
 
 
+#: The normalised ``LLMResponse.stop_reason`` for a reply the provider cut off
+#: at the request's ``max_tokens``. Anthropic reports it under this name and
+#: OpenAI-compatible endpoints as ``finish_reason="length"``, which the OpenAI
+#: adapter maps to it.
+STOP_REASON_MAX_TOKENS = "max_tokens"
+
+
 class LLMResponse(TrellisModel):
-    """Response from an LLM generation call."""
+    """Response from an LLM generation call.
+
+    ``stop_reason`` is why generation stopped, as the provider reported it,
+    with one normalisation: a reply cut off at the completion budget is
+    :data:`STOP_REASON_MAX_TOKENS` on every provider. ``None`` means the
+    client reported nothing, which is not evidence either way, so a reader
+    must never infer a cut-off from ``None`` or from the reply's length.
+    """
 
     content: str
     model: str | None = None
     usage: TokenUsage | None = None
+    stop_reason: str | None = None
+
+
+def stopped_at_max_tokens(response: object) -> bool:
+    """Whether ``response`` says the provider cut it off at ``max_tokens``.
+
+    Read with ``getattr`` so a test double or wrapper that returns some other
+    object answers ``False`` rather than raising. Only the explicit stop
+    reason decides; the reply's length never does.
+    """
+    return getattr(response, "stop_reason", None) == STOP_REASON_MAX_TOKENS
 
 
 class EmbeddingResponse(TrellisModel):
