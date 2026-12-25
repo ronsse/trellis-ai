@@ -238,3 +238,99 @@ class TestGovernedWritePath:
         doc_node = graph.get_node("mem-1")
         assert doc_node is not None
         assert doc_node["node_type"] == "CreativeWork"
+
+
+class TestEventLogWiring:
+    """#1424: the factory hands its event log to the LLM stage."""
+
+    def test_event_log_reaches_the_llm_stage(self) -> None:
+        from unittest.mock import MagicMock
+
+        event_log = MagicMock()
+        ext = build_save_memory_extractor(
+            alias_resolver=_resolver({}),
+            llm_client=_FakeLLMClient(),
+            event_log=event_log,
+        )
+        assert isinstance(ext._llm, LLMExtractor)
+        assert ext._llm._event_log is event_log
+
+    def test_a_raising_emit_keeps_the_typed_failure(self) -> None:
+        """A broken event log must not replace the extractor's own failure.
+
+        The hook catches whatever escapes, so the save survives either way;
+        what the helper's wrap protects is the ``ExtractionFailureError`` the
+        extractor's callers (the eval harness among them) classify by kind.
+        """
+        import asyncio
+        from unittest.mock import MagicMock
+
+        import pytest
+
+        from trellis.extract.telemetry import ExtractionFailureError
+
+        event_log = MagicMock()
+        event_log.emit.side_effect = RuntimeError("event log down")
+        ext = build_save_memory_extractor(
+            alias_resolver=_resolver({}),
+            llm_client=_FakeLLMClient(response_text='{"entities": [{"na'),
+            event_log=event_log,
+        )
+        with pytest.raises(ExtractionFailureError) as info:
+            asyncio.run(
+                ext.extract(
+                    {"doc_id": "doc-x", "text": "a note"},
+                    source_hint="save_memory",
+                    context=ExtractionContext(allow_llm_fallback=True),
+                )
+            )
+        assert info.value.failure_kind == "parse_error"
+        assert event_log.emit.called
+
+
+class TestValidationFailureNamesTheDocument:
+    """#1424: the validation-error site stamps ``document_id`` as well."""
+
+    def test_validation_error_carries_document_id(self, tmp_path: Path) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        import pytest
+        from pydantic import ValidationError
+
+        from trellis.extract.telemetry import (
+            ExtractionFailureError,
+            reset_extraction_failure_state,
+        )
+        from trellis.stores.base.event_log import EventType
+        from trellis.stores.sqlite.event_log import SQLiteEventLog
+
+        reset_extraction_failure_state()
+        log = SQLiteEventLog(tmp_path / "events.db")
+        ext = build_save_memory_extractor(
+            alias_resolver=_resolver({}),
+            llm_client=_FakeLLMClient(response_text='{"entities": [], "edges": []}'),
+            event_log=log,
+        )
+        invalid = ValidationError.from_exception_data(
+            "EntityDraft",
+            [{"type": "string_type", "loc": ("name",), "input": 42}],
+        )
+        with (
+            patch("trellis.extract.llm._to_drafts", side_effect=invalid),
+            pytest.raises(ExtractionFailureError) as info,
+        ):
+            asyncio.run(
+                ext.extract(
+                    {"doc_id": "doc-v", "text": "a note"},
+                    source_hint="save_memory",
+                    context=ExtractionContext(allow_llm_fallback=True),
+                )
+            )
+        reset_extraction_failure_state()
+
+        assert info.value.failure_kind == "validation_error"
+        (event,) = log.get_events(event_type=EventType.EXTRACTION_FAILED)
+        assert event.payload["failure_kind"] == "validation_error"
+        assert event.payload["document_id"] == "doc-v"
+        log.close()

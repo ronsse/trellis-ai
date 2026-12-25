@@ -42,6 +42,7 @@ class ExtractionFailedPayload(TypedDict):
         "tier_fallback",          # deterministic returned empty; dispatcher chose to escalate
         "model_error",            # LLM provider error (timeout, 5xx)
         "budget_exhausted",       # LLM budget cap hit; same shape as model_error for analytics
+        "entities_not_written",   # drafts reached the governed write and no command reported success, or it raised (#1424); usually, not always, nothing landed
     ]
     source_hint: str | None       # e.g., "dbt:manifest.json", "openlineage:RunEvent"
     prompt_hash: str | None       # SHA-256 of the LLM prompt template + injected vars; for LLM failures
@@ -51,6 +52,7 @@ class ExtractionFailedPayload(TypedDict):
     error_excerpt: str            # first 200 chars of str(exc), redacted of any property values
     occurred_at: datetime
     correlation_id: str | None    # trace_id or run_id if available
+    document_id: str | None       # stored document whose extraction failed, when the input named one (#1424)
 ```
 
 **Privacy:** the payload deliberately stores hashes, not raw content. `error_excerpt` is bounded and redacted; full stack traces stay in structlog. Operators wanting full traces consult logs; the EventLog stays compact and shareable.

@@ -78,6 +78,14 @@ logger = structlog.get_logger(__name__)
 #: pipeline-only failures can filter on
 #: ``payload.failure_kind != "batch_collector_error"``.
 #:
+#: ``entities_not_written`` is emitted after extraction succeeded, by
+#: :func:`trellis.extract.memory_ingest_hook.run_memory_extraction`, when
+#: drafts that survived the draft policy reached the governed write and no
+#: command in it reported success, or the write raised (#1424). It means "no
+#: command reported success", which is usually but not always "nothing is in
+#: the graph": the executor reports FAILED when a handler's own event emit
+#: raises after its node already landed.
+#:
 #: ``max_tokens_reached`` is a reply that could not be parsed **and** whose
 #: client reported it was cut off at the request's ``max_tokens``
 #: (:func:`trellis.llm.types.stopped_at_max_tokens`). It is the
@@ -95,6 +103,7 @@ ExtractionFailureKind = Literal[
     "model_error",
     "model_identity_missing",
     "judged_op_correlation_failed",
+    "entities_not_written",
     "budget_exhausted",
     "batch_collector_error",
 ]
@@ -129,6 +138,7 @@ class ExtractionFailureError(RuntimeError):
 _SAMPLE_CAP_ENV = "EXTRACTION_FAILURE_SAMPLE_CAP"
 _SAMPLE_BYPASS_ENV = "EXTRACTION_FAILURE_NO_SAMPLE"
 _SAMPLE_LRU_MAX = 4096  # cap the in-process cache to keep RSS bounded
+_DEFAULT_SAMPLE_CAP = 10
 
 
 def _load_sample_cap() -> int:
@@ -140,7 +150,7 @@ def _load_sample_cap() -> int:
     """
     raw = os.environ.get(_SAMPLE_CAP_ENV)
     if raw is None or raw == "":
-        return 10
+        return _DEFAULT_SAMPLE_CAP
     try:
         value = int(raw)
     except ValueError as exc:
@@ -293,6 +303,7 @@ def emit_extraction_failure(
     error_class: str,
     error_excerpt: str,
     correlation_id: str | None = None,
+    document_id: str | None = None,
 ) -> None:
     """Emit an ``EXTRACTION_FAILED`` event with redaction + sampling.
 
@@ -303,6 +314,10 @@ def emit_extraction_failure(
     in a cluster emit in full, subsequent observations record only an
     aggregate count delta. Set ``EXTRACTION_FAILURE_NO_SAMPLE=1`` in tests
     that need deterministic per-call assertions.
+
+    ``document_id`` names the stored document whose extraction failed, when
+    the input carried one (#1424): an id, never content, so a reader can find
+    the memory that lost its entities without the event holding its text.
 
     See ``docs/design/adr-extraction-failure-telemetry.md`` §2 for the
     payload schema; this helper is the only place that constructs it.
@@ -323,7 +338,19 @@ def emit_extraction_failure(
         capped_count = 0
         cluster_key = (extractor_id, prompt_hash, failure_kind)
     else:
-        cap = _load_sample_cap()
+        try:
+            cap = _load_sample_cap()
+        # GRACEFUL-DEGRADATION (#1424): a mistyped sampling knob must cost
+        # neither the row nor the caller. Before, it raised out of every
+        # extractor's failure path; now the default cap applies and the
+        # error is logged where the default CLI level prints it.
+        except Exception:
+            logger.exception(
+                "extraction_failure_sample_cap_unreadable",
+                env_var=_SAMPLE_CAP_ENV,
+                default_cap=_DEFAULT_SAMPLE_CAP,
+            )
+            cap = _DEFAULT_SAMPLE_CAP
         cluster_key = (extractor_id, prompt_hash, failure_kind)
         emit_full, count, capped_count = _SAMPLER.observe(cluster_key, cap)
 
@@ -338,6 +365,7 @@ def emit_extraction_failure(
         "error_class": error_class,
         "error_excerpt": excerpt,
         "correlation_id": correlation_id,
+        "document_id": document_id,
         "cluster_count": count,
         "sampled": not emit_full,
     }
@@ -358,6 +386,11 @@ def emit_extraction_failure(
             source="extraction_failure_helper",
             payload=payload,
         )
+        # Inside the wrap (#1424): an event log whose ``emit`` answers
+        # something without an ``event_id`` would otherwise raise out of an
+        # extractor that has already built the entities it goes on to write.
+        if emit_full:
+            _SAMPLER.set_last_event_id(cluster_key, event.event_id)
     # GRACEFUL-DEGRADATION: a broken event log must not break the
     # extractor's emit-then-raise contract. The caller will still raise;
     # the log already captured the failure at WARN.
@@ -367,10 +400,6 @@ def emit_extraction_failure(
             extractor_id=extractor_id,
             failure_kind=failure_kind,
         )
-        return
-
-    if emit_full:
-        _SAMPLER.set_last_event_id(cluster_key, event.event_id)
 
 
 #: How a malformed response was rescued. ``brace_regex`` is the enrichment
