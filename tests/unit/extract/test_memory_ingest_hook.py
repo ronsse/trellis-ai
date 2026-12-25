@@ -959,3 +959,129 @@ class TestNothingWrittenIsRecorded:
         monkeypatch.setattr(
             mutate, "build_curate_executor", lambda *a, **k: _RaisingExecutor()
         )
+
+
+def _successes(registry: StoreRegistry) -> list[Any]:
+    return registry.operational.event_log.get_events(
+        event_type=EventType.EXTRACTION_SUCCEEDED
+    )
+
+
+class TestSuccessIsRecorded:
+    """#1446: one ``extraction.succeeded`` row per pass that wrote something.
+
+    It is the only row that clears a document's loss in ``analyze health``, so
+    it must name the document, appear when any command succeeded, and never
+    appear on a pass that left nothing.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _unsampled(self, monkeypatch):
+        from trellis.extract.telemetry import reset_extraction_failure_state
+
+        monkeypatch.setenv("EXTRACTION_FAILURE_NO_SAMPLE", "1")
+        reset_extraction_failure_state()
+        yield
+        reset_extraction_failure_state()
+
+    def test_a_successful_write_emits_one_row_with_the_documented_payload(
+        self, registry
+    ) -> None:
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-ok", "text", requested_by="mcp:save_memory"
+        ) == (1, 0)
+
+        (event,) = _successes(registry)
+        assert event.entity_id == "doc-ok"
+        assert event.payload == {
+            "document_id": "doc-ok",
+            "source_hint": "save_memory",
+            "requested_by": "mcp:save_memory",
+            "commands_succeeded": 1,
+            "commands_refused": 0,
+        }
+
+    def test_a_partial_write_counts_succeeded_and_refused(
+        self, registry, monkeypatch
+    ) -> None:
+        _break_second_graph_write(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-part", "text", requested_by="test"
+        )
+
+        (event,) = _successes(registry)
+        assert event.payload["commands_succeeded"] == 1
+        assert event.payload["commands_refused"] == 1
+
+    @pytest.mark.parametrize("branch", ["nothing_written", "write_raised"])
+    def test_a_pass_that_wrote_nothing_emits_no_success(
+        self, registry, monkeypatch, branch: str
+    ) -> None:
+        TestNothingWrittenIsRecorded._fail_the_write(registry, monkeypatch, branch)
+
+        run_memory_extraction(
+            registry,
+            TestNothingWrittenIsRecorded._one_draft(),
+            "doc-nw",
+            "text",
+            requested_by="test",
+        )
+
+        assert _successes(registry) == []
+        assert [e.payload["failure_kind"] for e in _failures(registry)] == [
+            "entities_not_written"
+        ]
+
+    def test_a_policy_refused_batch_emits_no_success(self, registry) -> None:
+        _deny_entity_creates(registry)
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-pol", "text", requested_by="test"
+        )
+
+        assert _successes(registry) == []
+
+    def test_no_drafts_emit_no_success(self, registry) -> None:
+        run_memory_extraction(
+            registry,
+            _FakeExtractor(_result_with([])),
+            "doc-empty",
+            "text",
+            requested_by="test",
+        )
+        assert _successes(registry) == []
+
+    def test_a_raising_emit_never_fails_the_save(self, registry, monkeypatch) -> None:
+        log = registry.operational.event_log
+        real_emit = log.emit
+
+        def _emit(event_type: Any, *args: Any, **kwargs: Any) -> Any:
+            if event_type is EventType.EXTRACTION_SUCCEEDED:
+                msg = "event log down"
+                raise OSError(msg)
+            return real_emit(event_type, *args, **kwargs)
+
+        monkeypatch.setattr(log, "emit", _emit)
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-ok", "text", requested_by="test"
+        ) == (1, 0)

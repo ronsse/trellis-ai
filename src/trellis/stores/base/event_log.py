@@ -528,6 +528,30 @@ class EventType(StrEnum):
     #: ``source_hint="save_memory"`` rows. ``error_excerpt`` is bounded at
     #: 200 chars and redacted of common PII patterns (email, UUID, SSN).
     EXTRACTION_FAILED = "extraction.failed"
+    #: Emitted by
+    #: :func:`~trellis.extract.memory_ingest_hook.run_memory_extraction` once
+    #: per pass whose governed batch had at least one command succeed: the
+    #: mirror image of the ``entities_not_written`` failure row. It is the only
+    #: evidence that one document's own extraction did its job, so it is what
+    #: clears that document's loss in
+    #: :mod:`trellis.ops.memory_extraction_health`; an ``ENTITY_CREATED`` row
+    #: linked to the document cannot, because any writer can link an entity to
+    #: any document. A pass that only upserts an entity that already existed
+    #: counts. A pass with no drafts, or none the draft policy kept, emits
+    #: neither row.
+    #:
+    #: Its own type, not a ``failure_kind``, for the reason
+    #: :attr:`EXTRACTION_PARSE_SALVAGED` gives: failure analyzers group
+    #: :attr:`EXTRACTION_FAILED` by kind. Not :attr:`EXTRACTION_DISPATCHED`
+    #: either: that is the dispatcher's row, and the fallback and validation
+    #: analyzers use it as their denominator. Unsampled, and fail-soft: a broken
+    #: event log must not fail the save. One row per successful memory
+    #: extraction on every save path and on ``trellis admin
+    #: reextract-memories``. Payload schema (all keys always present):
+    #: ``{document_id, source_hint, requested_by, commands_succeeded,
+    #: commands_refused}``; ``entity_id`` is the document id. Counts and labels
+    #: only, never memory text or a draft name.
+    EXTRACTION_SUCCEEDED = "extraction.succeeded"
     #: Emitted by :func:`~trellis.extract.telemetry.emit_parse_salvaged`
     #: when an LLM response that was *not* the requested JSON object was
     #: rescued by a salvage heuristic and parsed anyway (#514). Two sites

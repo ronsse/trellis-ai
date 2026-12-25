@@ -64,6 +64,9 @@ __all__ = [
 # LLM budget per document — one call, short residue prompt. Matches the
 # save_memory path so cost per extracted document is identical.
 _MAX_LLM_CALLS = 1
+
+#: ``source`` column of the ``EXTRACTION_SUCCEEDED`` row.
+_EXTRACTION_SOURCE = "memory_extraction"
 _MAX_EXTRACT_TOKENS = MEMORY_EXTRACT_MAX_TOKENS
 
 
@@ -157,7 +160,10 @@ def run_memory_extraction(
     ``doc_id`` (#1424): the memory is stored with nothing extracted from it,
     and no other row says so. A pass with no drafts, or whose every draft the
     policy dropped, writes nothing to the graph by design and emits nothing;
-    an extractor that raised has already written its own row.
+    an extractor that raised has already written its own row. When at least
+    one command succeeds the pass writes one ``extraction.succeeded`` row
+    naming ``doc_id`` instead, the only evidence that clears the document's
+    loss in ``analyze health``.
     """
     if extractor is None:
         return (0, 0)
@@ -224,7 +230,52 @@ def run_memory_extraction(
         # telemetry cannot alter the extraction result reported to the caller.
         logger.exception("judged_op_emission_failed", doc_id=doc_id)
     _emit_if_nothing_written(registry, doc_id=doc_id, drafted=drafted, results=results)
+    _emit_if_written(
+        registry, doc_id=doc_id, requested_by=requested_by, results=results
+    )
     return _count_created(results)
+
+
+def _emit_if_written(
+    registry: StoreRegistry,
+    *,
+    doc_id: str,
+    requested_by: str,
+    results: list[Any],
+) -> None:
+    """Write one ``EXTRACTION_SUCCEEDED`` row when a command of the batch succeeded.
+
+    The mirror image of :func:`_emit_if_nothing_written`, and the only record
+    that this document's own extraction did its job: ``analyze health``
+    clears a document's loss only on this row (#1446). A batch whose only
+    success upserts an entity that already existed counts. Counts and labels
+    only, no draft name or memory text. Advisory, so wrapped whole, imports
+    included: a broken event log must not fail the save it describes.
+    """
+    try:
+        from trellis.mutate.commands import CommandStatus  # noqa: PLC0415
+        from trellis.stores.base.event_log import EventType  # noqa: PLC0415
+
+        succeeded = sum(1 for r in results if r.status is CommandStatus.SUCCESS)
+        if not succeeded:
+            return
+        registry.operational.event_log.emit(
+            EventType.EXTRACTION_SUCCEEDED,
+            source=_EXTRACTION_SOURCE,
+            entity_id=doc_id,
+            entity_type="document",
+            payload={
+                "document_id": doc_id,
+                "source_hint": "save_memory",
+                "requested_by": requested_by,
+                "commands_succeeded": succeeded,
+                "commands_refused": len(results) - succeeded,
+            },
+        )
+    except Exception:
+        # GRACEFUL-DEGRADATION: telemetry about a landed write must not fail
+        # the save it describes.
+        logger.exception("extraction_succeeded_emit_failed", doc_id=doc_id)
 
 
 def _emit_if_nothing_written(
