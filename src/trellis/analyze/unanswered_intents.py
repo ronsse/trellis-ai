@@ -45,6 +45,17 @@ same union counts ``limits.answered_without_helpful``: answered packs where
 no served item is named helpful, which includes every answered pack graded
 only through the governed family.
 
+**Ignored, report-only.** A third independent split of the served unanswered
+packs, beside the unhelpful one: ``unanswered_named_ignored`` when some row
+naming the pack put a served item in ``ignored_item_ids``,
+``unanswered_not_named_ignored`` otherwise. The ignored ids are unioned over
+every row exactly as the helpful and unhelpful ids are, and the split is
+independent of both, as theirs are of each other: a pack can be in helpful
+cited, named unhelpful and named ignored at once. A row without the key reads
+as no ignored ids; ``limits.feedback_with_ignored_field`` counts the rows that
+carry it at all. Nothing that acts on feedback reads these fields
+(``tests/unit/analyze/test_yield_reports_ignored.py``).
+
 **Contradicting rows.** ``limits.decided_success_contradicts_rating`` counts
 deciding rows carrying both fields where ``success`` is not what ``rating``
 gives at the threshold. :meth:`~trellis.feedback.models.PackFeedback.from_agent_signal`
@@ -222,6 +233,10 @@ class IntentGroup(TrellisModel):
     unanswered_none_helpful: int = 0
     unanswered_named_unhelpful: int = 0
     unanswered_not_named_unhelpful: int = 0
+    #: A third independent split of the served unanswered packs: whether a
+    #: grader named a served item ignored. Report-only.
+    unanswered_named_ignored: int = 0
+    unanswered_not_named_ignored: int = 0
     mean_rating: float | None = None
     rated_packs: int = 0
     first_seen: str | None = None
@@ -254,6 +269,7 @@ class UnansweredTotals(TrellisModel):
     unanswered_helpful_cited_single: int = 0
     unanswered_none_helpful: int = 0
     unanswered_empty: int = 0
+    unanswered_named_ignored: int = 0
 
 
 class UnansweredLimits(TrellisModel):
@@ -275,6 +291,9 @@ class UnansweredLimits(TrellisModel):
     groups_hidden_below_min: int = 0
     groups_beyond_top: int = 0
     statements: list[str] = Field(default_factory=lambda: list(_LIMIT_STATEMENTS))
+    #: Feedback rows whose payload carries an ``ignored_item_ids`` list at
+    #: all; zero means "not recorded", not "none ignored".
+    feedback_with_ignored_field: int = 0
 
 
 class UnansweredIntentsReport(TrellisModel):
@@ -368,6 +387,7 @@ class _Pack:
     verdicts: list[Verdict] = field(default_factory=list)
     unhelpful: set[str] = field(default_factory=set)
     helpful: set[str] = field(default_factory=set)
+    ignored: set[str] = field(default_factory=set)
     #: Scan indices of verdict rows whose ``success`` contradicts ``rating``.
     contradicting: set[int] = field(default_factory=set)
 
@@ -459,6 +479,7 @@ def summarize_unanswered_intents(
         totals.unanswered_helpful_cited_single += group.unanswered_helpful_cited_single
         totals.unanswered_none_helpful += group.unanswered_none_helpful
         totals.unanswered_empty += group.unanswered_empty
+        totals.unanswered_named_ignored += group.unanswered_named_ignored
 
     groups.sort(key=lambda g: g.key)
     groups.sort(key=lambda g: g.last_seen or "", reverse=True)
@@ -544,6 +565,8 @@ def _attach_feedback(
     for index, (event, row) in enumerate(
         zip(events, iter_feedback_rows(events), strict=True)
     ):
+        if row.ignored_item_ids is not None:
+            limits.feedback_with_ignored_field += 1
         pack_id = feedback_pack_id(row, packs)
         if pack_id is None:
             limits.feedback_without_pack += 1
@@ -554,6 +577,7 @@ def _attach_feedback(
             continue
         pack.unhelpful.update(row.unhelpful_item_ids)
         pack.helpful.update(row.helpful_item_ids)
+        pack.ignored.update(row.ignored_item_ids or ())
         verdict = row_verdict(row)
         if verdict is None:
             limits.feedback_without_verdict += 1
@@ -652,6 +676,10 @@ def _split_unanswered(group: IntentGroup, pack: _Pack, *, served_helpful: int) -
         group.unanswered_named_unhelpful += 1
     else:
         group.unanswered_not_named_unhelpful += 1
+    if pack.served & pack.ignored:
+        group.unanswered_named_ignored += 1
+    else:
+        group.unanswered_not_named_ignored += 1
 
 
 def _contradicts(row: FeedbackRow) -> bool:
