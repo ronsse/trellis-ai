@@ -194,6 +194,25 @@ class TestSecondRequestRule:
         assert _forms(second) == {"charlie": "body", "delta": "pointer"}
         assert [i.rank for i in second.items] == [1, 2]
 
+    def test_trace_after_a_withheld_pointer_restates_the_running_total(
+        self, log: SQLiteEventLog
+    ) -> None:
+        """A short tail item stays a body; its running total drops the gap."""
+        strategy = _Switchable([_doc("alpha", 0.9), _doc("bravo", 0.8)])
+        builder = _builder(log, strategy)
+        _build(builder, session_id="s1")
+
+        strategy.items = [
+            _doc("charlie", 0.95),
+            _doc("bravo", 0.8),
+            _doc("echo", 0.7, body="Echo: short."),
+        ]
+        second = _build(builder, session_id="s1")
+        assert _forms(second) == {"charlie": "body", "echo": "body"}
+        trace = _events(log)[-1].payload["budget_trace"]
+        assert [s["item_id"] for s in trace] == ["charlie", "echo"]
+        assert trace[1]["running_total"] == sum(s["item_tokens"] for s in trace)
+
     def test_pointer_then_body_is_served_once_then_suppressed(
         self, log: SQLiteEventLog
     ) -> None:
