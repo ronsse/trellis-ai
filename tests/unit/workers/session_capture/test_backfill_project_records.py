@@ -8,6 +8,8 @@ rows the sweep actually stores. Transcripts and names are synthetic.
 from __future__ import annotations
 
 import hashlib
+import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -1107,3 +1109,170 @@ class TestStaleKept:
         assert report.outcomes[WRITTEN] == 1
         record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
         assert record["project_from"] == PROJECT_FROM_CWD
+
+
+# ---------------------------------------------------------------------------
+# A whole-store row diff: only domain_resolution moves, on both stores
+# ---------------------------------------------------------------------------
+
+
+def _rows(db: Path, table: str, key: str) -> dict[str, dict[str, Any]]:
+    con = sqlite3.connect(db)
+    try:
+        con.row_factory = sqlite3.Row
+        query = f"select * from {table}"  # noqa: S608 - a fixed table name
+        return {row[key]: dict(row) for row in con.execute(query)}
+    finally:
+        con.close()
+
+
+def _row_changes(
+    before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
+) -> dict[str, tuple[list[str], list[str]]]:
+    """Per changed row: ``(changed columns, changed metadata keys)``."""
+    assert set(before) == set(after)
+    changes = {}
+    for row_id, old in before.items():
+        new = after[row_id]
+        if old == new:
+            continue
+        columns = sorted(c for c in old if old[c] != new[c])
+        keys = _changed_keys(
+            json.loads(old["metadata_json"]), json.loads(new["metadata_json"])
+        )
+        changes[row_id] = (columns, keys)
+    return changes
+
+
+class TestWholeStoreRowDiff:
+    def test_apply_moves_only_domain_resolution_on_either_store(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = str(_launch(tmp_path))
+        ds = registry.knowledge.document_store
+        vs = registry.knowledge.vector_store
+        names = [
+            "plain_embedded",
+            "plain_unembedded",
+            "superseded",
+            "successor",
+            "noise",
+            "archived_doc_only",
+            "shadow_tagged",
+            "labelled",
+            "tombstone",
+        ]
+        ids = {
+            name: _capture_without_record(
+                registry,
+                tmp_path,
+                monkeypatch,
+                launch,
+                memory_tag=f"rd{n}",
+                session=f"sess-fake-rd{n}",
+            )
+            for n, name in enumerate(names)
+        }
+        extras: dict[str, dict[str, Any]] = {
+            "superseded": {
+                "lifecycle": {"state": "superseded", "superseded_by": ids["successor"]}
+            },
+            "successor": {"updates_doc_id": ids["superseded"]},
+            "noise": {
+                "content_tags": {"signal_quality": "noise", "domain": "widget-app"},
+                "auto_importance": 0.1,
+            },
+            "shadow_tagged": {
+                "content_tags_shadow": {"domain": "gadget-app"},
+                "data_classification": {
+                    "sensitivity": "internal",
+                    "classified_by": ["synthetic"],
+                },
+            },
+            "labelled": {"labels": ["synthetic-label"]},
+        }
+        for name, extra in extras.items():
+            doc = _doc(registry, ids[name])
+            put_document(
+                ds,
+                vs,
+                ids[name],
+                doc["content"],
+                {**doc["metadata"], **extra},
+                preserve_updated_at=True,
+            )
+        embedded = {
+            ids[name]
+            for name in (
+                "plain_embedded",
+                "superseded",
+                "noise",
+                "archived_doc_only",
+                "labelled",
+            )
+        }
+        for doc_id in embedded:
+            _embed(registry, doc_id)
+        # Archived on the document only, after the embed: a divergent row.
+        archived = _doc(registry, ids["archived_doc_only"])
+        ds.put(
+            ids["archived_doc_only"],
+            archived["content"],
+            {**archived["metadata"], "lifecycle": {"state": "archived"}},
+            preserve_updated_at=True,
+        )
+        tombstone_session = _doc(registry, ids["tombstone"])["metadata"]["session_id"]
+        ds.put(ids["tombstone"], "", {"session_id": tombstone_session, **_TOMBSTONE})
+        # A chunked capture, through the sweep's seam.
+        _transcript(_root(tmp_path), launch, session="sess-fake-rdchunk")
+        text = "\n\n".join(f"Paragraph {n}. " + "word " * 300 for n in range(8))
+        parent = capture.capture_doc_id(SOURCE, text)
+        sync_records(
+            registry,
+            [
+                SyncRecord(
+                    doc_id=parent,
+                    source_key="session/sess-fake-rdchunk#0",
+                    content=text,
+                    handler_metadata={"session_id": "sess-fake-rdchunk"},
+                )
+            ],
+            source_system=SOURCE,
+            id_prefix=PREFIX,
+            root_label="test",
+            requested_by="test",
+            detect_moves=False,
+        )
+        # Not a capture, though its session_id matches a transcript.
+        put_document(
+            ds,
+            vs,
+            "note:synthetic-other",
+            "An unrelated note.",
+            {"session_id": "sess-fake-rd0"},
+            preserve_updated_at=False,
+        )
+        _embed(registry, "note:synthetic-other")
+        stores = tmp_path / "stores"
+        docs_before = _rows(stores / "documents.db", "documents", "doc_id")
+        vectors_before = _rows(stores / "vectors.db", "vectors", "item_id")
+        assert len([d for d in docs_before if d.startswith(f"{parent}")]) > 2
+
+        report = _run(registry, tmp_path, apply=True)
+
+        docs_after = _rows(stores / "documents.db", "documents", "doc_id")
+        vectors_after = _rows(stores / "vectors.db", "vectors", "item_id")
+        written = {ids[n] for n in names if n != "tombstone"} | {parent}
+        one_key = (["metadata_json"], [DOMAIN_RESOLUTION_KEY])
+        assert _row_changes(docs_before, docs_after) == dict.fromkeys(written, one_key)
+        assert _row_changes(vectors_before, vectors_after) == dict.fromkeys(
+            embedded, one_key
+        )
+        assert report.outcomes[WRITTEN] == len(written)
+        assert report.outcomes[REDACTED] == 1
+        assert report.captures_scanned == len(written) + 1
+        assert report.vector_rows == {
+            "synced": len(embedded),
+            "absent": len(written) - len(embedded) - 1,
+            VECTOR_CHUNKED: 1,
+        }
