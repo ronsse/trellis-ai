@@ -29,6 +29,7 @@ its failure modes.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -231,24 +232,63 @@ def _emit_if_nothing_written(
     """Write ``entities_not_written`` when no command of the batch succeeded.
 
     A FAILED or REJECTED result is what the executor makes of a store error
-    or a refusal, so the batch returns normally with nothing written. Counts
-    only: the row carries no draft name and no memory text.
+    or a refusal, so the batch returns normally. "No command reported
+    success" is usually "nothing was written", but not always: the executor
+    also reports FAILED when a handler's own event emit raises after its node
+    landed. Counts and fixed reason codes only: the row carries no draft name
+    and no memory text. Advisory, so wrapped whole, imports included.
     """
-    from collections import Counter  # noqa: PLC0415
+    try:
+        from collections import Counter  # noqa: PLC0415
 
-    from trellis.mutate.commands import CommandStatus  # noqa: PLC0415
+        from trellis.mutate.commands import CommandStatus  # noqa: PLC0415
 
-    if drafted is None or any(r.status is CommandStatus.SUCCESS for r in results):
-        return
-    statuses = Counter(str(r.status) for r in results)
-    by_status = ", ".join(f"{name} {n}" for name, n in sorted(statuses.items()))
-    _emit_entities_not_written(
-        registry,
-        doc_id=doc_id,
-        drafted=drafted,
-        outcome=f"0 of {len(results)} command(s) succeeded ({by_status})",
-        error_class="EntitiesNotWritten",
-    )
+        if drafted is None or any(r.status is CommandStatus.SUCCESS for r in results):
+            return
+        statuses = Counter(str(r.status) for r in results)
+        by_status = ", ".join(f"{name} {n}" for name, n in sorted(statuses.items()))
+        outcome = f"0 of {len(results)} command(s) succeeded ({by_status})"
+        reasons = _rejection_reasons(results)
+        if reasons:
+            outcome = f"{outcome}; rejection_reason {reasons}"
+        _emit_entities_not_written(
+            registry,
+            doc_id=doc_id,
+            drafted=drafted,
+            outcome=outcome,
+            error_class="EntitiesNotWritten",
+        )
+    except Exception:
+        # GRACEFUL-DEGRADATION: telemetry about a lost write must not fail
+        # the save it describes.
+        logger.exception("entities_not_written_check_failed", doc_id=doc_id)
+
+
+#: A ``rejection_reason`` is printed only in this shape. The executor's
+#: reasons are fixed codes (``policy_violation``, ``validate``,
+#: ``immutable_core``, ``handler_validate``, a store refusal's lowered
+#: ``code``), but a code comes from an exception attribute, so anything not
+#: shaped like one is counted rather than printed.
+_REASON_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _rejection_reasons(results: list[Any]) -> str:
+    """Distinct ``metadata["rejection_reason"]`` codes, sorted, or ``""``."""
+    codes: set[str] = set()
+    other = 0
+    for r in results:
+        metadata = getattr(r, "metadata", None) or {}
+        reason = metadata.get("rejection_reason")
+        if reason is None:
+            continue
+        if isinstance(reason, str) and _REASON_CODE_RE.fullmatch(reason):
+            codes.add(reason)
+        else:
+            other += 1
+    parts = sorted(codes)
+    if other:
+        parts.append(f"(other) {other}")
+    return ", ".join(parts)
 
 
 def _emit_entities_not_written(

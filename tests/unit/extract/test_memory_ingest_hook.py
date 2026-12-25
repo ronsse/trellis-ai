@@ -579,6 +579,42 @@ def _break_graph_writes(registry: StoreRegistry, monkeypatch) -> None:
         monkeypatch.setattr(graph, name, _boom)
 
 
+def _break_second_graph_write(registry: StoreRegistry, monkeypatch) -> None:
+    """The first node write lands; the second raises a store error."""
+    from trellis.errors import StoreError
+
+    graph = registry.knowledge.graph_store
+    calls: list[str] = []
+    for name in ("upsert_node", "upsert_nodes_bulk", "create_node_if_absent"):
+        real = getattr(graph, name)
+
+        def _second_fails(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            calls.append("write")
+            if len(calls) == 2:
+                msg = "graph unavailable"
+                raise StoreError(msg)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(graph, name, _second_fails)
+
+
+def _deny_entity_creates(registry: StoreRegistry) -> None:
+    """Install one enforced policy refusing every ``entity.create``."""
+    from trellis.mutate.policy_source import POLICY_FILENAME
+    from trellis.schemas.enums import Enforcement, PolicyType
+    from trellis.schemas.policy import Policy, PolicyRule, PolicyScope
+
+    policy = Policy(
+        policy_type=PolicyType.MUTATION,
+        scope=PolicyScope(level="global"),
+        rules=[PolicyRule(operation="entity.create", action="deny")],
+        enforcement=Enforcement.ENFORCE,
+    )
+    (registry.stores_dir / POLICY_FILENAME).write_text(
+        json.dumps({"policies": [policy.model_dump(mode="json")]})
+    )
+
+
 def _failures(registry: StoreRegistry) -> list[Any]:
     return registry.operational.event_log.get_events(
         event_type=EventType.EXTRACTION_FAILED
@@ -778,3 +814,148 @@ class TestNothingWrittenIsRecorded:
         report = summarize_memory_extraction(registry.operational.event_log, days=7)
         assert report.failures_by_kind == {"model_identity_missing": 1}
         assert report.lost_extractions == 0
+
+    def test_a_partial_write_emits_nothing(self, registry, monkeypatch) -> None:
+        """One command reported success, so the pass is not a lost memory."""
+        _break_second_graph_write(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-part", "text", requested_by="test"
+        ) == (1, 0)
+        assert _failures(registry) == []
+
+    def test_a_batch_only_rejected_emits_the_row_with_its_reason(
+        self, registry
+    ) -> None:
+        _deny_entity_creates(registry)
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-pol", "text", requested_by="test"
+        ) == (0, 0)
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_not_written"
+        assert event.payload["error_excerpt"] == (
+            "1 entity and 0 edge draft(s) reached the write; "
+            "0 of 1 command(s) succeeded (rejected 1); "
+            "rejection_reason policy_violation"
+        )
+
+    def test_the_counts_are_taken_after_the_draft_policy(
+        self, registry, monkeypatch
+    ) -> None:
+        _break_graph_writes(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Person", name="You"),
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-post", "**You:** hi", requested_by="test"
+        )
+
+        (event,) = _failures(registry)
+        assert event.payload["error_excerpt"].startswith(
+            "1 entity and 0 edge draft(s) reached the write; 0 of 1 command(s)"
+        )
+
+    @pytest.mark.parametrize("branch", ["nothing_written", "write_raised"])
+    def test_an_unreadable_sample_cap_still_records_the_row(
+        self, registry, monkeypatch, branch: str
+    ) -> None:
+        monkeypatch.delenv("EXTRACTION_FAILURE_NO_SAMPLE")
+        monkeypatch.setenv("EXTRACTION_FAILURE_SAMPLE_CAP", "not-a-number")
+        self._fail_the_write(registry, monkeypatch, branch)
+
+        assert run_memory_extraction(
+            registry, self._one_draft(), "doc-cap", "text", requested_by="test"
+        ) == (0, 0)
+        assert [e.payload["failure_kind"] for e in _failures(registry)] == [
+            "entities_not_written"
+        ]
+
+    @pytest.mark.parametrize("branch", ["nothing_written", "write_raised"])
+    def test_a_raising_emit_never_raises_out(
+        self, registry, monkeypatch, branch: str
+    ) -> None:
+        from trellis.extract import telemetry
+
+        def _boom(**kwargs: Any) -> None:
+            msg = "telemetry broke"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(telemetry, "emit_extraction_failure", _boom)
+        self._fail_the_write(registry, monkeypatch, branch)
+
+        assert run_memory_extraction(
+            registry, self._one_draft(), "doc-boom", "text", requested_by="test"
+        ) == (0, 0)
+
+    def test_the_whole_check_is_wrapped_not_only_its_emit(
+        self, registry, monkeypatch
+    ) -> None:
+        """A fault before the emit (here the reason walk) stays inside."""
+        from trellis.extract import memory_ingest_hook
+
+        def _boom(results: Any) -> str:
+            msg = "walk broke"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(memory_ingest_hook, "_rejection_reasons", _boom)
+        self._fail_the_write(registry, monkeypatch, "nothing_written")
+
+        assert run_memory_extraction(
+            registry, self._one_draft(), "doc-walk", "text", requested_by="test"
+        ) == (0, 0)
+
+    def test_a_reason_not_shaped_like_a_code_is_counted_not_printed(self) -> None:
+        from types import SimpleNamespace
+
+        from trellis.extract.memory_ingest_hook import _rejection_reasons
+
+        results = [
+            SimpleNamespace(metadata={"rejection_reason": "validate"}),
+            SimpleNamespace(metadata={"rejection_reason": "validate"}),
+            SimpleNamespace(metadata={"rejection_reason": "Free text: name=Zed"}),
+            SimpleNamespace(metadata={"rejection_reason": 7}),
+            SimpleNamespace(metadata={}),
+        ]
+
+        assert _rejection_reasons(results) == "validate, (other) 2"
+
+    @staticmethod
+    def _one_draft() -> _FakeExtractor:
+        return _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+    @staticmethod
+    def _fail_the_write(registry, monkeypatch, branch: str) -> None:
+        if branch == "nothing_written":
+            _break_graph_writes(registry, monkeypatch)
+            return
+        from trellis import mutate
+
+        class _RaisingExecutor:
+            def execute_batch(self, batch: Any) -> Any:
+                msg = "executor broke"
+                raise RuntimeError(msg)
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _RaisingExecutor()
+        )

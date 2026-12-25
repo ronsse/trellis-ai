@@ -81,7 +81,10 @@ logger = structlog.get_logger(__name__)
 #: ``entities_not_written`` is emitted after extraction succeeded, by
 #: :func:`trellis.extract.memory_ingest_hook.run_memory_extraction`, when
 #: drafts that survived the draft policy reached the governed write and no
-#: command in it succeeded (#1424).
+#: command in it reported success, or the write raised (#1424). It means "no
+#: command reported success", which is usually but not always "nothing is in
+#: the graph": the executor reports FAILED when a handler's own event emit
+#: raises after its node already landed.
 ExtractionFailureKind = Literal[
     "parse_error",
     "validation_error",
@@ -126,6 +129,7 @@ class ExtractionFailureError(RuntimeError):
 _SAMPLE_CAP_ENV = "EXTRACTION_FAILURE_SAMPLE_CAP"
 _SAMPLE_BYPASS_ENV = "EXTRACTION_FAILURE_NO_SAMPLE"
 _SAMPLE_LRU_MAX = 4096  # cap the in-process cache to keep RSS bounded
+_DEFAULT_SAMPLE_CAP = 10
 
 
 def _load_sample_cap() -> int:
@@ -137,7 +141,7 @@ def _load_sample_cap() -> int:
     """
     raw = os.environ.get(_SAMPLE_CAP_ENV)
     if raw is None or raw == "":
-        return 10
+        return _DEFAULT_SAMPLE_CAP
     try:
         value = int(raw)
     except ValueError as exc:
@@ -325,7 +329,19 @@ def emit_extraction_failure(
         capped_count = 0
         cluster_key = (extractor_id, prompt_hash, failure_kind)
     else:
-        cap = _load_sample_cap()
+        try:
+            cap = _load_sample_cap()
+        # GRACEFUL-DEGRADATION (#1424): a mistyped sampling knob must cost
+        # neither the row nor the caller. Before, it raised out of every
+        # extractor's failure path; now the default cap applies and the
+        # error is logged where the default CLI level prints it.
+        except Exception:
+            logger.exception(
+                "extraction_failure_sample_cap_unreadable",
+                env_var=_SAMPLE_CAP_ENV,
+                default_cap=_DEFAULT_SAMPLE_CAP,
+            )
+            cap = _DEFAULT_SAMPLE_CAP
         cluster_key = (extractor_id, prompt_hash, failure_kind)
         emit_full, count, capped_count = _SAMPLER.observe(cluster_key, cap)
 

@@ -41,7 +41,7 @@ class ExtractionFailedPayload(TypedDict):
         "tier_fallback",          # deterministic returned empty; dispatcher chose to escalate
         "model_error",            # LLM provider error (timeout, 5xx)
         "budget_exhausted",       # LLM budget cap hit; same shape as model_error for analytics
-        "entities_not_written",   # drafts reached the governed write and no command succeeded (#1424)
+        "entities_not_written",   # drafts reached the governed write and no command reported success, or it raised (#1424); usually, not always, nothing landed
     ]
     source_hint: str | None       # e.g., "dbt:manifest.json", "openlineage:RunEvent"
     prompt_hash: str | None       # SHA-256 of the LLM prompt template + injected vars; for LLM failures

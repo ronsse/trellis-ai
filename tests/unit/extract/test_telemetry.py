@@ -494,6 +494,28 @@ class TestEmitExtractionFailure:
         finally:
             os.environ.pop("EXTRACTION_FAILURE_SAMPLE_CAP", None)
 
+    def test_an_unreadable_sample_cap_keeps_the_row(
+        self, event_log, monkeypatch
+    ) -> None:
+        """#1424: a mistyped cap no longer raises out of a failure path."""
+        from trellis.extract.telemetry import emit_extraction_failure
+
+        monkeypatch.delenv("EXTRACTION_FAILURE_NO_SAMPLE", raising=False)
+        monkeypatch.setenv("EXTRACTION_FAILURE_SAMPLE_CAP", "not-a-number")
+
+        emit_extraction_failure(
+            event_log=event_log,
+            extractor_id="LLMExtractor",
+            extractor_tier="llm",
+            failure_kind="parse_error",
+            error_class="JSONDecodeError",
+            error_excerpt="bad reply",
+        )
+
+        (event,) = event_log.get_events(event_type=EventType.EXTRACTION_FAILED)
+        assert event.payload["failure_kind"] == "parse_error"
+        assert event.payload["sampled"] is False
+
     @pytest.mark.parametrize("bypass_sampling", [True, False])
     def test_an_emit_returning_no_event_does_not_raise(
         self, monkeypatch, bypass_sampling: bool
