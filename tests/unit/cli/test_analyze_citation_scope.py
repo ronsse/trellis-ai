@@ -146,3 +146,30 @@ def test_exit_code_does_not_depend_on_format(temp_stores: StoreRegistry) -> None
         app, ["analyze", "context-effectiveness", "--format", "json"]
     )
     assert text.exit_code == as_json.exit_code == 0
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_curate_noise_stage_dry_run_matches_live_under_own_project(
+    temp_stores: StoreRegistry, dry_run: bool
+) -> None:
+    """The nightly stage reads item records on both arms, so its dry run
+    previews what its live run writes under ``own_project``."""
+    from trellis_cli.worker import _curate_stage_noise_tags  # noqa: PLC0415
+
+    _seed(temp_stores)
+    registry = StoreRegistry(stores_dir=temp_stores.stores_dir)
+    try:
+        counts = _curate_stage_noise_tags(
+            registry.operational.event_log,
+            registry.knowledge.document_store,
+            vector_store=None,
+            days=30,
+            dry_run=dry_run,
+            skip=False,
+            no_meta_trace=True,
+            skipped=[],
+            settings={"noise_demotion_citation_scope": "own_project"},
+        )
+    finally:
+        registry.close()
+    assert counts["noise_tagged"] == 2
