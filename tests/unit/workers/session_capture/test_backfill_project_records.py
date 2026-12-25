@@ -8,6 +8,7 @@ rows the sweep actually stores. Transcripts and names are synthetic.
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from trellis.ops.domain_resolution import (
     DOMAIN_RESOLUTION_KEY,
     clear_domain_vocabulary_cache,
 )
+from trellis.retrieve import strategies
 from trellis.retrieve.builder_factory import build_pack_builder
 from trellis.schemas.enums import TraceSource
 from trellis.schemas.trace import Trace, TraceContext
@@ -746,6 +748,13 @@ class TestVectorRowsAndChunks:
 
 INTENT = "frobnicator schema migration before the web tier boots"
 
+
+class _PinnedClock(datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:  # noqa: ARG003 - one fixed instant
+        return datetime(2027, 1, 1, tzinfo=UTC)
+
+
 _DISTINCT_MEMORIES = (
     (
         "The frobnicator schema migration must run before the web tier boots, or "
@@ -773,7 +782,8 @@ def _pack_view(registry: StoreRegistry) -> list[tuple[Any, ...]]:
             item.relevance_score,
             item.excerpt,
             item.strategy_source,
-            sorted(item.metadata.items(), key=lambda kv: kv[0]).__repr__(),
+            repr(sorted(item.metadata.items())),
+            repr(sorted(item.score_breakdown.items())),
         )
         for item in pack.items
     ]
@@ -799,6 +809,9 @@ class TestNothingServedChanges:
         for doc_id in doc_ids:
             _embed(registry, doc_id)
         registry._embedding_fn_cache = _fake_vector  # type: ignore[attr-defined]
+        # One pinned clock: recency decay reads "now", so two builds apart in
+        # time would differ in the last digits of every score.
+        monkeypatch.setattr(strategies, "datetime", _PinnedClock)
         before = _pack_view(registry)
         assert {row[0] for row in before} >= set(doc_ids)
         # Both document axes serve: the semantic one reads the vector rows
