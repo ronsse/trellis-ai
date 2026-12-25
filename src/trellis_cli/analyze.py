@@ -395,6 +395,29 @@ def _print_demotion_outcome(report: Any) -> None:
             console.print(f"    {reason}: {count}")
 
 
+def _print_citation_scope_comparison(screen: Any) -> None:
+    """Both citation scopes side by side: ids and counts, never content."""
+    cmp = screen.scope_comparison
+    console.print(
+        f"  Citation scope: {escape(screen.citation_scope)}"
+        f" — demoted under all: {len(cmp.demoted_under_all)},"
+        f" under own_project: {len(cmp.demoted_under_own_project)}"
+    )
+    console.print(
+        f"  Unhelpful citations: {cmp.unhelpful_citations}"
+        f" (same project {cmp.unhelpful_same_project},"
+        f" foreign project {cmp.unhelpful_foreign_project},"
+        f" unknown side {cmp.unhelpful_unknown_side})"
+    )
+    for label, ids in (
+        ("Demoted only under all", cmp.demoted_only_under_all),
+        ("Demoted only under own_project", cmp.demoted_only_under_own_project),
+    ):
+        console.print(f"  {label}: {len(ids)}")
+        for item_id in ids:
+            console.print(f"    - {escape(item_id)}")
+
+
 @analyze_app.command("context-effectiveness")
 def context_effectiveness(
     days: int = typer.Option(30, help="Days of history to analyze"),
@@ -406,8 +429,14 @@ def context_effectiveness(
         help="Skip recording this run as a meta-Activity (Item 6 Phase 2).",
     ),
 ) -> None:
-    """Analyze which context items correlate with task success."""
+    """Analyze which context items correlate with task success.
+
+    Read-only: the dry run of ``trellis analyze apply-noise-tags``. Its text
+    output prints both citation scopes side by side (see
+    ``noise_demotion_citation_scope``).
+    """
     event_log = get_event_log()
+    document_store = get_document_store()
     settings_values = load_settings_values(_get_registry().stores_dir)
     with wrap_cli_meta_analysis(
         agent_suffix="analyze",
@@ -419,6 +448,7 @@ def context_effectiveness(
             days=days,
             min_appearances=min_appearances,
             demotion_settings=settings_values,
+            document_store=document_store,
         )
         if _meta_record.enabled and report.total_packs > 0:
             _meta_record.produced_finding(
@@ -440,6 +470,7 @@ def context_effectiveness(
                 f" — would demote {len(screen.admitted)}"
                 f" (attributed packs: {screen.attributed_packs})"
             )
+            _print_citation_scope_comparison(screen)
 
         if report.item_scores:
             console.print()

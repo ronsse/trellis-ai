@@ -72,6 +72,7 @@ change what the path does.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -170,6 +171,51 @@ def resolve_demotion_thresholds(
     )
 
 
+#: Which unhelpful citations count as evidence (``noise_demotion_citation_scope``).
+#: ``all`` (the default) counts every one, exactly as before the knob existed.
+#: ``own_project`` discounts a citation only when **both** sides name a
+#: project and the two differ: the citing pack's
+#: ``domain_resolution.resolved`` and the item's own
+#: ``metadata["domain_resolution"].resolved``. A side that is unrecorded,
+#: ``none_*`` (``resolved`` is ``None``), or a pack that named no domain is
+#: *unknown*, and an unknown side counts exactly as under ``all``: history
+#: carries no records, so reading unknown as foreign would switch demotion
+#: off, and not knowing the project is no evidence of a wrong one. Helpful
+#: citations are never scoped. Env beats a stored setting beats ``all``; an
+#: unrecognised value degrades to ``all`` with a warning that names the
+#: variable or setting, never the value.
+CITATION_SCOPE_ENV = "TRELLIS_DEMOTION_CITATION_SCOPE"
+CITATION_SCOPE_SETTING = "noise_demotion_citation_scope"
+CITATION_SCOPE_ALL = "all"
+CITATION_SCOPE_OWN_PROJECT = "own_project"
+CITATION_SCOPES: tuple[str, ...] = (CITATION_SCOPE_ALL, CITATION_SCOPE_OWN_PROJECT)
+
+
+def resolve_citation_scope(settings: Mapping[str, Any] | None = None) -> str:
+    """Resolve the citation scope: env, then a stored setting, then ``all``."""
+    raw = os.environ.get(CITATION_SCOPE_ENV, "").strip().lower()
+    if raw:
+        if raw in CITATION_SCOPES:
+            return raw
+        logger.warning(
+            "demotion_gate.citation_scope_env_unrecognised",
+            var=CITATION_SCOPE_ENV,
+            effective=CITATION_SCOPE_ALL,
+        )
+        return CITATION_SCOPE_ALL
+    stored = (settings or {}).get(CITATION_SCOPE_SETTING)
+    value = stored.strip().lower() if isinstance(stored, str) else ""
+    if value in CITATION_SCOPES:
+        return value
+    if value or (stored is not None and not isinstance(stored, str)):
+        logger.warning(
+            "demotion_gate.citation_scope_settings_unrecognised",
+            setting=CITATION_SCOPE_SETTING,
+            effective=CITATION_SCOPE_ALL,
+        )
+    return CITATION_SCOPE_ALL
+
+
 #: Refusal slugs. Machine-readable, stable, and distinct per cause — a
 #: reader has to be able to tell "nobody graded this" from "graders
 #: disagreed" from "the corpus is too thin to ask".
@@ -190,6 +236,13 @@ class DemotionEvidence(TrellisModel):
     helpful_count: int = 0
     #: Times a feedback event named it in ``unhelpful_item_ids``.
     unhelpful_count: int = 0
+    #: Of ``unhelpful_count``: citations where the citing pack and the item
+    #: both name a project and the two differ. Discounted under
+    #: ``own_project``; reported, and changing nothing, under ``all``.
+    unhelpful_foreign_project: int = 0
+    #: Of ``unhelpful_count``: citations where either side names no project.
+    #: Counted under both scopes.
+    unhelpful_unknown_side: int = 0
 
     @classmethod
     def from_score_row(cls, row: Mapping[str, Any]) -> DemotionEvidence:
@@ -218,6 +271,35 @@ class DemotionDecision(TrellisModel):
     appearances: int = 0
     helpful_count: int = 0
     unhelpful_count: int = 0
+    #: Unhelpful citations the active scope counted as evidence. Equals
+    #: ``unhelpful_count`` under ``all``.
+    unhelpful_counted: int = 0
+    #: Unhelpful citations from a different project than the item's own
+    #: (both sides known). Discounted only under ``own_project``.
+    unhelpful_foreign_project: int = 0
+    #: Unhelpful citations with an unknown side; counted under both scopes.
+    unhelpful_unknown_side: int = 0
+
+
+class CitationScopeComparison(TrellisModel):
+    """Both citation scopes over one batch, side by side (ids and counts only).
+
+    Computed on every screen whatever scope is active, so the effect of
+    switching can be read before switching. ``demoted_only_under_own_project``
+    is empty by construction (discounting only lowers the counted figure and
+    helpful citations are never scoped); it is reported so a reader does not
+    have to take that on trust.
+    """
+
+    demoted_under_all: list[str] = Field(default_factory=list)
+    demoted_under_own_project: list[str] = Field(default_factory=list)
+    demoted_only_under_all: list[str] = Field(default_factory=list)
+    demoted_only_under_own_project: list[str] = Field(default_factory=list)
+    #: Unhelpful citations on the screened candidates, split by side.
+    unhelpful_citations: int = 0
+    unhelpful_same_project: int = 0
+    unhelpful_foreign_project: int = 0
+    unhelpful_unknown_side: int = 0
 
 
 class NoiseDemotionScreen(TrellisModel):
@@ -243,6 +325,12 @@ class NoiseDemotionScreen(TrellisModel):
     suppressed: bool = False
     #: :data:`REFUSED_THIN_CORPUS` when suppressed, else empty.
     suppressed_reason: str = ""
+    #: The citation scope the decisions above were taken under.
+    citation_scope: str = CITATION_SCOPE_ALL
+    #: Both scopes' outcomes over this batch; see :class:`CitationScopeComparison`.
+    scope_comparison: CitationScopeComparison = Field(
+        default_factory=CitationScopeComparison
+    )
 
     @property
     def refused_count(self) -> int:
@@ -250,7 +338,16 @@ class NoiseDemotionScreen(TrellisModel):
         return self.candidates_considered - len(self.admitted)
 
 
-def _counts(evidence: DemotionEvidence | None) -> dict[str, int]:
+def _counted_unhelpful(evidence: DemotionEvidence, citation_scope: str) -> int:
+    """Unhelpful citations the scope counts: all of them, or all but foreign."""
+    if citation_scope == CITATION_SCOPE_OWN_PROJECT:
+        return evidence.unhelpful_count - evidence.unhelpful_foreign_project
+    return evidence.unhelpful_count
+
+
+def _counts(
+    evidence: DemotionEvidence | None, citation_scope: str = CITATION_SCOPE_ALL
+) -> dict[str, int]:
     """Citation counts to stamp on a decision record.
 
     ``{}`` when there is no evidence, so the decision keeps its zero
@@ -269,6 +366,9 @@ def _counts(evidence: DemotionEvidence | None) -> dict[str, int]:
         "appearances": evidence.appearances,
         "helpful_count": evidence.helpful_count,
         "unhelpful_count": evidence.unhelpful_count,
+        "unhelpful_counted": _counted_unhelpful(evidence, citation_scope),
+        "unhelpful_foreign_project": evidence.unhelpful_foreign_project,
+        "unhelpful_unknown_side": evidence.unhelpful_unknown_side,
     }
 
 
@@ -277,6 +377,7 @@ def _judge(
     item_id: str,
     *,
     min_unhelpful_citations: int,
+    citation_scope: str = CITATION_SCOPE_ALL,
 ) -> DemotionDecision:
     """Decide one candidate. Pure; the only place the rule is written."""
     if evidence is None:
@@ -284,7 +385,7 @@ def _judge(
             item_id=item_id, admitted=False, reason=REFUSED_NO_EVIDENCE
         )
 
-    unhelpful = evidence.unhelpful_count
+    unhelpful = _counted_unhelpful(evidence, citation_scope)
     helpful = evidence.helpful_count
 
     def verdict(*, admitted: bool, reason: str) -> DemotionDecision:
@@ -292,7 +393,7 @@ def _judge(
             item_id=item_id,
             admitted=admitted,
             reason=reason,
-            **_counts(evidence),
+            **_counts(evidence, citation_scope),
         )
 
     if unhelpful <= 0:
@@ -317,6 +418,7 @@ def screen_noise_candidates(
     attributed_packs: int,
     min_unhelpful_citations: int = MIN_UNHELPFUL_CITATIONS,
     min_attributed_packs: int = MIN_ATTRIBUTED_PACKS,
+    citation_scope: str = CITATION_SCOPE_ALL,
 ) -> NoiseDemotionScreen:
     """Screen proposed noise candidates against citation evidence.
 
@@ -334,11 +436,18 @@ def screen_noise_candidates(
         min_unhelpful_citations: Override for
             :data:`MIN_UNHELPFUL_CITATIONS`.
         min_attributed_packs: Override for :data:`MIN_ATTRIBUTED_PACKS`.
+        citation_scope: :data:`CITATION_SCOPE_ALL` (default) or
+            :data:`CITATION_SCOPE_OWN_PROJECT`; callers resolve it with
+            :func:`resolve_citation_scope`. Any other value is refused
+            with ``ValueError`` (a resolver never produces one).
 
     Returns:
         A :class:`NoiseDemotionScreen`. ``admitted`` is the list a caller
         should write; ``decisions`` explains every candidate either way.
     """
+    if citation_scope not in CITATION_SCOPES:
+        msg = f"unknown citation_scope; expected one of {CITATION_SCOPES}"
+        raise ValueError(msg)
     ids = list(candidates)
 
     evidence_by_id: dict[str, DemotionEvidence] = {}
@@ -362,7 +471,7 @@ def screen_noise_candidates(
                 item_id=i,
                 admitted=False,
                 reason=REFUSED_THIN_CORPUS,
-                **_counts(evidence_by_id.get(i)),
+                **_counts(evidence_by_id.get(i), citation_scope),
             )
             for i in ids
         ]
@@ -376,6 +485,13 @@ def screen_noise_candidates(
             min_unhelpful_citations=min_unhelpful_citations,
             suppressed=True,
             suppressed_reason=REFUSED_THIN_CORPUS,
+            citation_scope=citation_scope,
+            scope_comparison=_compare_scopes(
+                ids,
+                evidence_by_id,
+                min_unhelpful_citations=min_unhelpful_citations,
+                suppressed=True,
+            ),
         )
         logger.info(
             "noise_demotion_suppressed",
@@ -391,6 +507,7 @@ def screen_noise_candidates(
             evidence_by_id.get(i),
             i,
             min_unhelpful_citations=min_unhelpful_citations,
+            citation_scope=citation_scope,
         )
         for i in ids
     ]
@@ -409,6 +526,13 @@ def screen_noise_candidates(
         attributed_packs=attributed_packs,
         min_attributed_packs=min_attributed_packs,
         min_unhelpful_citations=min_unhelpful_citations,
+        citation_scope=citation_scope,
+        scope_comparison=_compare_scopes(
+            ids,
+            evidence_by_id,
+            min_unhelpful_citations=min_unhelpful_citations,
+            suppressed=False,
+        ),
     )
     logger.info(
         "noise_demotion_screened",
@@ -419,3 +543,50 @@ def screen_noise_candidates(
         attributed_packs=attributed_packs,
     )
     return screen
+
+
+def _compare_scopes(
+    ids: list[str],
+    evidence_by_id: Mapping[str, DemotionEvidence],
+    *,
+    min_unhelpful_citations: int,
+    suppressed: bool,
+) -> CitationScopeComparison:
+    """Judge ``ids`` under both scopes; a suppressed batch demotes nothing."""
+    by_scope: dict[str, list[str]] = {}
+    for scope in CITATION_SCOPES:
+        by_scope[scope] = (
+            []
+            if suppressed
+            else [
+                i
+                for i in ids
+                if _judge(
+                    evidence_by_id.get(i),
+                    i,
+                    min_unhelpful_citations=min_unhelpful_citations,
+                    citation_scope=scope,
+                ).admitted
+            ]
+        )
+    under_all = by_scope[CITATION_SCOPE_ALL]
+    under_own = by_scope[CITATION_SCOPE_OWN_PROJECT]
+    own_set, all_set = set(under_own), set(under_all)
+    total = foreign = unknown = 0
+    for i in ids:
+        ev = evidence_by_id.get(i)
+        if ev is None:
+            continue
+        total += ev.unhelpful_count
+        foreign += ev.unhelpful_foreign_project
+        unknown += ev.unhelpful_unknown_side
+    return CitationScopeComparison(
+        demoted_under_all=under_all,
+        demoted_under_own_project=under_own,
+        demoted_only_under_all=[i for i in under_all if i not in own_set],
+        demoted_only_under_own_project=[i for i in under_own if i not in all_set],
+        unhelpful_citations=total,
+        unhelpful_same_project=total - foreign - unknown,
+        unhelpful_foreign_project=foreign,
+        unhelpful_unknown_side=unknown,
+    )

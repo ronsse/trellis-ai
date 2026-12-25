@@ -26,6 +26,7 @@ from pydantic import Field
 from trellis.classify.demotion_gate import (
     DemotionEvidence,
     NoiseDemotionScreen,
+    resolve_citation_scope,
     resolve_demotion_thresholds,
     screen_noise_candidates,
 )
@@ -34,6 +35,7 @@ from trellis.core.pack_holdout import drop_holdout
 from trellis.feedback.attribution import event_pack_id
 from trellis.feedback.models import SUCCESS_RATING_THRESHOLD
 from trellis.learning.pack_observations import join_pack_feedback
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.schemas.advisory import DriftPattern
 from trellis.schemas.parameters import ParameterScope
 from trellis.stores.advisory_store import AdvisoryStore
@@ -239,6 +241,103 @@ def _score_items(
     return item_scores, noise_candidates
 
 
+def _resolved_project(record: Any) -> str | None:
+    """``record["resolved"]`` when it is a non-empty name, else ``None``."""
+    if not isinstance(record, Mapping):
+        return None
+    resolved = record.get("resolved")
+    return resolved if isinstance(resolved, str) and resolved else None
+
+
+def _item_project(document_store: DocumentStore | None, item_id: str) -> str | None:
+    """The project an item's own ``domain_resolution`` record names, if any.
+
+    Reads the item's own document row only: a chunk id is not resolved to
+    its parent (the gate resolves no chunk to a parent anywhere), and a
+    trace or other non-document id has no row here, so both read as
+    unknown. Advisory: a store failure reads as unknown, never as a
+    failed report.
+    """
+    if document_store is None:
+        return None
+    try:
+        doc = document_store.get(item_id)
+    except Exception:  # advisory; must never fail the effectiveness pass
+        logger.warning("demotion_citation_scope.item_read_failed", exc_info=True)
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    return _resolved_project(metadata.get(DOMAIN_RESOLUTION_KEY))
+
+
+def _split_unhelpful_by_project(
+    *,
+    pack_items: Mapping[str, list[str]],
+    pack_feedback: Mapping[str, bool],
+    pack_unhelpful: Mapping[str, set[str]],
+    pack_payloads: Mapping[str, Mapping[str, Any]],
+    document_store: DocumentStore | None,
+) -> dict[str, tuple[int, int]]:
+    """``item_id -> (foreign_project, unknown_side)`` unhelpful citations.
+
+    Walks exactly the citations :func:`_score_items` counts as
+    ``unhelpful_count`` (same packs, same per-item iteration), so for every
+    item ``foreign + unknown <= unhelpful_count`` and the remainder is
+    same-project. A citation is *foreign* only when the citing pack's
+    ``domain_resolution.resolved`` and the item's own record both name a
+    project and the two differ; either side missing is *unknown*.
+    """
+    item_projects: dict[str, str | None] = {}
+    split: dict[str, list[int]] = {}
+    for pack_id, items in pack_items.items():
+        if pack_id not in pack_feedback:
+            continue
+        unhelpful = pack_unhelpful.get(pack_id)
+        if not unhelpful:
+            continue
+        pack_project = _resolved_project(
+            (pack_payloads.get(pack_id) or {}).get(DOMAIN_RESOLUTION_KEY)
+        )
+        for item_id in items:
+            if item_id not in unhelpful:
+                continue
+            row = split.setdefault(item_id, [0, 0])
+            if pack_project is None:
+                row[1] += 1
+                continue
+            if item_id not in item_projects:
+                item_projects[item_id] = _item_project(document_store, item_id)
+            item_project = item_projects[item_id]
+            if item_project is None:
+                row[1] += 1
+            elif item_project != pack_project:
+                row[0] += 1
+    return {item_id: (row[0], row[1]) for item_id, row in split.items()}
+
+
+def _scoped_evidence(
+    item_scores: list[dict[str, Any]],
+    split: Mapping[str, tuple[int, int]],
+) -> list[DemotionEvidence]:
+    """Gate evidence from ``item_scores`` with each item's citation split."""
+    evidence: list[DemotionEvidence] = []
+    for row in item_scores:
+        record = DemotionEvidence.from_score_row(row)
+        foreign, unknown = split.get(record.item_id, (0, 0))
+        if foreign or unknown:
+            record = record.model_copy(
+                update={
+                    "unhelpful_foreign_project": foreign,
+                    "unhelpful_unknown_side": unknown,
+                }
+            )
+        evidence.append(record)
+    return evidence
+
+
 class EffectivenessReport(TrellisModel):
     """Report on context pack effectiveness.
 
@@ -289,6 +388,7 @@ def analyze_effectiveness(
     min_appearances: int = 2,
     registry: ParameterRegistry | None = None,
     demotion_settings: Mapping[str, Any] | None = None,
+    document_store: DocumentStore | None = None,
 ) -> EffectivenessReport:
     """Analyze which injected context items correlate with task success.
 
@@ -328,7 +428,14 @@ def analyze_effectiveness(
             Supplies the noise-demotion gate's ``min_attributed_packs`` and
             ``min_unhelpful_citations`` floors; see
             :func:`trellis.classify.demotion_gate.resolve_demotion_thresholds`
-            for the env/settings/default resolution order.
+            for the env/settings/default resolution order. Also supplies
+            ``noise_demotion_citation_scope``
+            (:func:`trellis.classify.demotion_gate.resolve_citation_scope`).
+        document_store: Where each cited item's own
+            ``metadata["domain_resolution"]`` is read, to tell a
+            same-project unhelpful citation from a foreign one. Read-only.
+            ``None`` makes every item's side unknown, so nothing is
+            discounted under either scope; every shipped caller passes one.
 
     Returns:
         :class:`EffectivenessReport` with per-item ``success_rate``,
@@ -414,6 +521,14 @@ def analyze_effectiveness(
     min_attributed_packs, min_unhelpful_citations = resolve_demotion_thresholds(
         demotion_settings
     )
+    citation_scope = resolve_citation_scope(demotion_settings)
+    split = _split_unhelpful_by_project(
+        pack_items=pack_items,
+        pack_feedback=pack_feedback,
+        pack_unhelpful=pack_unhelpful,
+        pack_payloads=pack_payloads,
+        document_store=document_store,
+    )
 
     return EffectivenessReport(
         total_packs=pack_event_count,
@@ -424,10 +539,11 @@ def analyze_effectiveness(
         attributed_packs=attributed_packs,
         demotion_screen=screen_noise_candidates(
             noise_candidates,
-            [DemotionEvidence.from_score_row(row) for row in item_scores],
+            _scoped_evidence(item_scores, split),
             attributed_packs=attributed_packs,
             min_attributed_packs=min_attributed_packs,
             min_unhelpful_citations=min_unhelpful_citations,
+            citation_scope=citation_scope,
         ),
     )
 
@@ -468,6 +584,7 @@ def run_effectiveness_feedback(
         min_appearances=min_appearances,
         registry=registry,
         demotion_settings=demotion_settings,
+        document_store=document_store,
     )
 
     screen = report.demotion_screen

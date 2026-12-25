@@ -129,6 +129,7 @@ class TestCatalogMembership:
                 "graph_max_subgraph_depth",
                 "noise_demotion_min_attributed_packs",
                 "noise_demotion_min_unhelpful_citations",
+                "noise_demotion_citation_scope",
                 "advisory_min_sample_size",
                 "advisory_min_effect_size",
                 "capture_warn_threshold",
@@ -140,8 +141,8 @@ class TestCatalogMembership:
             | _PACK_BUDGET_KNOB_NAMES
         )
 
-    def test_fiftysix_entries_total(self) -> None:
-        assert len(SETTINGS_REGISTRY) == 56
+    def test_fiftyseven_entries_total(self) -> None:
+        assert len(SETTINGS_REGISTRY) == 57
 
     def test_class_prior_mode_enum_has_no_demote_option(self) -> None:
         """A dropped mode must not linger in the registry as an allowed
@@ -434,6 +435,7 @@ class TestRiskTiersMatchThePlanPlusOneDocumentedExtension:
             "graph_max_subgraph_depth",
             "noise_demotion_min_attributed_packs",
             "noise_demotion_min_unhelpful_citations",
+            "noise_demotion_citation_scope",
             "advisory_min_sample_size",
             "advisory_min_effect_size",
             "capture_strict",
