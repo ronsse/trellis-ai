@@ -278,7 +278,9 @@ class TestCompletionTokenKnobs:
         assert getattr(WriteBehaviourConfig.from_env(blank), field) == default
         assert _BUDGET_READER[field]() == _BUDGET_DEFAULT[field]
 
-    @pytest.mark.parametrize(("raw", "expected"), [("1", 1), (" 4000 ", 4000)])
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [("1", 1), (" 4000 ", 4000), ("1000000", 1_000_000)]
+    )
     def test_positive_integers_parse(
         self, field: str, raw: str, expected: int, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -287,7 +289,9 @@ class TestCompletionTokenKnobs:
         monkeypatch.setenv(_BUDGET_ENV[field], raw)
         assert _BUDGET_READER[field]() == expected
 
-    @pytest.mark.parametrize("raw", ["0", "-1", "abc", "1e3", "1000.5"])
+    @pytest.mark.parametrize(
+        "raw", ["0", "-1", "abc", "1e3", "1000.5", "1000001", "99999999999"]
+    )
     def test_unusable_values_are_refused_not_defaulted(
         self, field: str, raw: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -305,6 +309,20 @@ class TestCompletionTokenKnobs:
             _BUDGET_READER[field]()
         assert _BUDGET_ENV[field] in str(excinfo.value)
         assert raw not in str(excinfo.value)
+
+    def test_the_env_ceiling_is_the_settings_ceiling(self, field: str) -> None:
+        """The settings PUT refuses above the ``SettingSpec`` maximum; the
+        environment path refuses at the same bound."""
+        from trellis.core.settings_registry import SETTINGS_REGISTRY
+
+        assert SETTINGS_REGISTRY[field].maximum == write_config.MAX_COMPLETION_TOKENS
+        top = str(write_config.MAX_COMPLETION_TOKENS)
+        over = str(write_config.MAX_COMPLETION_TOKENS + 1)
+        assert getattr(WriteBehaviourConfig.from_env({_BUDGET_ENV[field]: top}), field)
+        assert (
+            getattr(WriteBehaviourConfig.from_env({_BUDGET_ENV[field]: over}), field)
+            is None
+        )
 
     def test_a_malformed_value_warns_once_not_once_per_read(self, field: str) -> None:
         write_config._parse_completion_tokens.cache_clear()

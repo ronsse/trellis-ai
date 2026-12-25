@@ -123,7 +123,11 @@ import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from trellis.core.write_config import ENV_VAR_BY_FIELD, parse_finite_float
+from trellis.core.write_config import (
+    ENV_VAR_BY_FIELD,
+    MAX_COMPLETION_TOKENS,
+    parse_finite_float,
+)
 from trellis.learning.candidate_auto_promote import (
     CANDIDATE_AUTO_PROMOTE_ENABLED_ENV,
     CANDIDATE_AUTO_PROMOTE_MAX_PROMOTIONS_PER_RUN_ENV,
@@ -602,7 +606,7 @@ _SPECS: tuple[SettingSpec, ...] = (
         settings_live=True,
         env_var=ENV_VAR_BY_FIELD["reconcile_completion_tokens"],
         minimum=1,
-        maximum=1_000_000,
+        maximum=MAX_COMPLETION_TOKENS,
     ),
     SettingSpec(
         name="memory_extraction_completion_tokens",
@@ -631,7 +635,7 @@ _SPECS: tuple[SettingSpec, ...] = (
         settings_live=False,
         env_var=ENV_VAR_BY_FIELD["memory_extraction_completion_tokens"],
         minimum=1,
-        maximum=1_000_000,
+        maximum=MAX_COMPLETION_TOKENS,
     ),
     SettingSpec(
         name="access_log",

@@ -1768,14 +1768,16 @@ writes any JSON: the extractor then reports `extraction.failed` with
 `failure_kind: max_tokens_reached`, and the judge falls back with
 `fallback_reason: max_tokens_reached`, but only when the provider reports the
 cut-off as its stop reason (a reply's length is never read as one). A set value
-that is not a positive integer reads as `null` in `trellis admin write-config`
+that is not a whole number from 1 to 1000000 reads as `null` in `trellis admin write-config`
 and `GET /api/version`, with a `completion_tokens_invalid` warning, and is never
 replaced by the default: memory extraction is skipped (MCP records it as a
 `build_failed` extraction state), a `save_memory` reconcile falls back to a
-plain ADD as `model_unavailable`, and the capture sweep and `reconcile rejudge`
+plain ADD as `model_unavailable` with `setting` naming the variable in the
+`RECONCILE_DEGRADED` payload, and the capture sweep and `reconcile rejudge`
 fail with a `ConfigError`. Both knobs take settings-store overrides; the
 extraction one needs an MCP restart, because the server builds its extractor
-once per process.
+once per process. `GET /api/v1/settings` reports an invalid value as
+`effective_value: null` with a fixed `parse_error` reason.
 
 **JSON output (abridged):**
 
@@ -3446,10 +3448,10 @@ database.
 
 `<data_dir>/stores/settings.json` holds per-deployment overrides for the
 write-behaviour knobs reported by `trellis admin write-config` and
-`GET /api/version`, plus `graph_seeding` — 13 tunables total
-(`src/trellis/core/settings_registry.py`'s `SETTINGS_REGISTRY`: the 12
-`WriteBehaviourConfig` fields plus `graph_seeding`, explicitly **not**
-`learning.auto_promote.*`, which stays out by owner decision).
+`GET /api/version`, plus the other registered tunables
+(`src/trellis/core/settings_registry.py`'s `SETTINGS_REGISTRY`: every
+`WriteBehaviourConfig` field, plus the entries
+`tests/unit/core/test_settings_registry.py` lists beside them).
 
 **The write surface**: `trellis admin settings set <name> <value>` /
 `settings unset <name>` and `PUT`/`POST /api/v1/settings/{name}` (admin
@@ -3479,7 +3481,7 @@ and provenance; **no CLI equivalent ships yet** — `trellis admin
 settings list` is not a real subcommand today even though
 `SettingsStore`'s stale-write recovery text below still names it (#854),
 so follow that text's advice with the REST route, or `trellis admin
-write-config` for the twelve `WriteBehaviourConfig` fields, until one is
+write-config` for the `WriteBehaviourConfig` fields, until one is
 added.
 
 ### Precedence: env > settings > default

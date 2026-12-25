@@ -1076,3 +1076,42 @@ class TestIssue1411EndToEnd:
             assert report.supersessions_refused == 1
             assert report.warnings[0]["existing_successor_id"] == _HOLDER_ID
         assert report.supersessions_failed == 0
+
+
+# ---------------------------------------------------------------------------
+# The judge's completion budget reaches the request (#1419)
+# ---------------------------------------------------------------------------
+
+
+class _BudgetRecordingClient(FakeLLMClient):
+    """A ``FakeLLMClient`` that also records the ``max_tokens`` it was sent."""
+
+    def __init__(self, responses: list[str]) -> None:
+        super().__init__(responses)
+        self.budgets: list[int] = []
+
+    async def generate(self, *, max_tokens: int = 500, **kwargs: Any) -> Any:
+        self.budgets.append(max_tokens)
+        return await super().generate(max_tokens=max_tokens, **kwargs)
+
+
+class TestAdjudicateCompletionBudget:
+    @pytest.mark.parametrize(("raw", "sent"), [(None, 200), ("4321", 4321)])
+    def test_the_budget_reaches_the_judge_request(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        raw: str | None,
+        sent: int,
+    ) -> None:
+        if raw is None:
+            monkeypatch.delenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", raising=False)
+        else:
+            monkeypatch.setenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", raw)
+        registry = _registry(tmp_path)
+        registry.knowledge.document_store.put(f"{_PREFIX}0000000000000f06", _LIVE_TEXT)
+        client = _BudgetRecordingClient([_NOOP])
+
+        _adjudicate_one(registry, client)
+
+        assert client.budgets == [sent]

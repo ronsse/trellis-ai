@@ -254,6 +254,11 @@ class ReconcileOutcome(TrellisModel):
     model_id: str
     fallback: bool = False
     fallback_reason: ReconcileFallbackReason | None = None
+    #: The configuration variable behind a fallback, when one caused it (an
+    #: unusable ``TRELLIS_RECONCILE_COMPLETION_TOKENS``): its name only,
+    #: never its value. Lands in the ``RECONCILE_DEGRADED`` payload as
+    #: ``setting``, so a ``model_unavailable`` that no model caused says so.
+    config_setting: str | None = None
 
     @model_validator(mode="after")
     def _fallback_carries_a_reason(self) -> ReconcileOutcome:
@@ -706,6 +711,8 @@ def emit_reconcile_degraded(
         "subject_ref_type": subject_ref_type,
         "subject_ref_id": subject_ref_id,
     }
+    if outcome.config_setting is not None:
+        payload["setting"] = outcome.config_setting
     try:
         event_log.emit(
             EventType.RECONCILE_DEGRADED,

@@ -239,7 +239,7 @@ MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV = "TRELLIS_MEMORY_EXTRACTION_COMPLETION_
 #: (:func:`trellis.mcp.reconcile.judge_reconcile`).  Unset means
 #: :data:`DEFAULT_RECONCILE_COMPLETION_TOKENS`.  Read per verdict, and
 #: validated like :data:`MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV`: a set
-#: value that is not a positive integer is reported as ``None`` and refused
+#: value outside 1..:data:`MAX_COMPLETION_TOKENS` is reported as ``None`` and refused
 #: by :func:`reconcile_completion_tokens`, which the judge's caller turns
 #: into a fallback ADD rather than a judged verdict.
 RECONCILE_COMPLETION_TOKENS_ENV = "TRELLIS_RECONCILE_COMPLETION_TOKENS"
@@ -263,6 +263,11 @@ DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS = 1000
 #: Default reconcile-judge completion budget: the verdict is one small JSON
 #: object.
 DEFAULT_RECONCILE_COMPLETION_TOKENS = 200
+
+#: The largest completion budget either knob accepts, on every path (the
+#: environment here, the settings PUT through the ``SettingSpec`` maximum).
+#: A sanity cap against a typo, not an operational ceiling.
+MAX_COMPLETION_TOKENS = 1_000_000
 
 
 def _truthy(env: Mapping[str, str], name: str) -> bool:
@@ -478,7 +483,8 @@ def _reconcile_timeout(env: Mapping[str, str]) -> float:
 def _parse_completion_tokens(flag: str, raw: str) -> int | None:
     """Parse one completion-budget spelling, warning at most once for it.
 
-    ``None`` for anything but a positive integer (``int(raw)``, so ``"1e3"``
+    ``None`` for anything but an integer from 1 to
+    :data:`MAX_COMPLETION_TOKENS` (``int(raw)``, so ``"1e3"``
     and ``"1000.5"`` are refused as the capture judge's budget refuses
     them).  ``None`` is not a default: the enforcement-site readers
     (:func:`memory_extraction_completion_tokens`,
@@ -490,7 +496,7 @@ def _parse_completion_tokens(flag: str, raw: str) -> int | None:
         value = int(raw)
     except ValueError:
         value = 0
-    if value <= 0:
+    if value <= 0 or value > MAX_COMPLETION_TOKENS:
         logger.warning("completion_tokens_invalid", flag=flag, value=raw)
         return None
     return value
@@ -772,7 +778,8 @@ def _require_completion_tokens(value: int | None, flag: str) -> int:
     :func:`_parse_completion_tokens` logged.
     """
     if value is None:
-        msg = f"{flag} must be a positive integer"
+        # Digit-free, like the value it never echoes.
+        msg = f"{flag} must be a whole number from one to one million"
         raise ConfigError(msg, setting=flag)
     return value
 
@@ -796,7 +803,8 @@ def reconcile_completion_tokens(registry: StoreRegistry | None = None) -> int:
     """The reconcile judge's completion budget, env > settings > default.
 
     Raises:
-        ConfigError: the effective value is set and is not a positive integer.
+        ConfigError: the effective value is set and is not a whole number
+            from 1 to :data:`MAX_COMPLETION_TOKENS`.
     """
     return _require_completion_tokens(
         resolve_write_behaviour(registry).reconcile_completion_tokens,
@@ -825,6 +833,7 @@ __all__ = [
     "ENV_VAR_BY_FIELD",
     "GRADING_TRAILER_ENV",
     "KNOWLEDGE_LINK_OR_MINT_ENV",
+    "MAX_COMPLETION_TOKENS",
     "MEMORY_EXTRACTION_COMPLETION_TOKENS_ENV",
     "MEMORY_EXTRACTION_FLAG",
     "MINHASH_SEED_MAX_DOCS_ENV",

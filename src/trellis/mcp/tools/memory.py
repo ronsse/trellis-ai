@@ -791,16 +791,19 @@ def _compute_reconcile_outcome(
         )
     try:
         max_tokens = reconcile_completion_tokens(registry)
-    except ConfigError:
+    except ConfigError as exc:
         # A refused completion budget means no request can be sent, which
-        # is the same outcome as an unbuildable client: a plain ADD.
-        logger.warning("reconcile_completion_tokens_invalid")
+        # is the same outcome as an unbuildable client: a plain ADD. The
+        # event names the variable (never its value), so the operator is
+        # not sent looking at the model.
+        logger.warning("reconcile_completion_tokens_invalid", setting=exc.setting)
         return ReconcileOutcome(
             decision=ReconcileDecision.ADD,
             confidence=0.0,
             model_id=model_id,
             fallback=True,
             fallback_reason=ReconcileFallbackReason.MODEL_UNAVAILABLE,
+            config_setting=exc.setting,
         )
     try:
         client = _build_llm_client(registry, LLMConsumer.RECONCILE)

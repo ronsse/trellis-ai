@@ -101,13 +101,13 @@ _PACK_BUDGET_KNOB_NAMES: frozenset[str] = frozenset(
 
 class TestCatalogMembership:
     def test_every_write_behaviour_field_is_registered(self) -> None:
-        """The 12 ``WriteBehaviourConfig`` fields (``ENV_VAR_BY_FIELD``'s
+        """Every ``WriteBehaviourConfig`` field (``ENV_VAR_BY_FIELD``'s
         keys, not a hand-copied list, so a field added there and
         forgotten here fails this test rather than drifting silently).
         """
         assert set(ENV_VAR_BY_FIELD) <= set(SETTINGS_REGISTRY)
 
-    def test_registry_is_exactly_those_twelve_plus_the_documented_extras(
+    def test_registry_is_exactly_those_fields_plus_the_documented_extras(
         self,
     ) -> None:
         assert (

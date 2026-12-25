@@ -259,3 +259,21 @@ class TestSaveMemoryReconcileBudget:
         assert client.requests == []
         assert temp_registry.knowledge.document_store.count() == 2
         assert _degraded_reasons(temp_registry) == ["model_unavailable"]
+        (event,) = temp_registry.operational.event_log.get_events(
+            event_type=EventType.RECONCILE_DEGRADED, limit=10
+        )
+        # Names the variable, so the operator is not sent to the model; never
+        # the value.
+        assert event.payload["setting"] == RECONCILE_COMPLETION_TOKENS_ENV
+        assert "abc" not in json.dumps(event.payload)
+
+    def test_a_model_caused_fallback_names_no_setting(
+        self, temp_registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        save_memory(_BASE)
+        _enable_reconcile(monkeypatch, _RecordingClient("{", stop_reason="max_tokens"))
+        save_memory(_NEAR)
+        (event,) = temp_registry.operational.event_log.get_events(
+            event_type=EventType.RECONCILE_DEGRADED, limit=10
+        )
+        assert "setting" not in event.payload
