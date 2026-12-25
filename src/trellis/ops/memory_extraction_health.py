@@ -50,6 +50,19 @@ under ``(malformed)``. The rows carry the ``document_id`` that lost its entities
 is no per-call success event on this path, so the count has no denominator:
 it says how many memories lost their entities, not what share of the window
 that is.
+
+**A later entity clears a loss.** A document stops counting as lost once an
+``ENTITY_CREATED`` row newer than its newest loss row links to it: the row's
+``entity_id`` is the document id (the memory extractor's document-anchor node)
+or its ``payload["document_ids"]`` names it (every fresh mint the memory draft
+policy stamps). That is how ``trellis admin reextract-memories`` is seen to
+have repaired one; any other writer that later links an entity to the document
+clears it the same way, which is the claim the report makes ("stored without
+extracted entities"). The entity read is capped like every other read here and
+keeps the newest rows, so a truncated read can only leave a repaired document
+reported as lost, never the reverse; ``repair_scan`` says when it was.
+:func:`lost_memory_documents` is the one implementation of the rule, shared by
+this report and the repair command's ``--lost`` selection.
 """
 
 from __future__ import annotations
@@ -82,7 +95,9 @@ __all__ = [
     "STATE_AVAILABLE",
     "STATE_UNAVAILABLE",
     "MemoryExtractionHealthReport",
+    "LostMemoryDocuments",
     "emit_memory_extraction_state",
+    "lost_memory_documents",
     "memory_extraction_failure_reasons",
     "summarize_memory_extraction",
 ]
@@ -191,7 +206,15 @@ class MemoryExtractionHealthReport(TrellisModel):
     #: Up to 20 of those document ids, newest first, so they can be found.
     #: Ids only; the event never carries memory text.
     lost_document_ids: list[str] = Field(default_factory=list)
+    #: The lost calls by ``failure_kind``: ``failures_by_kind`` less the
+    #: exempt kinds and less the rows of repaired documents.
+    lost_by_kind: dict[str, int] = Field(default_factory=dict)
+    #: Documents with a loss row in the window that a later
+    #: ``ENTITY_CREATED`` row links to, so they are no longer counted lost.
+    repaired_documents: int = 0
     failure_scan: ScanCoverage = Field(default_factory=ScanCoverage)
+    #: Coverage of the ``ENTITY_CREATED`` read that clears repaired documents.
+    repair_scan: ScanCoverage = Field(default_factory=ScanCoverage)
 
 
 def summarize_memory_extraction(
@@ -236,10 +259,35 @@ def summarize_memory_extraction(
     )
 
 
-def _summarize_failures(
-    event_log: EventLog, *, since: datetime, limit: int
-) -> dict[str, Any]:
-    """Count the save_memory path's ``EXTRACTION_FAILED`` rows since ``since``."""
+class LostMemoryDocuments(TrellisModel):
+    """Memories the save_memory path stored without extracted entities.
+
+    The rows behind ``analyze health``'s ``lost_*`` fields, uncapped:
+    ``document_ids`` lists every lost document, newest loss first.
+    """
+
+    failures_by_kind: dict[str, int] = Field(default_factory=dict)
+    lost_by_kind: dict[str, int] = Field(default_factory=dict)
+    lost_extractions: int = 0
+    document_ids: list[str] = Field(default_factory=list)
+    repaired_documents: int = 0
+    failure_scan: ScanCoverage = Field(default_factory=ScanCoverage)
+    repair_scan: ScanCoverage = Field(default_factory=ScanCoverage)
+
+
+def lost_memory_documents(
+    event_log: EventLog,
+    *,
+    days: int = 7,
+    limit: int = _EVENT_LIMIT,
+) -> LostMemoryDocuments:
+    """The memories ``analyze health`` reports as lost over the trailing ``days``."""
+    since = datetime.now(tz=UTC) - timedelta(days=days)
+    return _lost_since(event_log, since=since, limit=limit)
+
+
+def _lost_since(event_log: EventLog, *, since: datetime, limit: int) -> LostMemoryDocuments:
+    """Read the loss rows since ``since`` and clear the repaired documents."""
     scan = scan_events(
         event_log,
         event_type=EventType.EXTRACTION_FAILED,
@@ -247,8 +295,9 @@ def _summarize_failures(
         limit=limit,
     )
     by_kind: dict[str, int] = {}
-    lost = 0
-    lost_ids: list[str] = []
+    # (kind, document id or None) per loss row, ascending.
+    loss_rows: list[tuple[str, str | None]] = []
+    newest_loss_at: dict[str, datetime] = {}
     for event in scan.events:  # ascending
         payload: dict[str, Any] = event.payload or {}
         if payload.get("source_hint") != SAVE_MEMORY_SOURCE_HINT:
@@ -262,17 +311,80 @@ def _summarize_failures(
         by_kind[kind] = by_kind.get(kind, 0) + 1
         if kind in NOT_A_LOSS_ALONE_KINDS:
             continue
-        lost += 1
         doc_id = payload.get("document_id")
-        if isinstance(doc_id, str) and doc_id:
-            lost_ids.append(doc_id)
-    newest_first = list(dict.fromkeys(reversed(lost_ids)))
+        named = doc_id if isinstance(doc_id, str) and doc_id else None
+        loss_rows.append((kind, named))
+        if named is not None:
+            newest_loss_at[named] = _as_utc(event.occurred_at)
+
+    repaired, repair_coverage = _repaired_documents(
+        event_log, newest_loss_at, limit=limit
+    )
+    lost_by_kind: dict[str, int] = {}
+    lost_ids: list[str] = []
+    for kind, named in loss_rows:
+        if named is not None and named in repaired:
+            continue
+        lost_by_kind[kind] = lost_by_kind.get(kind, 0) + 1
+        if named is not None:
+            lost_ids.append(named)
+    return LostMemoryDocuments(
+        failures_by_kind=by_kind,
+        lost_by_kind=lost_by_kind,
+        lost_extractions=sum(lost_by_kind.values()),
+        document_ids=list(dict.fromkeys(reversed(lost_ids))),
+        repaired_documents=len(repaired),
+        failure_scan=scan.coverage,
+        repair_scan=repair_coverage,
+    )
+
+
+def _repaired_documents(
+    event_log: EventLog,
+    newest_loss_at: dict[str, datetime],
+    *,
+    limit: int,
+) -> tuple[set[str], ScanCoverage]:
+    """Lost documents an ``ENTITY_CREATED`` row newer than their loss links to."""
+    if not newest_loss_at:
+        return set(), ScanCoverage()
+    scan = scan_events(
+        event_log,
+        event_type=EventType.ENTITY_CREATED,
+        since=min(newest_loss_at.values()),
+        limit=limit,
+    )
+    repaired: set[str] = set()
+    for event in scan.events:
+        at = _as_utc(event.occurred_at)
+        payload: dict[str, Any] = event.payload or {}
+        linked = payload.get("document_ids")
+        candidates = [event.entity_id]
+        if isinstance(linked, list):
+            candidates.extend(linked)
+        for doc_id in candidates:
+            if not isinstance(doc_id, str):
+                continue
+            lost_at = newest_loss_at.get(doc_id)
+            if lost_at is not None and at > lost_at:
+                repaired.add(doc_id)
+    return repaired, scan.coverage
+
+
+def _summarize_failures(
+    event_log: EventLog, *, since: datetime, limit: int
+) -> dict[str, Any]:
+    """Count the save_memory path's ``EXTRACTION_FAILED`` rows since ``since``."""
+    lost = _lost_since(event_log, since=since, limit=limit)
     return {
-        "failures_by_kind": by_kind,
-        "lost_extractions": lost,
-        "lost_documents": len(newest_first),
-        "lost_document_ids": newest_first[:_FAILED_DOCUMENT_IDS_SHOWN],
-        "failure_scan": scan.coverage,
+        "failures_by_kind": lost.failures_by_kind,
+        "lost_extractions": lost.lost_extractions,
+        "lost_documents": len(lost.document_ids),
+        "lost_document_ids": lost.document_ids[:_FAILED_DOCUMENT_IDS_SHOWN],
+        "lost_by_kind": lost.lost_by_kind,
+        "repaired_documents": lost.repaired_documents,
+        "failure_scan": lost.failure_scan,
+        "repair_scan": lost.repair_scan,
     }
 
 
@@ -287,9 +399,7 @@ def memory_extraction_failure_reasons(
     if not report.lost_extractions:
         return []
     kinds = ", ".join(
-        f"{kind} {count}"
-        for kind, count in sorted(report.failures_by_kind.items())
-        if kind not in NOT_A_LOSS_ALONE_KINDS
+        f"{kind} {count}" for kind, count in sorted(report.lost_by_kind.items())
     )
     reason = (
         f"memory extraction: {report.lost_extractions} memory extraction "
