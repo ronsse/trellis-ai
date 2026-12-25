@@ -24,7 +24,7 @@ from trellis.extract.memory_reextract import (
     DEFAULT_GRAPH_SCAN_LIMIT,
     reextract_memories,
 )
-from trellis_cli.exit_codes import EXIT_OK, EXIT_STORE, EXIT_VALIDATION
+from trellis_cli.exit_codes import EXIT_STORE, EXIT_VALIDATION
 from trellis_cli.output import build_console
 from trellis_cli.stores import _get_registry
 
@@ -111,7 +111,8 @@ def register(admin_app: typer.Typer) -> None:
         else:
             _render(payload, console=build_console())
 
-        raise typer.Exit(code=EXIT_STORE if failed else EXIT_OK)
+        if failed:
+            raise typer.Exit(code=EXIT_STORE)
 
 
 def _render(payload: dict[str, Any], *, console: Console) -> None:
