@@ -618,6 +618,9 @@ def extract_with_llm(
             OUTCOME_WITHHELD, columns={"egress_reason": EGRESS_REASON_LABEL}
         )
     guarded = GuardedClient(client, timeout=timeout)
+    # No event_log, unlike production (#1424): an eval arm's failures are
+    # this harness's result columns, and rows stamped source_hint="save_memory"
+    # would be counted by ``analyze health`` as memories that lost entities.
     extractor = build_save_memory_extractor(
         alias_resolver=_no_alias, llm_client=guarded, max_tokens=max_tokens
     )

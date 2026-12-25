@@ -207,6 +207,30 @@ class TestHappyPath:
         assert events[0].payload["failure_kind"] == "model_identity_missing"
         log.close()
 
+    async def test_an_event_log_answering_none_keeps_the_entities(self) -> None:
+        """#1424: telemetry on a pass that goes on to write cannot cost it."""
+        from unittest.mock import MagicMock
+
+        class ModelLessLLM(FakeLLMClient):
+            async def generate(self, **kwargs) -> LLMResponse:
+                return LLMResponse(
+                    content=(
+                        '{"entities": [{"entity_type": "Person", "name": "Bob", '
+                        '"confidence": 0.8}], "edges": []}'
+                    ),
+                    model=None,
+                )
+
+        log = MagicMock()
+        log.emit.return_value = None
+        result = await LLMExtractor(
+            llm_client=ModelLessLLM(),
+            event_log=log,
+        ).extract("Bob")
+
+        assert [entity.name for entity in result.entities] == ["Bob"]
+        assert log.emit.call_count == 1
+
     async def test_usage_absent_tokens_zero(self) -> None:
         fake = FakeLLMClient(
             response_text=(

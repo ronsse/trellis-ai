@@ -520,7 +520,10 @@ class EventType(StrEnum):
     #: ``docs/design/adr-extraction-failure-telemetry.md``. Payload schema:
     #: ``{extractor_id, extractor_tier, failure_kind, source_hint,
     #: prompt_hash, source_excerpt_hash, model, error_class,
-    #: error_excerpt, correlation_id}``. ``error_excerpt`` is bounded at
+    #: error_excerpt, correlation_id, document_id}``. ``document_id`` is
+    #: the stored document whose extraction failed, when the input named one
+    #: (#1424); :mod:`trellis.ops.memory_extraction_health` counts the
+    #: ``source_hint="save_memory"`` rows. ``error_excerpt`` is bounded at
     #: 200 chars and redacted of common PII patterns (email, UUID, SSN).
     EXTRACTION_FAILED = "extraction.failed"
     #: Emitted by :func:`~trellis.extract.telemetry.emit_parse_salvaged`
