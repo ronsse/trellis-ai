@@ -302,6 +302,11 @@ class TestCompletionTokenKnobs:
         # from_env never raises: it reports the refusal as None...
         assert getattr(config, field) is None
         assert [entry["event"] for entry in logs] == ["completion_tokens_invalid"]
+        # The warning names the variable and why, never the value.
+        assert logs[0]["flag"] == _BUDGET_ENV[field]
+        assert "reason" in logs[0]
+        assert raw.strip() not in [str(v) for v in logs[0].values()]
+        assert "value" not in logs[0]
         # ...and the enforcement-site reader raises, naming the variable
         # and never echoing the value.
         monkeypatch.setenv(_BUDGET_ENV[field], raw)
