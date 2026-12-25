@@ -404,9 +404,11 @@ class EventType(StrEnum):
     #: :attr:`EXTRACTION_FAILED` for the miner, the enrichment service and
     #: the LLM extractor) and this one was not.
     #:
-    #: Payload schema (all keys always present):
-    #: ``{reason, judge_failure, model_id, decision, subject_ref_type,
-    #: subject_ref_id}``. ``reason`` is a
+    #: Payload schema: ``{reason, judge_failure, model_id, decision,
+    #: subject_ref_type, subject_ref_id}``, always present, plus an
+    #: optional ``setting``, present only when a refused configuration
+    #: caused the fallback (an unusable reconcile completion budget): it
+    #: names the variable, never its value. ``reason`` is a
     #: :class:`~trellis.mcp.reconcile.ReconcileFallbackReason` value —
     #: a closed vocabulary, so a group-by over it is exhaustive.
     #: ``judge_failure`` is the boolean an operator actually wants:

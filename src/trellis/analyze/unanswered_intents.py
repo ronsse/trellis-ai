@@ -13,9 +13,9 @@ row (``trellis curate feedback``, ``POST /feedback``) without one is joined by
 its ``target_id`` when that is a scanned pack id.
 
 **Verdict.** Read per feedback row the way every other reader does:
-``success`` when the payload carries a boolean (both families derive it from
-``rating`` with :data:`~trellis.feedback.models.SUCCESS_RATING_THRESHOLD`),
-else ``rating >= SUCCESS_RATING_THRESHOLD`` (a rating exactly at the
+``success`` when the payload carries a boolean (which can disagree with the
+row's ``rating``; see *Contradicting rows* below), else ``rating >=``
+:data:`~trellis.feedback.models.SUCCESS_RATING_THRESHOLD` (a rating exactly at the
 threshold is answered), else no verdict. A pack is *unanswered* when its
 verdict is a failure, *answered* when a success, *ungraded* when no row with
 a verdict names it; ungraded is never counted as unanswered.
@@ -39,7 +39,9 @@ the deciding row's alone. A helpful id is a claim about one item, not about
 the pack, and a later row does not withdraw it: the governed family
 (``trellis curate feedback``, ``POST /feedback``) carries no item ids at
 all, so a deciding governed row would otherwise erase what an earlier row
-said. An id named helpful that the pack did not serve never puts a pack in
+said. A row with no verdict (neither ``success`` nor ``rating``) still
+contributes its helpful and unhelpful ids to the union; it only does not
+decide the pack. An id named helpful that the pack did not serve never puts a pack in
 helpful cited, since only the pack's own items can be what it answered with. The
 same union counts ``limits.answered_without_helpful``: answered packs where
 no served item is named helpful, which includes every answered pack graded
@@ -208,7 +210,9 @@ _LIMIT_STATEMENTS: tuple[str, ...] = (
     (
         "unanswered_none_helpful and answered_without_helpful mean no "
         "grader named a served item helpful; the CLI and POST /feedback "
-        "family names no items, so a pack graded only that way lands there."
+        "family names no items, so an answered pack graded only that way "
+        "lands in answered_without_helpful, and an unanswered one in "
+        "unanswered_none_helpful, or in unanswered_empty if it served nothing."
     ),
 )
 
