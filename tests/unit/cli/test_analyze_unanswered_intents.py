@@ -89,13 +89,17 @@ def _grade(
     registry: StoreRegistry,
     tmp_path: Path,
     pack_id: str,
-    rating: float,
+    rating: float | None,
     *,
     unhelpful: tuple[str, ...] = (),
+    helpful: tuple[str, ...] = (),
+    success: bool | None = None,
 ) -> None:
     feedback = PackFeedback.from_agent_signal(
         run_id=f"run-{pack_id}",
         rating=rating,
+        success=success,
+        helpful_item_ids=helpful,
         unhelpful_item_ids=unhelpful,
         pack_id=pack_id,
     )
@@ -307,6 +311,140 @@ class TestReport:
         assert labels == {g.label for g in again.groups}
 
 
+def _partition(group_or_totals: Any) -> tuple[int, int, int]:
+    return (
+        group_or_totals.unanswered_helpful_cited,
+        group_or_totals.unanswered_none_helpful,
+        group_or_totals.unanswered_empty,
+    )
+
+
+class TestHelpfulPartition:
+    """``unanswered`` split into helpful cited / none helpful / empty."""
+
+    def test_three_buckets(self, registry: StoreRegistry, tmp_path: Path) -> None:
+        # Helpful cited: a served item named helpful, the pack still rated low.
+        _pack(registry, "p1", INTENT_B, ["doc-1", "doc-2"])
+        _grade(registry, tmp_path, "p1", 0.2, helpful=("doc-1",))
+        # None helpful: the only helpful id was never served by this pack.
+        _pack(registry, "p2", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "p2", 0.1, helpful=("doc-elsewhere",))
+        # Empty: nothing served, a helpful id named anyway.
+        _pack(registry, "p3", INTENT_B, [])
+        _grade(registry, tmp_path, "p3", 0.0, helpful=("doc-1",))
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        assert b.unanswered == 3
+        assert _partition(b) == (1, 1, 1)
+        assert _partition(report.totals) == (1, 1, 1)
+        assert b.unanswered_helpful_cited_single == 1
+
+    def test_single_helpful_id_counted_inside_helpful_cited(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        # Two served items named helpful: cited, not single.
+        _pack(registry, "s1", INTENT_B, ["doc-1", "doc-2", "doc-3"])
+        _grade(registry, tmp_path, "s1", 0.3, helpful=("doc-1", "doc-2"))
+        # One served helpful id, plus one the pack never served: single.
+        _pack(registry, "s2", INTENT_B, ["doc-1", "doc-2"])
+        _grade(registry, tmp_path, "s2", 0.2, helpful=("doc-1", "doc-elsewhere"))
+        # One served id named helpful twice over two rows: still single.
+        _pack(registry, "s3", INTENT_B, ["doc-1", "doc-2"])
+        _grade(registry, tmp_path, "s3", 0.4, helpful=("doc-1",))
+        _grade(registry, tmp_path, "s3", 0.2, helpful=("doc-1",))
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        assert (b.unanswered, b.unanswered_helpful_cited) == (3, 3)
+        assert b.unanswered_helpful_cited_single == 2
+        assert report.totals.unanswered_helpful_cited_single == 2
+
+    def test_partition_sums_to_unanswered(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        _seed(registry, tmp_path)
+        _pack(registry, "p1", INTENT_A, ["doc-1"])
+        _grade(registry, tmp_path, "p1", 0.3, helpful=("doc-1",))
+        report = _report(registry, min_unanswered=0)
+        for group in report.groups:
+            assert sum(_partition(group)) == group.unanswered
+        totals = report.totals
+        assert sum(_partition(totals)) == totals.unanswered == 6
+        # The existing counts keep their meaning.
+        assert (totals.answered, totals.ungraded) == (1, 1)
+        assert _partition(totals) == (1, 4, 1)
+
+    def test_helpful_ids_are_the_union_over_rows(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        # An earlier row names a served item helpful; the later, deciding row
+        # names nothing (a governed grade cannot). The union reads helpful cited; the
+        # deciding row alone would read none helpful.
+        _pack(registry, "u1", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "u1", 0.4, helpful=("doc-1",))
+        _grade_governed(registry, "u1", 0.1)
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        assert b.unanswered == 1
+        assert _partition(b) == (1, 0, 0)
+
+    def test_answered_without_helpful_counted(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        _pack(registry, "w1", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "w1", 0.9, helpful=("doc-1",))
+        _pack(registry, "w2", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "w2", 0.9)
+        _pack(registry, "w3", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "w3", 0.9, helpful=("doc-elsewhere",))
+        _pack(registry, "w4", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "w4", 0.1)
+        report = _report(registry, min_unanswered=0)
+        assert report.totals.answered == 3
+        assert report.limits.answered_without_helpful == 2
+
+
+class TestSuccessRatingDisagreement:
+    def test_explicit_success_beside_low_rating_is_counted(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        # from_agent_signal keeps an explicit ``success`` as sent, so a caller
+        # passing both writes a row whose two fields disagree.
+        _pack(registry, "d1", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "d1", 0.1, success=True)
+        _pack(registry, "d2", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "d2", 0.9, success=False)
+        _pack(registry, "d3", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "d3", 0.9)
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        # The verdict still reads ``success`` first: unchanged.
+        assert (b.answered, b.unanswered) == (2, 1)
+        assert report.limits.decided_success_contradicts_rating == 2
+
+    def test_derived_even_split_is_counted(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        # Neither field sent: the rating is derived from the cited ids as 0.5,
+        # and a derived 0.5 is not a win (#1208), so the row is success=False
+        # beside a rating the threshold reads as answered.
+        _pack(registry, "e1", INTENT_B, ["doc-1", "doc-2"])
+        _grade(registry, tmp_path, "e1", None, helpful=("doc-1",), unhelpful=("doc-2",))
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        assert (b.unanswered, b.unanswered_helpful_cited) == (1, 1)
+        assert report.limits.decided_success_contradicts_rating == 1
+
+    def test_only_the_deciding_row_is_read(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        _pack(registry, "d1", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "d1", 0.1, success=True)
+        _grade(registry, tmp_path, "d1", 0.9)
+        report = _report(registry, min_unanswered=0)
+        assert report.limits.packs_with_multiple_verdicts == 1
+        assert report.limits.decided_success_contradicts_rating == 0
+
+
 # Two wordings of one bugfix need and one review need, all in one domain.
 FIX_A = "fix the flaky frobnicator test"
 FIX_B = "repair a crash in the teapot loader"
@@ -452,6 +590,9 @@ class TestCli:
         assert "frobnicator" in rendered
         assert NO_INTENT_KEY in rendered
         assert "1 group(s) below --min-unanswered 2 hidden" in rendered
+        # Rich wraps at the terminal width; compare with whitespace collapsed.
+        flat = " ".join(rendered.split())
+        assert "helpful cited 0 (0 one id), none helpful 1, empty 1" in flat
 
     @pytest.mark.parametrize("fmt", ["text", "json"])
     def test_redact_flag_leaves_no_intent_text(
