@@ -387,6 +387,27 @@ class TestHelpfulPartition:
         assert b.unanswered == 1
         assert _partition(b) == (1, 0, 0)
 
+    def test_helpful_ids_from_a_row_without_verdict_count(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        # A raw row of neither family names a served item helpful and carries
+        # no verdict; a governed row then decides the pack as unanswered. The
+        # verdict-less row's helpful id still joins the union.
+        _pack(registry, "v1", INTENT_B, ["doc-1"])
+        registry.operational.event_log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="test",
+            entity_id="v1",
+            entity_type="pack",
+            payload={"pack_id": "v1", "helpful_item_ids": ["doc-1"]},
+        )
+        _grade_governed(registry, "v1", 0.1)
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        assert report.limits.feedback_without_verdict == 1
+        assert b.unanswered == 1
+        assert _partition(b) == (1, 0, 0)
+
     def test_answered_without_helpful_counted(
         self, registry: StoreRegistry, tmp_path: Path
     ) -> None:
@@ -433,6 +454,18 @@ class TestSuccessRatingDisagreement:
         b = _groups(report)[intent_key(INTENT_B)]
         assert (b.unanswered, b.unanswered_helpful_cited) == (1, 1)
         assert report.limits.decided_success_contradicts_rating == 1
+
+    def test_success_true_at_the_threshold_is_not_contradicting(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        # A rating exactly at the threshold reads as answered, so an explicit
+        # success=True beside it agrees.
+        _pack(registry, "k1", INTENT_B, ["doc-1"])
+        _grade(registry, tmp_path, "k1", SUCCESS_RATING_THRESHOLD, success=True)
+        report = _report(registry, min_unanswered=0)
+        b = _groups(report)[intent_key(INTENT_B)]
+        assert b.answered == 1
+        assert report.limits.decided_success_contradicts_rating == 0
 
     def test_only_the_deciding_row_is_read(
         self, registry: StoreRegistry, tmp_path: Path
