@@ -247,6 +247,65 @@ class TestExtractionFailures:
         assert "1 memory extraction call(s) failed (parse_error 1)" in reason
         assert "across 1 document(s)" in reason
 
+    def test_a_reply_cut_off_at_max_tokens_counts_as_lost_and_warns(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
+        """End to end: ``max_tokens_reached`` is a loss the reader names."""
+        import asyncio
+
+        from trellis.extract.context import ExtractionContext
+        from trellis.extract.save_memory import build_save_memory_extractor
+        from trellis.extract.telemetry import (
+            ExtractionFailureError,
+            reset_extraction_failure_state,
+        )
+        from trellis.llm.types import (
+            STOP_REASON_MAX_TOKENS,
+            LLMResponse,
+            TokenUsage,
+        )
+
+        monkeypatch.setenv("EXTRACTION_FAILURE_NO_SAMPLE", "1")
+        reset_extraction_failure_state()
+
+        class _CutOff:
+            async def generate(self, **kwargs: Any) -> LLMResponse:
+                return LLMResponse(
+                    content='{"entities": [{"na',
+                    model="fake",
+                    usage=TokenUsage(
+                        prompt_tokens=1, completion_tokens=1, total_tokens=2
+                    ),
+                    stop_reason=STOP_REASON_MAX_TOKENS,
+                )
+
+        log = SQLiteEventLog(tmp_path / "e.db")
+        extractor = build_save_memory_extractor(
+            alias_resolver=lambda _alias: [],
+            llm_client=_CutOff(),
+            event_log=log,
+        )
+        with pytest.raises(ExtractionFailureError):
+            asyncio.run(
+                extractor.extract(
+                    {"doc_id": "doc-cut", "text": "a short note"},
+                    source_hint="save_memory",
+                    context=ExtractionContext(allow_llm_fallback=True),
+                )
+            )
+        reset_extraction_failure_state()
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.failures_by_kind == {"max_tokens_reached": 1}
+        assert report.memory_extraction.lost_extractions == 1
+        assert report.memory_extraction.lost_document_ids == ["doc-cut"]
+        assert report.status == "warn"
+        assert any(
+            "1 memory extraction call(s) failed (max_tokens_reached 1)" in r
+            for r in report.reasons
+        )
+
     def test_counts_by_kind_and_lists_documents_newest_first(
         self, tmp_path: Path
     ) -> None:
