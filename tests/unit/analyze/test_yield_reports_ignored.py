@@ -329,7 +329,7 @@ def test_text_output_prints_ignored_beside_unhelpful(registry: StoreRegistry) ->
     assert value.exit_code == 0, value.output
     assert "ignored" in plain(value.output)
     yield_out = runner.invoke(
-        app, ["analyze", "memory-yield", "--no-meta-trace", "--traces"]
+        app, ["analyze", "memory-yield", "--no-meta-trace"]
     )
     assert yield_out.exit_code == 0, yield_out.output
     assert "ignored 11" in plain(yield_out.output)
