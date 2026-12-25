@@ -295,6 +295,54 @@ class TestListSettings:
         assert row["parse_error"] is not None
         assert _entry(resp.json(), "pack_holdout_rate")["parse_error"] is None
 
+    @pytest.mark.parametrize(
+        ("setting", "env_var"),
+        [
+            (
+                "memory_extraction_completion_tokens",
+                "TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS",
+            ),
+            ("reconcile_completion_tokens", "TRELLIS_RECONCILE_COMPLETION_TOKENS"),
+        ],
+    )
+    def test_an_invalid_completion_budget_env_value_carries_a_fixed_reason(
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        setting: str,
+        env_var: str,
+    ) -> None:
+        """These two resolve an unusable value to ``None``, never a default
+        (#1419), so the row says why instead of a bare ``null``."""
+        monkeypatch.setenv(env_var, "987654321")
+
+        resp = client.get("/api/v1/settings")
+        assert resp.status_code == 200, resp.text
+        row = _entry(resp.json(), setting)
+
+        assert row["effective_value"] is None
+        assert row["parse_error"] is not None
+        assert "987654321" not in row["parse_error"]
+        assert _entry(resp.json(), "pack_holdout_rate")["parse_error"] is None
+
+    @pytest.mark.parametrize(
+        "env_var",
+        [
+            "TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS",
+            "TRELLIS_RECONCILE_COMPLETION_TOKENS",
+        ],
+    )
+    def test_a_valid_completion_budget_env_value_is_not_flagged(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, env_var: str
+    ) -> None:
+        monkeypatch.setenv(env_var, "2048")
+        body = client.get("/api/v1/settings").json()
+        for name in (
+            "memory_extraction_completion_tokens",
+            "reconcile_completion_tokens",
+        ):
+            assert _entry(body, name)["parse_error"] is None
+
     def test_a_valid_stored_row_is_not_flagged(
         self, client: TestClient, registry: StoreRegistry
     ) -> None:

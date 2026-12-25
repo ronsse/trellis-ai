@@ -596,3 +596,54 @@ class TestRunCap:
         assert client.calls == 1
         rest = rejudge_withheld(local, clearance="restricted", apply=True, max_items=1)
         assert (rest.found, rest.no_longer_pending, rest.judged) == (2, 1, 1)
+
+
+class _RecordingVerdict(FakeLLMClient):
+    def __init__(self) -> None:
+        super().__init__(content=json.dumps({"decision": "add", "confidence": 0.9}))
+        self.budgets: list[int] = []
+
+    async def generate(self, *, max_tokens: int = 500, **kwargs: Any) -> LLMResponse:
+        self.budgets.append(max_tokens)
+        return await super().generate(max_tokens=max_tokens, **kwargs)
+
+
+class TestCompletionBudget:
+    """The sweep sends ``TRELLIS_RECONCILE_COMPLETION_TOKENS`` (#1419)."""
+
+    @pytest.mark.parametrize(("raw", "sent"), [(None, 200), ("512", 512)])
+    def test_the_budget_reaches_the_request(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        non_local: TierRoutedRegistry,
+        local: TierRoutedRegistry,
+        judge: _Builder,
+        raw: str | None,
+        sent: int,
+    ) -> None:
+        _withhold(monkeypatch, non_local)
+        if raw is None:
+            monkeypatch.delenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", raising=False)
+        else:
+            monkeypatch.setenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", raw)
+        client = _RecordingVerdict()
+        judge.client = client
+        rejudge_withheld(local, clearance="restricted", apply=True)
+        assert client.budgets == [sent]
+
+    def test_an_invalid_budget_refuses_the_sweep(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        non_local: TierRoutedRegistry,
+        local: TierRoutedRegistry,
+        judge: _Builder,
+    ) -> None:
+        from trellis.errors import ConfigError
+
+        _withhold(monkeypatch, non_local)
+        monkeypatch.setenv("TRELLIS_RECONCILE_COMPLETION_TOKENS", "1.5")
+        client = _RecordingVerdict()
+        judge.client = client
+        with pytest.raises(ConfigError):
+            rejudge_withheld(local, clearance="restricted", apply=True)
+        assert client.budgets == []

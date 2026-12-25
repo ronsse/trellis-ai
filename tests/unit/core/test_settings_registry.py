@@ -101,13 +101,13 @@ _PACK_BUDGET_KNOB_NAMES: frozenset[str] = frozenset(
 
 class TestCatalogMembership:
     def test_every_write_behaviour_field_is_registered(self) -> None:
-        """The 12 ``WriteBehaviourConfig`` fields (``ENV_VAR_BY_FIELD``'s
+        """Every ``WriteBehaviourConfig`` field (``ENV_VAR_BY_FIELD``'s
         keys, not a hand-copied list, so a field added there and
         forgotten here fails this test rather than drifting silently).
         """
         assert set(ENV_VAR_BY_FIELD) <= set(SETTINGS_REGISTRY)
 
-    def test_registry_is_exactly_those_twelve_plus_the_documented_extras(
+    def test_registry_is_exactly_those_fields_plus_the_documented_extras(
         self,
     ) -> None:
         assert (
@@ -140,8 +140,8 @@ class TestCatalogMembership:
             | _PACK_BUDGET_KNOB_NAMES
         )
 
-    def test_fiftyfour_entries_total(self) -> None:
-        assert len(SETTINGS_REGISTRY) == 54
+    def test_fiftysix_entries_total(self) -> None:
+        assert len(SETTINGS_REGISTRY) == 56
 
     def test_class_prior_mode_enum_has_no_demote_option(self) -> None:
         """A dropped mode must not linger in the registry as an allowed
@@ -297,16 +297,21 @@ class TestEverySpecIsWellFormed:
     def test_group_is_a_declared_group(self, name: str) -> None:
         assert SETTINGS_REGISTRY[name].group in _VALID_GROUPS
 
-    def test_exactly_two_entries_need_a_restart(self) -> None:
-        """``minhash_seed_max_docs`` and ``graph_max_subgraph_depth`` are
-        each read once at process start (their own descriptions say why);
+    def test_exactly_three_entries_need_a_restart(self) -> None:
+        """``minhash_seed_max_docs``, ``graph_max_subgraph_depth`` and
+        ``memory_extraction_completion_tokens`` are each read once per
+        process by at least one surface (their own descriptions say why);
         every other registered knob is re-read live, so it carries
         ``settings_live=True`` instead.
         """
         restarters = {
             name for name, spec in SETTINGS_REGISTRY.items() if spec.restart_required
         }
-        assert restarters == {"minhash_seed_max_docs", "graph_max_subgraph_depth"}
+        assert restarters == {
+            "minhash_seed_max_docs",
+            "graph_max_subgraph_depth",
+            "memory_extraction_completion_tokens",
+        }
 
 
 #: Catches an issue/PR reference such as "#862" or "#848" leaking into
@@ -473,13 +478,17 @@ class TestSettingsLive:
     test than "every spec is well-formed".
     """
 
-    def test_every_entry_except_minhash_and_subgraph_depth_is_settings_live(
+    def test_every_entry_except_the_three_restart_knobs_is_settings_live(
         self,
     ) -> None:
         not_live = {
             name for name, spec in SETTINGS_REGISTRY.items() if not spec.settings_live
         }
-        assert not_live == {"minhash_seed_max_docs", "graph_max_subgraph_depth"}
+        assert not_live == {
+            "minhash_seed_max_docs",
+            "graph_max_subgraph_depth",
+            "memory_extraction_completion_tokens",
+        }
 
     def test_graph_seeding_is_now_settings_live(self) -> None:
         """Was catalog-only through an earlier PR; this PR wires

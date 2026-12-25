@@ -146,7 +146,7 @@ def _effective_values(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Resolved value for every registry entry, env > settings > default.
 
-    The twelve :class:`WriteBehaviourConfig` fields go through
+    The :class:`WriteBehaviourConfig` fields go through
     :meth:`WriteBehaviourConfig.from_env_and_settings` -- the exact
     resolution ``trellis admin write-config`` and ``GET /api/version``
     already report, so this route stays in sync with those two surfaces
@@ -178,12 +178,16 @@ def _effective_values(
     the MCP server, the REST retrieve route and ``build_pack_builder``
     import them from too.
 
-    Returns ``(effective, parse_errors)``. ``WriteBehaviourConfig``'s own
-    twelve fields can't land in ``parse_errors``: every one of its
-    per-field helpers (``_truthy``, ``_min_confidence``, the clamps)
-    already degrades a garbage value to a default with a warning log,
-    never a raised exception. The three resolvers below make no such
-    promise -- ``resolve_auto_promote_overrides``,
+    Returns ``(effective, parse_errors)``. ``WriteBehaviourConfig``'s
+    per-field helpers (``_truthy``, ``_min_confidence``, the clamps) never
+    raise: almost every one degrades a garbage value to a default with a
+    warning log. The two completion budgets
+    (``memory_extraction_completion_tokens``,
+    ``reconcile_completion_tokens``) are the exception: an unusable value
+    resolves to ``None``, never to the default, because their enforcement
+    sites refuse it. Each such ``None`` lands in ``parse_errors`` with
+    :func:`_completion_budget_parse_error_reason`. The three resolvers
+    below make no never-raises promise -- ``resolve_auto_promote_overrides``,
     ``resolve_candidate_auto_promote_overrides`` and
     ``resolve_precedent_auto_demote_overrides`` do ``int(float(raw))`` (or
     raise a value-free ``ValueError`` on a bad ``mode``) on a non-blank
@@ -393,7 +397,30 @@ def _effective_values(
             continue
         for field, value in resolved.items():
             effective[f"{prefix}{field}"] = value
+    for name in _COMPLETION_BUDGET_FIELDS:
+        if effective.get(name) is None:
+            parse_errors[name] = _completion_budget_parse_error_reason()
     return effective, parse_errors
+
+
+#: The two ``WriteBehaviourConfig`` fields that resolve an unusable value to
+#: ``None`` rather than to a default (see :func:`_effective_values`).
+_COMPLETION_BUDGET_FIELDS = (
+    "memory_extraction_completion_tokens",
+    "reconcile_completion_tokens",
+)
+
+
+def _completion_budget_parse_error_reason() -> str:
+    """The fixed, value-free reason for an unusable completion budget.
+
+    The bad value can come from the environment or the settings store, so
+    the wording names neither, and it never carries the value itself.
+    """
+    return (
+        "configured value is not a whole number in range; "
+        "the calls this budget governs are refused until it is fixed"
+    )
 
 
 def _entry(

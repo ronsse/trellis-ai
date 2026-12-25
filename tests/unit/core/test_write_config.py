@@ -26,6 +26,7 @@ from trellis.core.write_config import (
     resolve_overridden_by,
     resolve_write_behaviour,
 )
+from trellis.errors import ConfigError
 from trellis.extract.memory_ingest_hook import memory_extraction_env_enabled
 from trellis.extract.trace_ingest_hook import (
     trace_extraction_enabled,
@@ -63,6 +64,8 @@ class TestDefaults:
             trace_extraction_min_confidence=None,
             reconcile_model="hermes3:8b",
             reconcile_timeout_s=20.0,
+            memory_extraction_completion_tokens=1000,
+            reconcile_completion_tokens=200,
         )
 
     def test_dataclass_defaults_match_empty_environment(self) -> None:
@@ -237,6 +240,129 @@ class TestReconcileKnobs:
     def test_model_override(self) -> None:
         env = {ENV_VAR_BY_FIELD["reconcile_model"]: "qwen2.5:7b"}
         assert WriteBehaviourConfig.from_env(env).reconcile_model == "qwen2.5:7b"
+
+
+#: Spelled out rather than read from ``ENV_VAR_BY_FIELD``: deployments set
+#: these names, so they are part of the contract (#1419).
+_BUDGET_ENV = {
+    "memory_extraction_completion_tokens": (
+        "TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS"
+    ),
+    "reconcile_completion_tokens": "TRELLIS_RECONCILE_COMPLETION_TOKENS",
+}
+_BUDGET_DEFAULT = {
+    "memory_extraction_completion_tokens": 1000,
+    "reconcile_completion_tokens": 200,
+}
+_BUDGET_READER = {
+    "memory_extraction_completion_tokens": (
+        write_config.memory_extraction_completion_tokens
+    ),
+    "reconcile_completion_tokens": write_config.reconcile_completion_tokens,
+}
+
+
+@pytest.mark.parametrize("field", sorted(_BUDGET_ENV))
+class TestCompletionTokenKnobs:
+    """The two LLM completion budgets (#1419): defaults unchanged, a usable
+    value honoured, an unusable one refused where it is used rather than
+    silently replaced by the default."""
+
+    def test_env_var_names_are_pinned(self, field: str) -> None:
+        assert ENV_VAR_BY_FIELD[field] == _BUDGET_ENV[field]
+
+    def test_unset_and_blank_are_the_shipped_default(self, field: str) -> None:
+        default = _BUDGET_DEFAULT[field]
+        assert getattr(WriteBehaviourConfig.from_env({}), field) == default
+        blank = {_BUDGET_ENV[field]: "  "}
+        assert getattr(WriteBehaviourConfig.from_env(blank), field) == default
+        assert _BUDGET_READER[field]() == _BUDGET_DEFAULT[field]
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [("1", 1), (" 4000 ", 4000), ("1000000", 1_000_000)]
+    )
+    def test_positive_integers_parse(
+        self, field: str, raw: str, expected: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = {_BUDGET_ENV[field]: raw}
+        assert getattr(WriteBehaviourConfig.from_env(env), field) == expected
+        monkeypatch.setenv(_BUDGET_ENV[field], raw)
+        assert _BUDGET_READER[field]() == expected
+
+    @pytest.mark.parametrize(
+        "raw", ["0", "-1", "abc", "1e3", "1000.5", "1000001", "99999999999"]
+    )
+    def test_unusable_values_are_refused_not_defaulted(
+        self, field: str, raw: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_config._parse_completion_tokens.cache_clear()
+        env = {_BUDGET_ENV[field]: raw}
+        with structlog.testing.capture_logs() as logs:
+            config = WriteBehaviourConfig.from_env(env)
+        # from_env never raises: it reports the refusal as None...
+        assert getattr(config, field) is None
+        assert [entry["event"] for entry in logs] == ["completion_tokens_invalid"]
+        # ...and the enforcement-site reader raises, naming the variable
+        # and never echoing the value.
+        monkeypatch.setenv(_BUDGET_ENV[field], raw)
+        with pytest.raises(ConfigError) as excinfo:
+            _BUDGET_READER[field]()
+        assert _BUDGET_ENV[field] in str(excinfo.value)
+        assert raw not in str(excinfo.value)
+
+    def test_the_env_ceiling_is_the_settings_ceiling(self, field: str) -> None:
+        """The settings PUT refuses above the ``SettingSpec`` maximum; the
+        environment path refuses at the same bound."""
+        from trellis.core.settings_registry import SETTINGS_REGISTRY
+
+        assert SETTINGS_REGISTRY[field].maximum == write_config.MAX_COMPLETION_TOKENS
+        top = str(write_config.MAX_COMPLETION_TOKENS)
+        over = str(write_config.MAX_COMPLETION_TOKENS + 1)
+        assert getattr(WriteBehaviourConfig.from_env({_BUDGET_ENV[field]: top}), field)
+        assert (
+            getattr(WriteBehaviourConfig.from_env({_BUDGET_ENV[field]: over}), field)
+            is None
+        )
+
+    def test_a_malformed_value_warns_once_not_once_per_read(self, field: str) -> None:
+        write_config._parse_completion_tokens.cache_clear()
+        env = {_BUDGET_ENV[field]: "lots"}
+        with structlog.testing.capture_logs() as logs:
+            for _ in range(5):
+                WriteBehaviourConfig.from_env(env)
+        assert [entry["event"] for entry in logs] == ["completion_tokens_invalid"]
+
+    def test_it_moves_only_its_own_field(self, field: str) -> None:
+        config = WriteBehaviourConfig.from_env({_BUDGET_ENV[field]: "4321"})
+        defaults = WriteBehaviourConfig().as_dict()
+        changed = {
+            name for name, value in config.as_dict().items() if value != defaults[name]
+        }
+        assert changed == {field}
+
+    def test_env_beats_settings_beats_default(self, field: str) -> None:
+        env = {_BUDGET_ENV[field]: "777"}
+        settings = {field: 555}
+        both = WriteBehaviourConfig.from_env_and_settings(settings=settings, env=env)
+        assert getattr(both, field) == 777
+        assert resolve_overridden_by(settings=settings, env=env)[field] == "env"
+        only = WriteBehaviourConfig.from_env_and_settings(settings=settings, env={})
+        assert getattr(only, field) == 555
+        assert resolve_overridden_by(settings=settings, env={})[field] == "settings"
+
+    def test_reader_follows_a_registry_settings_override(
+        self, field: str, tmp_path: Path
+    ) -> None:
+        registry = StoreRegistry(stores_dir=tmp_path)
+        SettingsStore(tmp_path / "settings.json").set(field, 2048)
+        assert _BUDGET_READER[field](registry) == 2048
+
+    def test_describe_reports_the_value_and_its_variable(self, field: str) -> None:
+        rows = WriteBehaviourConfig.from_env({_BUDGET_ENV[field]: "3000"}).describe()
+        (row,) = [r for r in rows if r["name"] == field]
+        assert row["env_var"] == _BUDGET_ENV[field]
+        assert row["value"] == 3000
+        assert row["default"] == _BUDGET_DEFAULT[field]
 
 
 class TestMinHashSeedBound:

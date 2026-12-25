@@ -78,6 +78,7 @@ import structlog
 from pydantic import Field, field_validator
 
 from trellis.core.base import TrellisModel
+from trellis.core.write_config import DEFAULT_RECONCILE_COMPLETION_TOKENS
 from trellis.llm.egress import may_reach_route
 from trellis.llm.routing import LLMConsumer
 from trellis.mcp.reconcile import (
@@ -168,7 +169,9 @@ LLMReconcileArm = LLMExtractionArm
 
 __all__ = ["LLMReconcileArm", "eval_reconcile_main", "load_arms", "run_eval"]
 
-_FINGERPRINT_HINT = " (kind, model, base_url, provider, local or reasoning_effort)"
+_FINGERPRINT_HINT = (
+    " (kind, model, base_url, provider, local, reasoning_effort or max_tokens)"
+)
 
 
 def load_sample(path: Path) -> list[ReconcileSample]:
@@ -236,8 +239,12 @@ def judge_with_llm(
     model_id: str,
     local: bool,
     timeout: float,
+    max_tokens: int = DEFAULT_RECONCILE_COMPLETION_TOKENS,
 ) -> CallResult:
-    """Production's reconcile judge on one pair, once its label admits the route."""
+    """Production's reconcile judge on one pair, once its label admits the route.
+
+    ``max_tokens`` is the completion budget sent; the default is production's.
+    """
     # The predicate itself, not the extraction module's ``may_send`` wrapper,
     # so the egress rule sees it in this module.
     if not may_reach_route(row.sensitivity or UNLABELLED_AS, local=local):
@@ -255,6 +262,7 @@ def judge_with_llm(
             candidate=candidate,
             timeout=timeout,
             model_id=model_id,
+            max_tokens=max_tokens,
         )
     except Exception as exc:
         # GRACEFUL-DEGRADATION: judge_reconcile catches every model problem
@@ -340,6 +348,7 @@ class ReconcileRunner:
             model_id=arm.model,
             local=self._locality[arm.name],
             timeout=self._timeout,
+            max_tokens=arm.completion_tokens(DEFAULT_RECONCILE_COMPLETION_TOKENS),
         )
 
 
