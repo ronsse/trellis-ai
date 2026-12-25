@@ -1278,6 +1278,42 @@ value, so retrying after a transient alias failure repairs the index. Alias
 maintenance remains fail-soft for that primary entity write; the backfill is
 strict and never reports `status: ok` when alias maintenance fails.
 
+### `trellis admin reextract-memories` (lost-extraction repair)
+
+Re-run entity extraction for memories `trellis analyze health` reports as lost (`memory_extraction.lost_document_ids`): stored, but with no entity extracted because the extraction call failed. Saving the memory again cannot repair it, because the exact-hash dedup answers "already exists". **Dry run by default**: without `--apply` no extractor is built, no LLM is called and nothing is written.
+
+```bash
+trellis admin reextract-memories [--doc-id <id> ...] [--lost] [--days <n>] [--limit <n>] [--apply] [--force] [--graph-scan-limit <n>] [--format text|json]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--doc-id` | — | A document to re-extract. Repeatable. |
+| `--lost` | off | Select what `analyze health` reports as lost, read through the same function (`lost_memory_documents`), uncapped and newest loss first. One of `--doc-id` / `--lost` is required (exit `2`). |
+| `--days` | `7` | The health window for `--lost`, as in `analyze health --days`. |
+| `--limit` | all | Consider at most this many documents (`--lost` ones first). |
+| `--apply` | off | Re-extract. Needs `TRELLIS_ENABLE_MEMORY_EXTRACTION` and an LLM route, as every save path does. |
+| `--force` | off | Re-extract a document an entity already links to. Can mint duplicates of the entities an earlier pass created. |
+| `--graph-scan-limit` | `20000` | Doc-linked graph nodes read for the already-extracted check. |
+
+Each document goes through `run_memory_extraction`, the function MCP `save_memory`, corpus sync and conversation ingest call, so the draft policy, the governed `MutationExecutor` batch and the `extraction.failed` telemetry are the save path's own. The audit identifier is `cli:admin-reextract-memories`; a conversation gets the conversation reader's participant names. The document row is only read: content, hash, tags, lifecycle and `updated_at` are untouched.
+
+**Eligible documents**, checked in this order, each refusal with its reason: `refused_not_found`, `refused_chunk` (a corpus chunk id), `refused_capture` (a `capture:` id; capture never extracts), `refused_not_a_memory` (no `memory.stored` event names the id), `refused_archived`, `refused_superseded`, `refused_labelled` (above what an undeclared route may carry, the skip every save path makes).
+
+**A second run is a no-op.** A document is `skipped_has_entities` when a node's id is the document id (the document-anchor node), that node has an edge, or a current node's `document_ids` names it (every fresh mint the draft policy stamps). A full link read that does not find the document cannot prove absence and is `refused_link_check_truncated`; raise `--graph-scan-limit`.
+
+**Statuses:** `would_reextract` (dry run), `reextracted`, `skipped_has_entities`, `refused_<reason>`, and `failed_<kind>`: `failed_extraction_disabled`, `failed_extractor_unavailable`, `failed_extractor_raised`, `failed_no_drafts`, or the `failure_kind` of the `extraction.failed` row the pass wrote (for example `failed_parse_error`, `failed_max_tokens_reached`, `failed_entities_not_written`). A failure does not stop the run; any `failed_*` makes `status: partial` and exit `5`, in both formats.
+
+**Spend basis.** `totals.eligible_documents` and `totals.eligible_characters` are the documents that would be (or were) sent, one extraction call each, and their characters. No price is assumed.
+
+**Health.** A document stops counting as lost once an `entity.created` event newer than its newest loss row links to it (its `entity_id` is the document id, or its `document_ids` names it), so a successful repair clears it from `lost_document_ids`; `memory_extraction.repaired_documents` counts those.
+
+**JSON output:**
+
+```json
+{"status": "ok", "dry_run": true, "documents": [{"doc_id": "01EXAMPLE", "status": "would_reextract", "entities_written": 0, "edges_written": 0, "characters": 412}], "totals": {"selected": 1, "not_considered": 0, "by_status": {"would_reextract": 1}, "eligible_documents": 1, "eligible_characters": 412, "entities_written": 0, "edges_written": 0, "failed": 0}, "lost_scan_truncated": false}
+```
+
 #### Document → content tags (opt-in)
 
 By default document ingestion writes no retrieval-shaping tags — the document is retrievable, but `PackBuilder`'s `tag_filters`, the `signal_quality="noise"` exclusion and the tag-derived importance boost have nothing to work with. Set `TRELLIS_ENABLE_CLASSIFY_ON_INGEST=1` (also accepts `true`/`yes`/`on`) to turn on **classify-on-write**: an inline, deterministic pass (structural + keyword-domain + source-system classifiers, no LLM, microseconds) that stamps `metadata.content_tags` and `metadata.auto_importance` as the document is written.

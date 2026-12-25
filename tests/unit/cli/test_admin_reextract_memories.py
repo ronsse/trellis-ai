@@ -2,7 +2,7 @@
 
 Real SQLite stores in a tmp config/data dir and the real save-memory extractor
 built by ``build_memory_extractor``; only the LLM client is a fake, installed
-through ``StoreRegistry.build_llm_client``. No real model is called.
+through the registry instance's ``build_llm_client``. No real model is called.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from trellis.extract.telemetry import reset_extraction_failure_state
 from trellis.llm.types import STOP_REASON_MAX_TOKENS, LLMResponse, TokenUsage
 from trellis.ops.write_health import summarize_backend_health
 from trellis.stores.base.event_log import Event, EventType
-from trellis.stores.registry import StoreRegistry
 from trellis_cli.admin import admin_app
 from trellis_cli.analyze import analyze_app
 from trellis_cli.stores import _get_registry, _reset_registry
@@ -84,17 +83,16 @@ def cli_env(tmp_path, monkeypatch) -> None:
 
 
 @pytest.fixture
-def fake_llm(monkeypatch) -> _FakeLLM:
+def fake_llm(cli_env: None, monkeypatch) -> _FakeLLM:
     llm = _FakeLLM()
-    monkeypatch.setattr(
-        StoreRegistry, "build_llm_client", lambda self, consumer=None: llm
-    )
+    _install(monkeypatch, llm)
     return llm
 
 
 def _install(monkeypatch, llm: _FakeLLM | None) -> None:
+    """Patch the CLI's cached registry instance, never the class (playbook 12)."""
     monkeypatch.setattr(
-        StoreRegistry, "build_llm_client", lambda self, consumer=None: llm
+        _get_registry(), "build_llm_client", lambda *, consumer=None: llm
     )
 
 
