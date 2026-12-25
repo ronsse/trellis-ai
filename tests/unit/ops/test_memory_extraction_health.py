@@ -287,3 +287,51 @@ class TestExtractionFailures:
             "model_identity_missing": 1
         }
         assert report.status == "ok"
+
+    def test_an_unknown_kind_counts_as_lost_and_warns(self, tmp_path: Path) -> None:
+        """A kind this reader has never heard of fails toward "lost"."""
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "kind_added_later", hours_ago=1, document_id="doc-u")
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.lost_extractions == 1
+        assert report.memory_extraction.lost_document_ids == ["doc-u"]
+        assert report.status == "warn"
+        assert any("kind_added_later 1" in r for r in report.reasons)
+
+    def test_lost_ids_are_newest_first_and_capped_at_twenty(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        for i in range(25):
+            # doc-00 is oldest, doc-24 newest.
+            _failure(log, "parse_error", hours_ago=30 - i, document_id=f"doc-{i:02d}")
+
+        report = summarize_memory_extraction(log, days=7)
+
+        assert report.lost_extractions == 25
+        assert report.lost_documents == 25
+        assert report.lost_document_ids == [f"doc-{i:02d}" for i in range(24, 4, -1)]
+
+    def test_a_truncated_failure_read_is_stated_and_warns(
+        self, tmp_path: Path
+    ) -> None:
+        """Other paths' rows can push a save_memory failure past the read cap."""
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=10, document_id="doc-lost")
+        for i in range(3):
+            _failure(
+                log,
+                "parse_error",
+                hours_ago=1,
+                document_id=f"t-{i}",
+                source_hint="trace",
+            )
+
+        report = summarize_backend_health(log, days=7, limit=3)
+
+        assert report.memory_extraction.failure_scan.truncated
+        assert report.memory_extraction.lost_extractions == 0
+        assert report.scan.truncated
+        assert report.status == "warn"

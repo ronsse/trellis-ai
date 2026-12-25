@@ -343,6 +343,8 @@ class TestRunMemoryExtraction:
         )
         assert len(failures) == 1
         assert failures[0].payload["failure_kind"] == "judged_op_correlation_failed"
+        # #1424: the row names the document, so a reader can find it.
+        assert failures[0].payload["document_id"] == "doc-264"
 
 
 class TestSkipDisciplineOnTheWire:
