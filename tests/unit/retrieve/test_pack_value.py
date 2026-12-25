@@ -1366,3 +1366,109 @@ def test_unrecognised_stamp_gets_its_own_bucket_after_the_known_ones() -> None:
 )
 def test_graph_selection_bucket(row: dict[str, Any], bucket: str) -> None:
     assert graph_selection_bucket(row) == bucket
+
+
+# ---------------------------------------------------------------------------
+# by_graph_seed_namespace: citations per serving, split by the seed path the
+# graph axis recorded on the item (``graph_seed_namespace``)
+# ---------------------------------------------------------------------------
+
+
+def _ns_row(item_id: str, *, selection: str, namespace: str | None) -> dict[str, Any]:
+    from trellis.retrieve.strategies import GRAPH_SEED_NAMESPACE_KEY
+
+    row = _row(item_id, strategy="graph", selection=selection)
+    if namespace is not None:
+        row[GRAPH_SEED_NAMESPACE_KEY] = namespace
+    return row
+
+
+def _namespace_window() -> _FakeEventLog:
+    """Six attributed packs, each with one row per seed-path shape.
+
+    Per pack ``pN``: a ``domain``-seeded entity (helpful), a ``tool``-seeded
+    entity (unhelpful), an ``alias``-seeded entity (ungraded), a seeded entity
+    from a build before the record existed (no key, helpful), a recency-window
+    entity, and a semantic document.
+    """
+    log = _FakeEventLog()
+    for n in range(6):
+        p = f"p{n}"
+        rows = [
+            _ns_row(f"{p}_d", selection=GRAPH_SELECTION_SEEDED, namespace="domain"),
+            _ns_row(f"{p}_t", selection=GRAPH_SELECTION_SEEDED, namespace="tool"),
+            _ns_row(f"{p}_a", selection=GRAPH_SELECTION_SEEDED, namespace="alias"),
+            _ns_row(f"{p}_old", selection=GRAPH_SELECTION_SEEDED, namespace=None),
+            _ns_row(
+                f"{p}_rw", selection=GRAPH_SELECTION_RECENCY_WINDOW, namespace=None
+            ),
+            _row(f"{p}_doc", strategy="semantic"),
+        ]
+        _emit_rows(log, p, rows)
+        _emit_feedback(log, p, helpful=[f"{p}_d", f"{p}_old"], unhelpful=[f"{p}_t"])
+    return log
+
+
+def test_seed_namespace_splits_servings_by_the_recorded_path() -> None:
+    from trellis.retrieve.pack_value import (
+        GRAPH_SEED_NAMESPACE_UNRECORDED,
+        GRAPH_SEED_NAMESPACE_UNSEEDED,
+    )
+
+    report = summarize_pack_value(_namespace_window(), days=30)
+    cells = {c.key: c for c in report.by_graph_seed_namespace}
+
+    assert (cells["domain"].servings, cells["domain"].helpful_servings) == (6, 6)
+    assert (cells["tool"].servings, cells["tool"].unhelpful_servings) == (6, 6)
+    assert (cells["alias"].servings, cells["alias"].unjudged_servings) == (6, 6)
+    # A row from before the record existed is counted, as unrecorded.
+    old = cells[GRAPH_SEED_NAMESPACE_UNRECORDED]
+    assert (old.servings, old.helpful_servings) == (6, 6)
+    assert cells[GRAPH_SEED_NAMESPACE_UNSEEDED].servings == 6
+    assert cells[GRAPH_SELECTION_NOT_GRAPH].servings == 6
+    assert cells["team"].servings == 0
+
+
+def test_seed_namespace_buckets_reconcile_to_the_total_and_drop_no_row() -> None:
+    report = summarize_pack_value(_namespace_window(), days=30)
+    assert report.attributed_servings == 36
+    assert (
+        sum(c.servings for c in report.by_graph_seed_namespace)
+        == report.attributed_servings
+        == sum(c.servings for c in report.by_graph_selection)
+    )
+
+
+def test_seed_namespace_buckets_have_a_fixed_order() -> None:
+    report = summarize_pack_value(_FakeEventLog(), days=30)
+    assert [c.key for c in report.by_graph_seed_namespace] == [
+        "domain",
+        "team",
+        "artifact",
+        "agent",
+        "tool",
+        "alias",
+        "caller",
+        "seed_ids",
+        "bare_id",
+        "unattributed",
+        "unrecorded",
+        "(recency window)",
+        GRAPH_SELECTION_NOT_GRAPH,
+    ]
+
+
+def test_holdout_pack_is_dropped_from_seed_namespace() -> None:
+    log = _namespace_window()
+    _emit_rows(
+        log,
+        "held",
+        [_ns_row("held_d", selection=GRAPH_SELECTION_SEEDED, namespace="domain")],
+        holdout=True,
+        holdout_rate=0.5,
+    )
+    _emit_feedback(log, "held", unhelpful=["held_d"])
+
+    report = summarize_pack_value(log, days=30)
+    domain = {c.key: c for c in report.by_graph_seed_namespace}["domain"]
+    assert (domain.servings, domain.unhelpful_servings) == (6, 0)

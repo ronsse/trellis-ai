@@ -1113,6 +1113,27 @@ class TestValue:
         # An empty bucket prints its counts and refuses only its rates.
         assert "refused (n<5)" in rendered
 
+    def test_rows_without_a_seed_record_count_as_unrecorded(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        """These rows predate ``graph_seed_namespace``: counted, never dropped."""
+        self._seed_graph_selection_packs(temp_stores, 6)
+        result = runner.invoke(app, ["analyze", "value", "--format", "json"])
+        assert result.exit_code == 0
+        data = json.loads(result.stdout.strip())
+
+        cells = {c["key"]: c for c in data["by_graph_seed_namespace"]}
+        assert cells["unrecorded"]["servings"] == 8
+        assert cells["(recency window)"]["servings"] == 6
+        assert cells["(not graph axis)"]["servings"] == 6
+        assert sum(c["servings"] for c in cells.values()) == data["attributed_servings"]
+
+        text = runner.invoke(app, ["analyze", "value"], env={"COLUMNS": "200"})
+        assert text.exit_code == 0
+        rendered = plain(text.stdout)
+        assert "Citations per serving by graph seed namespace" in rendered
+        assert "unrecorded" in rendered
+
     def test_text_omits_the_graph_selection_table_when_nothing_was_served(
         self,
     ) -> None:
