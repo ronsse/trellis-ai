@@ -45,9 +45,14 @@ extraction record, read without a window by
 the comparison ``analyze health`` makes:
 
 * **lost** (a loss row with no strictly newer success row): eligible, whatever
-  links to it. A loss means that pass wrote nothing, so any entity linked to
-  the document came from another writer (``save_knowledge`` evidence, a caller
-  ``entity.create``, another memory's reply) and proves nothing;
+  links to it. A loss means that pass wrote nothing, so an entity linked to
+  the document normally came from another writer (``save_knowledge``
+  evidence, a caller ``entity.create``, another memory's reply) and proves
+  nothing. The one exception is history: a loss recorded before success rows
+  existed, followed by a successful pass on that older build, also reads as
+  lost, and re-extracting it mints its entities again. Each row therefore
+  carries ``linked_entities`` so a dry run shows which lost documents to
+  inspect first;
 * **succeeded** (a success row and no loss row at or after it):
   ``skipped_not_lost``. This is what makes a second run a no-op, including a
   run whose only write upserted an entity that already existed and so left no
@@ -176,6 +181,11 @@ class ReextractOutcome:
     characters: int = 0
     #: Whether the stored content was handed to the extractor on this run.
     sent: bool = False
+    #: A lost document that some graph entity already links to. Usually the
+    #: link is another writer's, but a loss recorded before success rows
+    #: existed, followed by a successful pass on that older build, reads as
+    #: lost too, and re-extracting it mints its entities a second time.
+    linked_entities: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """The JSON row for this document."""
@@ -185,6 +195,7 @@ class ReextractOutcome:
             "entities_written": self.entities_written,
             "edges_written": self.edges_written,
             "characters": self.characters,
+            "linked_entities": self.linked_entities,
         }
 
 
@@ -356,6 +367,9 @@ class _Run:
             if skip is not None:
                 outcome.status = skip
                 return outcome
+            outcome.linked_entities = state == "lost" and _has_linked_entities(
+                registry, doc_id, self._linked
+            )
         if not self._apply:
             return outcome
         failure = self._ensure_extractor()

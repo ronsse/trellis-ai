@@ -132,6 +132,8 @@ def _render(payload: dict[str, Any], *, console: Console) -> None:
             written = (
                 f" ({row['entities_written']} entities, {row['edges_written']} edges)"
             )
+        if row.get("linked_entities"):
+            written += " [yellow](already has linked entities; inspect first)[/yellow]"
         console.print(f"  {escape(row['doc_id'])}  {escape(row['status'])}{written}")
     console.print(
         f"  Selected {totals['selected']}"

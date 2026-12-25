@@ -1302,7 +1302,7 @@ Each document goes through `run_memory_extraction`, the function MCP `save_memor
 
 **What is skipped** turns first on the document's own extraction record, read without a window:
 
-- **Lost** (a loss row with no strictly newer `extraction.succeeded` row): eligible, whatever links to it. The pass that lost it wrote nothing, so an entity linked to it came from another writer (`save_knowledge` evidence, a caller `entity.create`, another memory's reply) and proves nothing.
+- **Lost** (a loss row with no strictly newer `extraction.succeeded` row): eligible, whatever links to it. The pass that lost it wrote nothing, so an entity linked to it came from another writer (`save_knowledge` evidence, a caller `entity.create`, another memory's reply) and proves nothing. One exception, from history: a loss recorded by a build that wrote no `extraction.succeeded` rows, followed by a successful pass on that same older build, still reads as lost, and re-extracting it mints its entities a second time. Every document row carries `linked_entities` (`true` for a lost document some graph entity already links to), and text mode marks those rows: inspect them in the dry run before `--apply`, and pass `--doc-id` for the ones you mean.
 - **Succeeded** (an `extraction.succeeded` row and no loss at or after it): `skipped_not_lost`. This makes a second run a no-op, including a run whose only write upserted an entity that already existed.
 - **Neither row** (a memory saved with extraction off, before success rows existed, or a corpus document synced without `--extract`, which `--doc-id` reaches): `skipped_has_entities` when a node's id is the document id (the document-anchor node), that node has an edge, or a current node's `document_ids` names it; `refused_link_check_truncated` when that link read came back full without finding it (raise `--graph-scan-limit`); eligible otherwise.
 
@@ -1319,7 +1319,7 @@ Each document goes through `run_memory_extraction`, the function MCP `save_memor
 **JSON output:**
 
 ```json
-{"status": "ok", "dry_run": true, "documents": [{"doc_id": "01EXAMPLE", "status": "would_reextract", "entities_written": 0, "edges_written": 0, "characters": 412}], "totals": {"selected": 1, "not_considered": 0, "by_status": {"would_reextract": 1}, "eligible_documents": 1, "eligible_characters": 412, "sent_documents": 0, "sent_characters": 0, "entities_written": 0, "edges_written": 0, "failed": 0}, "lost_scan_truncated": false}
+{"status": "ok", "dry_run": true, "documents": [{"doc_id": "01EXAMPLE", "status": "would_reextract", "entities_written": 0, "edges_written": 0, "characters": 412, "linked_entities": false}], "totals": {"selected": 1, "not_considered": 0, "by_status": {"would_reextract": 1}, "eligible_documents": 1, "eligible_characters": 412, "sent_documents": 0, "sent_characters": 0, "entities_written": 0, "edges_written": 0, "failed": 0}, "lost_scan_truncated": false}
 ```
 
 #### Document → content tags (opt-in)

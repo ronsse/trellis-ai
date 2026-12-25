@@ -614,6 +614,25 @@ class TestForeignWritesNeitherHideNorBlockALoss:
     must still repair it rather than skip it as already extracted.
     """
 
+    def test_a_lost_document_with_a_link_is_flagged_in_the_dry_run(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        _lose("mem-d", monkeypatch)
+        _lose("mem-e", monkeypatch)
+        _create({"entity_type": "Concept", "name": "x", "document_ids": ["mem-d"]})
+
+        code, payload = _invoke("--lost")
+
+        assert code == 0
+        assert _statuses(payload) == {
+            "mem-d": "would_reextract",
+            "mem-e": "would_reextract",
+        }
+        flagged = {
+            row["doc_id"]: row["linked_entities"] for row in payload["documents"]
+        }
+        assert flagged == {"mem-d": True, "mem-e": False}
+
     def _assert_still_lost_and_repairable(self, doc_id: str, monkeypatch) -> None:
         assert doc_id in _lost_ids()
         llm = _FakeLLM()
