@@ -314,9 +314,7 @@ class TestExtractionFailures:
         assert report.lost_documents == 25
         assert report.lost_document_ids == [f"doc-{i:02d}" for i in range(24, 4, -1)]
 
-    def test_a_truncated_failure_read_is_stated_and_warns(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_truncated_failure_read_is_stated_and_warns(self, tmp_path: Path) -> None:
         """Other paths' rows can push a save_memory failure past the read cap."""
         log = SQLiteEventLog(tmp_path / "e.db")
         _failure(log, "parse_error", hours_ago=10, document_id="doc-lost")
