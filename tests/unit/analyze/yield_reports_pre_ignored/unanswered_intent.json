@@ -1,0 +1,101 @@
+{
+ "groups": [
+  {
+   "answered": 2,
+   "domains": [
+    "invented-domain"
+   ],
+   "example_pack_ids": [
+    "p3",
+    "p4",
+    "p5"
+   ],
+   "graded": 6,
+   "intent_families": [
+    "general_context"
+   ],
+   "key": "invented request about the widget frobnicator",
+   "label": "invented request about the widget frobnicator",
+   "mean_rating": 0.5599999999999999,
+   "packs": 6,
+   "rated_packs": 5,
+   "unanswered": 4,
+   "unanswered_empty": 0,
+   "unanswered_helpful_cited": 3,
+   "unanswered_helpful_cited_single": 3,
+   "unanswered_named_unhelpful": 2,
+   "unanswered_none_helpful": 1,
+   "unanswered_not_named_unhelpful": 2,
+   "ungraded": 0
+  },
+  {
+   "answered": 1,
+   "domains": [
+    "invented-domain"
+   ],
+   "example_pack_ids": [
+    "p7",
+    "p10",
+    "p11"
+   ],
+   "graded": 4,
+   "intent_families": [
+    "general_context"
+   ],
+   "key": "invented request about teapot calibration",
+   "label": "invented request about teapot calibration",
+   "mean_rating": 0.22499999999999998,
+   "packs": 5,
+   "rated_packs": 4,
+   "unanswered": 3,
+   "unanswered_empty": 0,
+   "unanswered_helpful_cited": 1,
+   "unanswered_helpful_cited_single": 1,
+   "unanswered_named_unhelpful": 1,
+   "unanswered_none_helpful": 2,
+   "unanswered_not_named_unhelpful": 2,
+   "ungraded": 1
+  }
+ ],
+ "limits": {
+  "answered_without_helpful": 0,
+  "decided_success_contradicts_rating": 1,
+  "feedback_events": 12,
+  "feedback_outside_scan": 0,
+  "feedback_without_pack": 1,
+  "feedback_without_verdict": 0,
+  "groups_beyond_top": 0,
+  "groups_hidden_below_min": 0,
+  "holdout_feedback_dropped": 1,
+  "holdout_packs_dropped": 1,
+  "packs": 11,
+  "packs_with_conflicting_verdicts": 1,
+  "packs_with_multiple_verdicts": 1,
+  "packs_without_intent": 0,
+  "statements": [
+   "The grouping key is the intent text case-folded with punctuation and whitespace collapsed; paraphrases of one request are separate groups.",
+   "Ungraded packs are not unanswered: no feedback with a verdict named them, which says nothing about whether they helped.",
+   "When several feedback rows grade one pack, the latest row with a verdict decides; conflicting rows are counted, not resolved.",
+   "unanswered_not_named_unhelpful means no grader named a served item unhelpful; feedback without item ids (the CLI and POST /feedback family) names none, so it is not evidence the items were fine.",
+   "A pack from a build that wrote no injected_items rows reads as having served nothing (unanswered_empty).",
+   "unanswered_none_helpful and answered_without_helpful mean no grader named a served item helpful; the CLI and POST /feedback family names no items, so an answered pack graded only that way lands in answered_without_helpful, and an unanswered one in unanswered_none_helpful, or in unanswered_empty if it served nothing."
+  ],
+  "ungraded_packs": 1
+ },
+ "min_unanswered": 0,
+ "redacted": false,
+ "top": 20,
+ "totals": {
+  "answered": 3,
+  "graded": 10,
+  "groups": 2,
+  "packs": 11,
+  "unanswered": 7,
+  "unanswered_empty": 0,
+  "unanswered_helpful_cited": 4,
+  "unanswered_helpful_cited_single": 4,
+  "unanswered_none_helpful": 3,
+  "ungraded": 1
+ },
+ "window_days": 30
+}

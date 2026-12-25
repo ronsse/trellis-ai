@@ -1190,6 +1190,7 @@ def _print_graph_selection_axis(
     table.add_column("helpful", justify="right")
     table.add_column("unhelpful", justify="right")
     table.add_column("no verdict", justify="right")
+    table.add_column("of which ignored", justify="right")
     table.add_column("helpful/serving", justify="right")
     table.add_column("unhelpful/serving", justify="right")
     refused = f"[dim]refused (n<{minimum})[/dim]"
@@ -1208,6 +1209,7 @@ def _print_graph_selection_axis(
             str(cell.helpful_servings),
             str(cell.unhelpful_servings),
             str(cell.unjudged_servings),
+            str(cell.ignored_servings),
             helpful_rate,
             unhelpful_rate,
         )
@@ -1230,6 +1232,7 @@ def _print_tier_axis(cells: list[Any], *, minimum: int) -> None:
     table.add_column("helpful", justify="right")
     table.add_column("unhelpful", justify="right")
     table.add_column("no verdict", justify="right")
+    table.add_column("of which ignored", justify="right")
     table.add_column("no verdict share", justify="right")
     refused = f"[dim]refused (n<{minimum})[/dim]"
     for cell in cells:
@@ -1247,6 +1250,7 @@ def _print_tier_axis(cells: list[Any], *, minimum: int) -> None:
             f"{cell.helpful_tokens:,}",
             f"{cell.unhelpful_tokens:,}",
             f"{cell.unjudged_tokens:,}",
+            f"{cell.ignored_tokens:,}",
             share,
         )
     console.print(table)
@@ -2409,6 +2413,11 @@ def value(
         f"pack-targeted feedback events cited items; "
         f"{report.flat_packs}/{report.packs} packs were attributable"
     )
+    console.print(
+        f"    [dim]{report.feedback_rows_with_ignored_field} feedback event(s) "
+        f"carried ignored_item_ids at all; {report.pack_targeted_ignored_only} "
+        "cited only ignored ids and attribute nothing.[/dim]"
+    )
     if report.sectioned_packs_excluded:
         console.print(
             f"    [dim]{report.sectioned_packs_excluded} sectioned pack(s) "
@@ -2424,7 +2433,8 @@ def value(
         )
         console.print(
             f"  [dim]Raw counts: {report.helpful_tokens:,} cited-helpful of "
-            f"{report.injected_tokens:,} injected tokens.[/dim]"
+            f"{report.injected_tokens:,} injected tokens; "
+            f"{report.ignored_tokens:,} named ignored.[/dim]"
         )
     else:
         frac = report.useful_token_fraction or 0.0
@@ -2438,6 +2448,12 @@ def value(
         console.print(
             f"    cited unhelpful: {report.unhelpful_token_fraction or 0.0:.1%}"
             f"   no verdict: {report.unjudged_token_fraction or 0.0:.1%}"
+        )
+        console.print(
+            f"    of the no-verdict tokens, named ignored: "
+            f"{report.ignored_token_fraction or 0.0:.1%} of injected "
+            f"({report.ignored_tokens:,} tokens; read and not used, not a "
+            "verdict of noise)"
         )
         _print_value_bounds(report, lower=frac)
         if report.dollars_per_cited_item is not None:
@@ -2699,7 +2715,9 @@ def memory_yield(
             f"unhelpful {row.graded_unhelpful}, mixed {row.mixed}, "
             f"served ungraded {row.served_ungraded}, "
             f"never served {row.never_served}; tokens served "
-            f"{row.tokens_served:g}, helpful {row.tokens_helpful:g}"
+            f"{row.tokens_served:g}, helpful {row.tokens_helpful:g}; "
+            f"ignored {row.graded_ignored} ({row.ignored_servings} servings, "
+            f"{row.served_ungraded_ignored} of the ungraded)"
         )
     lim = report.limits
     console.print()
@@ -2710,7 +2728,9 @@ def memory_yield(
         f"{lim.feedback_events} feedback "
         f"event(s) named no item; {lim.unattributed_servings} serving(s) of "
         f"items not created in the window; {lim.stray_citations} stray "
-        "citation(s).[/dim]"
+        f"citation(s). {lim.feedback_with_ignored_field} feedback event(s) "
+        f"carried ignored_item_ids at all; {lim.ignored_stray_citations} "
+        "ignored id(s) not served by their pack.[/dim]"
     )
     for statement in lim.statements:
         console.print(f"  [dim]note: {escape(statement)}[/dim]")
@@ -2751,14 +2771,16 @@ def _print_capture_breakdown(block: CaptureBreakdown) -> None:
                 f"{row.graded_helpful} ({row.helpful_servings} servings), "
                 f"unhelpful {row.graded_unhelpful} ({row.unhelpful_servings} "
                 f"servings), mixed {row.mixed}, never served {row.never_served}; "
-                f"tokens served {row.tokens_served:g}"
+                f"tokens served {row.tokens_served:g}; ignored "
+                f"{row.graded_ignored} ({row.ignored_servings} servings)"
             )
     console.print("  [bold]cross[/bold]")
     for cell in block.cross:
         console.print(
             f"    {escape(cell.session_kind)} x {escape(cell.duplication)}: "
             f"created {cell.created}, served {cell.served}, helpful servings "
-            f"{cell.helpful_servings}, unhelpful servings {cell.unhelpful_servings}"
+            f"{cell.helpful_servings}, unhelpful servings {cell.unhelpful_servings}, "
+            f"ignored servings {cell.ignored_servings}"
         )
     dup = block.duplication
     console.print(
@@ -2799,7 +2821,8 @@ def _print_trace_yield(traces: TraceYield) -> None:
             f"{row.served} ({row.servings} servings), helpful "
             f"{row.graded_helpful}, unhelpful {row.graded_unhelpful}, mixed "
             f"{row.mixed}, served ungraded {row.served_ungraded}, never served "
-            f"{row.never_served}"
+            f"{row.never_served}; ignored {row.graded_ignored} "
+            f"({row.ignored_servings} servings)"
         )
     forms = ", ".join(
         f"{escape(form)} {count}" for form, count in traces.servings_by_form.items()
@@ -2938,6 +2961,8 @@ def unanswered_intents(
             f"empty {group.unanswered_empty}; "
             f"named unhelpful {group.unanswered_named_unhelpful}, "
             f"none named unhelpful {group.unanswered_not_named_unhelpful}; "
+            f"named ignored {group.unanswered_named_ignored}, "
+            f"none named ignored {group.unanswered_not_named_ignored}; "
             f"mean rating {mean}; seen {escape(group.first_seen or '?')} to "
             f"{escape(group.last_seen or '?')}"
         )
@@ -2961,7 +2986,9 @@ def unanswered_intents(
         f"{lim.packs_with_multiple_verdicts} multiply graded pack(s) "
         f"conflict; {lim.answered_without_helpful} answered pack(s) with no "
         f"served item named helpful; {lim.decided_success_contradicts_rating} "
-        "deciding row(s) whose success contradicts their rating.[/dim]"
+        "deciding row(s) whose success contradicts their rating; "
+        f"{lim.feedback_with_ignored_field} feedback event(s) carried "
+        "ignored_item_ids at all.[/dim]"
     )
     for statement in lim.statements:
         console.print(f"  [dim]note: {escape(statement)}[/dim]")
