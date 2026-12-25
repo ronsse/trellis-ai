@@ -29,9 +29,14 @@ class FeedbackRecordHandler:
     Forwarding the join key alone would therefore have made a governed
     ``rating=0.9`` join as a *failed* delivery — a wrong signal reaching
     the loop, which is worse than the unjoinable silence it replaced. The
-    derivation is :data:`~trellis.feedback.models.SUCCESS_RATING_THRESHOLD`,
-    the same one :meth:`PackFeedback.from_agent_signal` applies, so the
-    two feedback families cannot disagree about what a given rating means.
+    derivation is ``rating >= SUCCESS_RATING_THRESHOLD``
+    (:data:`~trellis.feedback.models.SUCCESS_RATING_THRESHOLD`), the rule
+    :meth:`PackFeedback.from_agent_signal` applies to an explicit rating
+    sent without ``success``. The two families can still disagree: that
+    method keeps an explicit ``success`` beside a rating as sent, where this
+    handler always derives it, and it fails a rating it *derived* from the
+    cited ids exactly at the threshold (``0.5``), which this inclusive
+    comparison passes.
 
     This path still carries no per-item attribution — the governed
     command schema has no place for it, and the surfaces that do (the MCP
