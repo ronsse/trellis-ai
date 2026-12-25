@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Mapping
 from typing import Any
 
 import typer
 from rich.markup import escape
 
 from trellis.retrieve.builder_factory import (
+    GRAPH_SEED_NAMESPACES_INVALID,
     SEMANTIC_AXIS_NOTES,
     build_pack_builder,
     describe_axes,
@@ -74,6 +76,17 @@ def _doc_preview(doc: dict[str, Any], width: int) -> str:
     """One-line preview from a document search result — whitespace collapsed."""
     text = doc.get("snippet") or doc.get("content") or ""
     return " ".join(text.split())[:width]
+
+
+def _print_seed_namespaces_fallback(console: Any, axes: Mapping[str, Any]) -> None:
+    """One line when the pack was built with the default seed namespaces."""
+    if axes.get("graph_seed_namespaces_state") != GRAPH_SEED_NAMESPACES_INVALID:
+        return
+    console.print(
+        "  [yellow]Graph seed namespaces: TRELLIS_GRAPH_SEED_NAMESPACES "
+        "is unusable, so this pack was built with the default list "
+        "(graph_seed_namespaces_state: invalid_fallback_default).[/yellow]"
+    )
 
 
 @retrieve_app.command()
@@ -213,6 +226,7 @@ def pack(
         # a list is a note the reader of a long list never reaches.
         if axis_note:
             console.print(f"  [yellow]{axis_note}[/yellow]")
+        _print_seed_namespaces_fallback(console, axes)
         note = format_withholding_note(withholding)
         if note:
             console.print(f"  [yellow]{note}[/yellow]")

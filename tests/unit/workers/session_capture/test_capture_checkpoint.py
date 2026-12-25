@@ -1487,6 +1487,12 @@ class TestAnUnlandedRecordKeepsItsVerdict:
 
         assert _superseded_by(registry, self._NEIGHBOUR) == third
         assert report.supersessions_failed == 0
+        # The claim is dropped before the stamp is tried, so no refusal is
+        # logged: keeping it whenever the target names *any* successor, not
+        # this row, would reach apply_supersessions and be refused there.
+        assert report.supersessions_refused == 0
+        refusals = [w for w in report.warnings if "supersede" in str(w.get("kind"))]
+        assert refusals == []
 
     def test_the_bypass_counts_no_failure_for_a_target_deleted_since(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
