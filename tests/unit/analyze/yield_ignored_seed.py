@@ -213,7 +213,9 @@ def seed(registry: StoreRegistry) -> None:
     _feedback(registry, "p8", rating=0.2, helpful=("p8_b",), ignored=("p8_a",))
     # p9: never graded.
     # p10: an ignored id the pack never served, beside a helpful one.
-    _feedback(registry, "p10", rating=0.2, helpful=("p10_a",), ignored=("zz_not_served",))
+    _feedback(
+        registry, "p10", rating=0.2, helpful=("p10_a",), ignored=("zz_not_served",)
+    )
     # p11: unhelpful and ignored on different items; failure.
     _feedback(
         registry, "p11", rating=0.0, unhelpful=("p11_a",), ignored=("p11_b", "p11_c")

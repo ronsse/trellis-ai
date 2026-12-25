@@ -163,7 +163,7 @@ def test_value_axes_and_tiers_sum_to_the_headline(seeded: dict[str, Any]) -> Non
 
 
 def _value_report(registry: StoreRegistry) -> Any:
-    from trellis.retrieve.pack_value import summarize_pack_value  # noqa: PLC0415
+    from trellis.retrieve.pack_value import summarize_pack_value
 
     return summarize_pack_value(registry.operational.event_log, days=30)
 
@@ -211,8 +211,9 @@ def test_memory_yield_counts_ignored_servings_independently(
     seeded: dict[str, Any],
 ) -> None:
     totals = seeded["memory_yield"]["totals"]
-    # p0_c; p1_a (row + chunk), p1_b; p2_a, p2_c; p4_c, p4_d; p5_a, p5_b;
-    # p11_b, p11_c. The trace serving goes to the trace block.
+    # Ignored servings, by pack: one in p0, three in p1 (p1_a as a row and
+    # as its chunk, plus p1_b), two each in p2, p4, p5 and p11. The trace
+    # serving goes to the trace block.
     assert totals["ignored_servings"] == 12
     assert totals["graded_ignored"] == 11
     # p1_a is also helpful and p2_a also unhelpful, so not "ungraded".
@@ -245,7 +246,7 @@ def test_memory_yield_counts_ignored_servings_independently(
 def test_memory_yield_helpful_and_ignored_on_one_id_count_in_both(
     registry: StoreRegistry,
 ) -> None:
-    from trellis.analyze.memory_yield import summarize_memory_yield  # noqa: PLC0415
+    from trellis.analyze.memory_yield import summarize_memory_yield
 
     seed_set._put_doc(registry, "k_a", 0)
     seed_set._pack(registry, "k", ["k_a"], intent="i")
@@ -262,7 +263,7 @@ def test_memory_yield_helpful_and_ignored_on_one_id_count_in_both(
 def test_memory_yield_legacy_rows_read_as_zero_ignored(
     registry: StoreRegistry,
 ) -> None:
-    from trellis.analyze.memory_yield import summarize_memory_yield  # noqa: PLC0415
+    from trellis.analyze.memory_yield import summarize_memory_yield
 
     seed_set._put_doc(registry, "k_a", 0)
     seed_set._pack(registry, "k", ["k_a"], intent="i")
@@ -299,7 +300,7 @@ def test_unanswered_splits_by_named_ignored(seeded: dict[str, Any]) -> None:
 
 
 def test_unanswered_ignored_is_unioned_across_rows(registry: StoreRegistry) -> None:
-    from trellis.analyze.unanswered_intents import (  # noqa: PLC0415
+    from trellis.analyze.unanswered_intents import (
         summarize_unanswered_intents,
     )
 
@@ -328,9 +329,7 @@ def test_text_output_prints_ignored_beside_unhelpful(registry: StoreRegistry) ->
     value = runner.invoke(app, ["analyze", "value", "--no-meta-trace"])
     assert value.exit_code == 0, value.output
     assert "ignored" in plain(value.output)
-    yield_out = runner.invoke(
-        app, ["analyze", "memory-yield", "--no-meta-trace"]
-    )
+    yield_out = runner.invoke(app, ["analyze", "memory-yield", "--no-meta-trace"])
     assert yield_out.exit_code == 0, yield_out.output
     assert "ignored 11" in plain(yield_out.output)
     unanswered = runner.invoke(
