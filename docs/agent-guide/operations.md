@@ -4799,6 +4799,31 @@ demotion gate, promotion or precedents reads them, and `analyze trend` does not
 carry them. `tests/unit/retrieve/test_pack_value_implicit.py` pins this: only
 `pack_value`, the CLI and the API route may name the new surface.
 
+**The ignored verdict (report-only).** `record_feedback` can name a served item
+in `ignored_item_ids`: read and not used, which is not a claim that it was
+noise. It is counted *inside* the unjudged bucket, so no existing number moves:
+`ignored_tokens` is the part of `unjudged_tokens` a grader named ignored, with
+`ignored_token_fraction` (over injected tokens) beside it, `ignored_tokens` on
+every `by_*` axis cell, `ignored_items` / `ignored_tokens` on each `by_tier` row
+and `ignored_servings` / `ignored_per_serving` on each `by_graph_selection`
+bucket (the text tables print it as "of which ignored"). Verdicts are unioned
+over every row naming the pack and ranked helpful > unhelpful > ignored >
+unjudged, the rule the report already used for helpful against unhelpful, so
+an id named helpful anywhere is never counted ignored. The population is the
+headline's (attributed packs); a pack graded with ignored ids only is not
+attributed and is counted in `pack_targeted_ignored_only`.
+`useful_token_fraction_judged` keeps its `helpful / judged` denominator;
+`useful_token_fraction_judged_with_ignored` is `helpful / (judged +
+ignored)`, the conditional over every token a grader said anything about.
+`feedback_rows_with_ignored_field` counts the rows whose payload carries the
+key at all. The writer omits it when it has no ids, and no row from before
+the field existed carries it, so a zero means "not recorded", not "none
+ignored"; such a row reads as zero ignored and is otherwise read as before.
+The ignored ids are read by a collector private to `pack_value`, never by
+`collect_pack_verdicts`, so replay and the learning readers are unchanged, and
+the demotion gate, noise tagging, promotion, advisories and replay do not read
+it (`tests/unit/analyze/test_yield_reports_ignored.py`).
+
 ### `trellis analyze judged-outcomes`
 
 Read-only join from each judged memory operation to what followed it.
@@ -4861,6 +4886,21 @@ feedback are dropped and counted in `limits`. An item named both helpful and
 unhelpful counts in both and in `mixed`. `limits` also counts feedback with no
 item ids (so `served_ungraded` is not read as unhelpful), stray citations, and
 servings of items not created in the window, by item type.
+
+**Ignored (report-only).** An id named in `ignored_item_ids` (read and not
+used, not a verdict of noise) is counted beside helpful and unhelpful and folded
+into neither: `ignored_servings`, `graded_ignored` (items with at least one),
+`tokens_ignored`, and `served_ungraded_ignored` (the part of `served_ungraded`
+a grader named ignored), on every path, trace and capture row (`cross` cells
+carry `ignored_servings` and `graded_ignored`). As helpful and unhelpful
+already do here, each claim counts on its own: an id named helpful by one row
+and ignored by another counts in both, and `mixed` stays helpful-and-unhelpful.
+Ignored ids are unioned per pack over every row, an ignored-only row included;
+that row still counts in `feedback_without_item_ids`, which is unchanged.
+`limits.feedback_with_ignored_field` counts the rows that carry the key at all
+(zero means not recorded, not none ignored) and
+`limits.ignored_stray_citations` the ignored ids a pack did not serve, apart
+from `stray_citations`. Nothing that acts on feedback reads these fields.
 
 A trace's `trace-summary:<id>` document is a document row, counted under the
 embed worker's path (`worker:embed-traces`, or `source_system:trellis-trace`
@@ -4991,6 +5031,15 @@ is not what their `rating` gives at the threshold, which
 `PackFeedback.from_agent_signal` allows when a caller sends both, and when a
 rating derived from an even split of cited ids is `0.5`). The verdict still
 reads `success` first.
+
+A third split, independent of both, counts the served unanswered packs where
+a grader named a served item in `ignored_item_ids` (read and not used, not a
+verdict of noise): `unanswered_named_ignored` and
+`unanswered_not_named_ignored` per group, `totals.unanswered_named_ignored`.
+Ignored ids are unioned over every row naming the pack, as helpful and
+unhelpful ids are, and a pack can be in all three splits at once.
+`limits.feedback_with_ignored_field` counts the rows that carry the key at all,
+so zero reads as "not recorded". The fields are report-only.
 
 Because agents rarely word a request the same way twice, intent grouping can
 leave almost every group with one pack. `--group-by domain` keys on the

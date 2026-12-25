@@ -48,6 +48,31 @@ _GOLDEN = Path(__file__).parent / "pack_value_pre_implicit.json"
 #: pinned byte for byte. ``by_graph_seed_namespace`` is the per-seed-namespace
 #: split added beside ``by_graph_selection``.
 _NEW_KEYS = ("implicit", "by_tier", "by_graph_seed_namespace")
+#: Added later by the ignored-verdict count, at any depth; stripped so this pin
+#: keeps its pre-implicit golden. Its own differential lives in
+#: ``tests/unit/analyze/test_yield_reports_ignored.py``.
+_IGNORED_KEYS = frozenset(
+    {
+        "ignored_tokens",
+        "ignored_token_fraction",
+        "useful_token_fraction_judged_with_ignored",
+        "feedback_rows_with_ignored_field",
+        "pack_targeted_ignored_only",
+        "ignored_servings",
+        "ignored_per_serving",
+        "ignored_items",
+    }
+)
+
+
+def _without_ignored(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _without_ignored(v) for k, v in value.items() if k not in _IGNORED_KEYS
+        }
+    if isinstance(value, list):
+        return [_without_ignored(v) for v in value]
+    return value
 
 
 def _put(
@@ -222,7 +247,7 @@ def _seed_pin_scenario(log: _FakeEventLog) -> None:
 
 
 def _pre_existing(report: pack_value.PackValueReport) -> str:
-    dump = report.model_dump()
+    dump = _without_ignored(report.model_dump())
     return json.dumps({k: v for k, v in dump.items() if k not in _NEW_KEYS})
 
 
@@ -239,9 +264,9 @@ def test_existing_fields_are_byte_identical_to_the_pre_change_reader() -> None:
     report = _report(log)
 
     assert _pre_existing(report) == _GOLDEN.read_text(encoding="utf-8").strip()
-    assert set(report.model_dump()) - set(json.loads(_GOLDEN.read_text())) == set(
-        _NEW_KEYS
-    )
+    assert set(_without_ignored(report.model_dump())) - set(
+        json.loads(_GOLDEN.read_text())
+    ) == set(_NEW_KEYS)
     # The pin is not vacuous: the new blocks have content from the same log.
     assert report.implicit.fetched_items > 0
     assert {cell.tier for cell in report.by_tier if cell.items} >= {"body", "pointer"}

@@ -120,6 +120,39 @@ metric, and no caller in ``learning/``, ``classify/`` or the promotion and
 demotion paths may read them (``tests/unit/retrieve/test_pack_value_implicit.py``
 pins it). A missing fetch is an absence of evidence, and "demotion requires
 evidence of unhelpfulness, never absence of evidence of helpfulness".
+
+**The ignored verdict, report-only.** Feedback can also name a served item in
+``ignored_item_ids``: read and not used, which is not a claim that it was
+noise. Nothing above counted it, so an ignored item sat in ``unjudged_tokens``
+with the items nobody mentioned. It is now counted as its own number,
+*inside* the unjudged bucket rather than beside it, so no existing field
+moves: :attr:`PackValueReport.ignored_tokens` (and ``ignored_tokens`` /
+``ignored_items`` / ``ignored_servings`` on each axis cell) is the part of
+``unjudged_tokens`` some grader named ignored.
+
+* **Precedence** is the rule the report already applies to helpful against
+  unhelpful, extended by one rank: verdicts are unioned over every row that
+  names the pack, and a serving is helpful if any row named it helpful, else
+  unhelpful if any named it unhelpful, else ignored if any named it ignored,
+  else unjudged. An explicit verdict always outranks "not used".
+* **Population.** The headline's own: attributed packs (those with at least
+  one helpful or unhelpful citation). A pack graded only with ignored ids is
+  not attributed, exactly as before; it is counted in
+  :attr:`PackValueReport.pack_targeted_ignored_only` instead.
+* **Rates.** ``useful_token_fraction_judged`` keeps its denominator
+  (helpful + unhelpful). ``useful_token_fraction_judged_with_ignored`` is
+  ``helpful / (helpful + unhelpful + ignored)``: the conditional reading over
+  every token a grader said anything about.
+* **Old rows.** A payload carries ``ignored_item_ids`` only when the writer
+  had ids to record (and no row from before the field existed carries it), so
+  a missing key reads as zero ignored and the row is otherwise read as ever.
+  :attr:`PackValueReport.feedback_rows_with_ignored_field` says how many rows
+  carried the key at all, so "none ignored" can be told from "not recorded".
+* The ignored ids are collected by a private reader of this module, never by
+  :func:`collect_pack_verdicts`, which the replay, learning and trend
+  readers share: what they read is unchanged, and nothing that acts on
+  feedback sees the new count
+  (``tests/unit/analyze/test_yield_reports_ignored.py`` pins it).
 """
 
 from __future__ import annotations
@@ -356,6 +389,10 @@ class GraphSelectionBreakdown(TrellisModel):
     unjudged_per_serving: float | None = None
     suppressed: bool = False
     suppressed_reason: str = ""
+    #: Of :attr:`unjudged_servings`, those a grader named ignored. Report-only.
+    ignored_servings: int = 0
+    #: ``ignored_servings / servings``, refused when the other rates are.
+    ignored_per_serving: float | None = None
 
 
 class ValueBreakdown(TrellisModel):
@@ -399,6 +436,9 @@ class ValueBreakdown(TrellisModel):
     judged_token_coverage: float | None = None
     suppressed: bool = False
     suppressed_reason: str = ""
+    #: Of :attr:`unjudged_tokens`, those on servings a grader named ignored.
+    #: Report-only; see the module docstring.
+    ignored_tokens: int = 0
 
 
 class TierBreakdown(TrellisModel):
@@ -435,6 +475,10 @@ class TierBreakdown(TrellisModel):
     share_of_unjudged_tokens: float | None = None
     suppressed: bool = False
     suppressed_reason: str = ""
+    #: Of :attr:`unjudged_items` / :attr:`unjudged_tokens`, the servings a
+    #: grader named ignored. Report-only.
+    ignored_items: int = 0
+    ignored_tokens: int = 0
 
 
 class ImplicitSignals(TrellisModel):
@@ -720,6 +764,26 @@ class PackValueReport(TrellisModel):
     #: chars/token heuristic ``trellis analyze cost`` prices.
     estimator: str = "estimate_4_chars_per_token"
 
+    # -- The ignored verdict (report-only; see the module docstring) -----
+    #: Of :attr:`unjudged_tokens`, the tokens on servings a grader named in
+    #: ``ignored_item_ids`` and no grader named helpful or unhelpful.
+    ignored_tokens: int = 0
+    #: ``ignored_tokens / injected_tokens``. ``None`` when suppressed.
+    ignored_token_fraction: float | None = None
+    #: ``helpful_tokens / (judged_tokens + ignored_tokens)``: the conditional
+    #: reading over every token a grader said anything about. ``None`` when
+    #: suppressed or when that denominator is zero.
+    #: :attr:`useful_token_fraction_judged` keeps its own denominator.
+    useful_token_fraction_judged_with_ignored: float | None = None
+    #: Feedback events whose payload carries an ``ignored_item_ids`` list at
+    #: all (an empty one included). Zero means "not recorded", not "none
+    #: ignored": the writer omits the key when it has no ids.
+    feedback_rows_with_ignored_field: int = 0
+    #: Pack-targeted feedback citing ignored ids and no helpful or unhelpful
+    #: one: a subset of :attr:`pack_targeted_uncited`, whose packs are not
+    #: attributed and so are in no token count above.
+    pack_targeted_ignored_only: int = 0
+
 
 def _fraction(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
@@ -822,6 +886,7 @@ def summarize_pack_value(
     pack_targeted_unjoined = verdicts["targeted_unjoined"]
 
     attributed_ids = sorted(set(helpful_by_pack) | set(unhelpful_by_pack))
+    ignored = _collect_ignored(feedback_events, flat_packs)
 
     tally = _accumulate(
         attributed_ids,
@@ -829,6 +894,7 @@ def summarize_pack_value(
         helpful_by_pack=helpful_by_pack,
         unhelpful_by_pack=unhelpful_by_pack,
         families_by_pack=families_by_pack,
+        ignored_by_pack=ignored.by_pack,
     )
     totals = tally["totals"]
     by_strategy = tally["by_strategy"]
@@ -942,6 +1008,15 @@ def summarize_pack_value(
         attributed_servings=sum(cell.servings for cell in by_graph_selection),
         implicit=implicit,
         by_tier=_finalize_tiers(by_tier, thin=thin, unjudged=unjudged),
+        ignored_tokens=totals["ignored"],
+        ignored_token_fraction=(
+            None if thin else _fraction(totals["ignored"], injected)
+        ),
+        useful_token_fraction_judged_with_ignored=(
+            None if thin else _fraction(totals["helpful"], judged + totals["ignored"])
+        ),
+        feedback_rows_with_ignored_field=ignored.rows_with_field,
+        pack_targeted_ignored_only=ignored.targeted_only,
         notes=_build_notes(
             attributed_packs=attributed_packs,
             sectioned=sectioned,
@@ -1023,6 +1098,44 @@ def collect_pack_verdicts(
     }
 
 
+@dataclass
+class _Ignored:
+    """The ``ignored_item_ids`` claims, unioned per pack."""
+
+    by_pack: dict[str, set[str]]
+    rows_with_field: int
+    targeted_only: int
+
+
+def _collect_ignored(
+    feedback_events: list[Any], flat_packs: Mapping[str, Mapping[str, Any]]
+) -> _Ignored:
+    """Union every row's ``ignored_item_ids`` per joined pack.
+
+    Deliberately apart from :func:`collect_pack_verdicts`, which the replay,
+    learning and trend readers share: they must keep reading exactly what
+    they read before the ignored count existed. Every row naming a joined
+    pack contributes, an ignored-only row included, as every row contributes
+    its helpful and unhelpful ids to a pack that is attributed.
+    """
+    by_pack: dict[str, set[str]] = defaultdict(set)
+    rows_with_field = targeted_only = 0
+    for feedback in iter_feedback_rows(feedback_events):
+        if feedback.ignored_item_ids is None:
+            continue
+        rows_with_field += 1
+        pack_id = feedback.pack_id
+        if not pack_id or not feedback.ignored_item_ids:
+            continue
+        if not (feedback.helpful_item_ids or feedback.unhelpful_item_ids):
+            targeted_only += 1
+        if pack_id in flat_packs:
+            by_pack[pack_id] |= set(feedback.ignored_item_ids)
+    return _Ignored(
+        by_pack=by_pack, rows_with_field=rows_with_field, targeted_only=targeted_only
+    )
+
+
 class _Axis:
     """One breakdown axis: its cells, and the packs that reached each cell.
 
@@ -1073,7 +1186,13 @@ class _GraphSelectionAxis:
         self._seen: set[tuple[str, str]] = set()
 
     def charge(
-        self, pack_id: str, item_id: str, row: Mapping[str, Any], verdict: str
+        self,
+        pack_id: str,
+        item_id: str,
+        row: Mapping[str, Any],
+        verdict: str,
+        *,
+        ignored: bool = False,
     ) -> None:
         # ``(pack, item)`` is the serving. A pack dedups by id, so a repeat
         # is not expected; skipping it keeps the unit true if one appears.
@@ -1092,6 +1211,7 @@ class _GraphSelectionAxis:
             cell.unhelpful_servings += 1
         else:
             cell.unjudged_servings += 1
+            cell.ignored_servings += int(ignored)
 
     def finalize(self) -> list[GraphSelectionBreakdown]:
         known = [self._cells[key] for key in self._buckets]
@@ -1112,10 +1232,17 @@ class _GraphSelectionAxis:
                 cell.unhelpful_servings, cell.servings
             )
             cell.unjudged_per_serving = _fraction(cell.unjudged_servings, cell.servings)
+            cell.ignored_per_serving = _fraction(cell.ignored_servings, cell.servings)
         return [*known, *extra]
 
 
-def _charge_cells(cells: tuple[ValueBreakdown, ...], tokens: int, verdict: str) -> None:
+def _charge_cells(
+    cells: tuple[ValueBreakdown, ...],
+    tokens: int,
+    verdict: str,
+    *,
+    ignored: bool = False,
+) -> None:
     """Add one item's tokens to every axis cell it belongs to."""
     for cell in cells:
         cell.injected_tokens += tokens
@@ -1125,6 +1252,8 @@ def _charge_cells(cells: tuple[ValueBreakdown, ...], tokens: int, verdict: str) 
             cell.unhelpful_tokens += tokens
         else:
             cell.unjudged_tokens += tokens
+            if ignored:
+                cell.ignored_tokens += tokens
 
 
 def _accumulate(
@@ -1134,9 +1263,14 @@ def _accumulate(
     helpful_by_pack: Mapping[str, set[str]],
     unhelpful_by_pack: Mapping[str, set[str]],
     families_by_pack: Mapping[str, str],
+    ignored_by_pack: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
-    """Sum injected tokens into helpful / unhelpful / unjudged, per axis."""
-    totals = {"injected": 0, "helpful": 0, "unhelpful": 0}
+    """Sum injected tokens into helpful / unhelpful / unjudged, per axis.
+
+    ``ignored`` is a sub-count of unjudged: a serving no grader named helpful
+    or unhelpful and some grader named in ``ignored_item_ids``.
+    """
+    totals = {"injected": 0, "helpful": 0, "unhelpful": 0, "ignored": 0}
     strategy_axis, type_axis, namespace_axis = _Axis(), _Axis(), _Axis()
     graph_axis = _GraphSelectionAxis()
     seed_namespace_axis = _GraphSelectionAxis(
@@ -1151,6 +1285,7 @@ def _accumulate(
     for pack_id in attributed_ids:
         helpful = helpful_by_pack.get(pack_id, set())
         unhelpful = unhelpful_by_pack.get(pack_id, set())
+        ignored_ids = (ignored_by_pack or {}).get(pack_id, set())
         family = families_by_pack.get(pack_id, "(none)")
         family_cell = by_family.setdefault(family, ValueBreakdown(key=family))
         family_cell.attributed_packs += 1
@@ -1173,6 +1308,8 @@ def _accumulate(
                 verdict = "unhelpful"
             else:
                 verdict = "unjudged"
+            # The lowest rank: only a serving with no explicit verdict.
+            ignored = verdict == "unjudged" and item_id in ignored_ids
 
             _charge_cells(
                 (
@@ -1185,11 +1322,15 @@ def _accumulate(
                 ),
                 tokens,
                 verdict,
+                ignored=ignored,
             )
-            graph_axis.charge(pack_id, item_id, raw, verdict)
-            seed_namespace_axis.charge(pack_id, item_id, raw, verdict)
+            graph_axis.charge(pack_id, item_id, raw, verdict, ignored=ignored)
+            seed_namespace_axis.charge(pack_id, item_id, raw, verdict, ignored=ignored)
             _charge_tier(
-                tier_cells[served_tier(raw, flat_packs[pack_id])], tokens, verdict
+                tier_cells[served_tier(raw, flat_packs[pack_id])],
+                tokens,
+                verdict,
+                ignored=ignored,
             )
 
             totals["injected"] += tokens
@@ -1198,6 +1339,8 @@ def _accumulate(
                 distinct_helpful.add(item_id)
             elif verdict == "unhelpful":
                 totals["unhelpful"] += tokens
+            elif ignored:
+                totals["ignored"] += tokens
 
         strays = (helpful | unhelpful) - served
         cited_not_served += len(strays)
@@ -1277,7 +1420,9 @@ def served_tier(row: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
     return TIER_UNKNOWN
 
 
-def _charge_tier(cell: TierBreakdown, tokens: int, verdict: str) -> None:
+def _charge_tier(
+    cell: TierBreakdown, tokens: int, verdict: str, *, ignored: bool = False
+) -> None:
     """Add one serving to its tier, by the rule ``_charge_cells`` applies."""
     cell.items += 1
     cell.injected_tokens += tokens
@@ -1290,6 +1435,9 @@ def _charge_tier(cell: TierBreakdown, tokens: int, verdict: str) -> None:
     else:
         cell.unjudged_items += 1
         cell.unjudged_tokens += tokens
+        if ignored:
+            cell.ignored_items += 1
+            cell.ignored_tokens += tokens
 
 
 def _finalize_tiers(

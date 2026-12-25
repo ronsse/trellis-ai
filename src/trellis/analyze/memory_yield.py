@@ -70,6 +70,21 @@ served id in ``helpful_item_ids`` (``unhelpful_item_ids``); named both ways it
 counts in both and in ``mixed``. Feedback with no item ids grades nothing, so
 ``served_ungraded`` is not a verdict of unhelpfulness.
 
+**Ignored, report-only.** Feedback can also name a served id in
+``ignored_item_ids`` (read and not used, not a claim it was noise). It is
+counted beside the two verdicts and folded into neither: ``ignored_servings``,
+``graded_ignored``, ``tokens_ignored``, and ``served_ungraded_ignored`` (the
+part of ``served_ungraded`` some grader named ignored). The rule is the one
+helpful and unhelpful already follow here: each claim counts on its own, so a
+serving named helpful by one row and ignored by another counts in both, and
+``mixed`` stays helpful-and-unhelpful. Ignored ids are unioned per pack over
+every row naming it, an ignored-only row included (such a row still counts in
+``feedback_without_item_ids``, which is unchanged). A payload without the key
+reads as zero ignored and is otherwise read as ever;
+``limits.feedback_with_ignored_field`` counts the rows that carry it at all.
+Nothing that acts on feedback reads these fields
+(``tests/unit/analyze/test_yield_reports_ignored.py``).
+
 **Capture breakdown.** Opt-in (``capture_breakdown=True``), a second view of
 the :data:`SESSION_CAPTURE_PATH` row: the same documents split by the kind of
 session that produced them (:func:`session_kind`, read from
@@ -274,6 +289,12 @@ class PathYield(TrellisModel):
     tokens_helpful: float = 0
     tokens_unhelpful: float = 0
     servings_without_token_estimate: int = 0
+    #: Report-only ignored counts; see the module docstring.
+    graded_ignored: int = 0
+    ignored_servings: int = 0
+    tokens_ignored: float = 0
+    #: Of ``served_ungraded``, items some grader named ignored.
+    served_ungraded_ignored: int = 0
 
 
 class YieldLimits(TrellisModel):
@@ -292,6 +313,12 @@ class YieldLimits(TrellisModel):
     documents_scanned: int = 0
     documents_without_created_at: int = 0
     statements: list[str] = Field(default_factory=lambda: list(_LIMIT_STATEMENTS))
+    #: Feedback rows whose payload carries an ``ignored_item_ids`` list at
+    #: all; zero means "not recorded", not "none ignored".
+    feedback_with_ignored_field: int = 0
+    #: Ignored ids a pack's graders named that the pack did not serve, per
+    #: (pack, distinct id). Kept apart from ``stray_citations``.
+    ignored_stray_citations: int = 0
 
 
 class TraceYieldRow(TrellisModel):
@@ -308,6 +335,9 @@ class TraceYieldRow(TrellisModel):
     mixed: int = 0
     served_ungraded: int = 0
     never_served: int = 0
+    graded_ignored: int = 0
+    ignored_servings: int = 0
+    served_ungraded_ignored: int = 0
 
 
 class TraceYield(TrellisModel):
@@ -346,6 +376,10 @@ class CaptureYieldRow(TrellisModel):
     tokens_helpful: float = 0
     tokens_unhelpful: float = 0
     servings_without_token_estimate: int = 0
+    graded_ignored: int = 0
+    ignored_servings: int = 0
+    tokens_ignored: float = 0
+    served_ungraded_ignored: int = 0
 
 
 class CaptureCrossRow(TrellisModel):
@@ -360,6 +394,8 @@ class CaptureCrossRow(TrellisModel):
     unhelpful_servings: int = 0
     graded_helpful: int = 0
     graded_unhelpful: int = 0
+    ignored_servings: int = 0
+    graded_ignored: int = 0
 
 
 class CaptureDuplication(TrellisModel):
@@ -485,6 +521,8 @@ class _Doc:
     tokens_helpful: float = 0
     tokens_unhelpful: float = 0
     untokened: int = 0
+    ignored: int = 0
+    tokens_ignored: float = 0
 
 
 @dataclass
@@ -493,6 +531,7 @@ class _TraceTally:
     servings: int = 0
     helpful: int = 0
     unhelpful: int = 0
+    ignored: int = 0
 
 
 @dataclass
@@ -500,6 +539,9 @@ class _Verdicts:
     helpful: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     unhelpful: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     without_ids: int = 0
+    #: Report-only; read by nothing but the counts it fills.
+    ignored: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    with_ignored_field: int = 0
 
 
 def summarize_memory_yield(
@@ -578,6 +620,11 @@ def summarize_memory_yield(
         )
         for pid in set(verdicts.helpful) | set(verdicts.unhelpful)
     )
+    limits.feedback_with_ignored_field = verdicts.with_ignored_field
+    limits.ignored_stray_citations = sum(
+        len(ids - served_by_pack.get(pid, {}).keys())
+        for pid, ids in verdicts.ignored.items()
+    )
 
     unattributed: Counter[str] = Counter()
     for pack_id, rows in served_by_pack.items():
@@ -588,17 +635,25 @@ def summarize_memory_yield(
                 doc = docs.get(parent) if parent is not None else None
             is_helpful = item_id in verdicts.helpful.get(pack_id, ())
             is_unhelpful = item_id in verdicts.unhelpful.get(pack_id, ())
+            is_ignored = item_id in verdicts.ignored.get(pack_id, ())
             credited = traces is not None and traces.credit(
                 item_id,
                 helpful=is_helpful,
                 unhelpful=is_unhelpful,
                 owned_by_document=doc is not None,
+                ignored=is_ignored,
             )
             if doc is None:
                 if not credited:
                     unattributed[item_type or "(none)"] += 1
                 continue
-            _add_serving(doc, tokens, helpful=is_helpful, unhelpful=is_unhelpful)
+            _add_serving(
+                doc,
+                tokens,
+                helpful=is_helpful,
+                unhelpful=is_unhelpful,
+                ignored=is_ignored,
+            )
     limits.unattributed_servings = sum(unattributed.values())
     limits.unattributed_servings_by_item_type = dict(sorted(unattributed.items()))
 
@@ -741,7 +796,13 @@ class _TraceLedger:
     owned_by_documents: int = 0
 
     def credit(
-        self, item_id: str, *, helpful: bool, unhelpful: bool, owned_by_document: bool
+        self,
+        item_id: str,
+        *,
+        helpful: bool,
+        unhelpful: bool,
+        owned_by_document: bool,
+        ignored: bool = False,
     ) -> bool:
         """Credit one ``(pack_id, item_id)`` serving; whether a trace took it."""
         named = trace_form(item_id)
@@ -754,6 +815,7 @@ class _TraceLedger:
         tally.servings += 1
         tally.helpful += int(helpful)
         tally.unhelpful += int(unhelpful)
+        tally.ignored += int(ignored)
         self.by_form[form] += 1
         self.owned_by_documents += int(owned_by_document)
         return True
@@ -802,6 +864,7 @@ def _accumulate_trace(target: TraceYieldRow, tally: _TraceTally) -> None:
     target.servings += tally.servings
     target.helpful_servings += tally.helpful
     target.unhelpful_servings += tally.unhelpful
+    target.ignored_servings += tally.ignored
     if not tally.servings:
         target.never_served += 1
         return
@@ -810,6 +873,10 @@ def _accumulate_trace(target: TraceYieldRow, tally: _TraceTally) -> None:
     target.graded_unhelpful += int(tally.unhelpful > 0)
     target.mixed += int(tally.helpful > 0 and tally.unhelpful > 0)
     target.served_ungraded += int(not tally.helpful and not tally.unhelpful)
+    target.graded_ignored += int(tally.ignored > 0)
+    target.served_ungraded_ignored += int(
+        tally.ignored > 0 and not tally.helpful and not tally.unhelpful
+    )
 
 
 def _served_ids(
@@ -844,6 +911,12 @@ def _served_ids(
 def _collect_verdicts(feedback: Iterable[Event]) -> _Verdicts:
     verdicts = _Verdicts()
     for row in iter_feedback_rows(feedback):
+        if row.ignored_item_ids is not None:
+            # Read before the helpful/unhelpful filter so an ignored-only row
+            # still names its items; that filter and its count are unchanged.
+            verdicts.with_ignored_field += 1
+            if row.pack_id and row.ignored_item_ids:
+                verdicts.ignored[row.pack_id] |= set(row.ignored_item_ids)
         helpful = set(row.helpful_item_ids)
         unhelpful = set(row.unhelpful_item_ids)
         if not (helpful or unhelpful):
@@ -857,7 +930,12 @@ def _collect_verdicts(feedback: Iterable[Event]) -> _Verdicts:
 
 
 def _add_serving(
-    doc: _Doc, tokens: float | None, *, helpful: bool, unhelpful: bool
+    doc: _Doc,
+    tokens: float | None,
+    *,
+    helpful: bool,
+    unhelpful: bool,
+    ignored: bool = False,
 ) -> None:
     doc.servings += 1
     if tokens is None:
@@ -870,6 +948,9 @@ def _add_serving(
     if unhelpful:
         doc.unhelpful += 1
         doc.tokens_unhelpful += spent
+    if ignored:
+        doc.ignored += 1
+        doc.tokens_ignored += spent
 
 
 def _rollup(docs: Iterable[_Doc]) -> tuple[list[PathYield], PathYield]:
@@ -894,6 +975,8 @@ def _accumulate(target: PathYield | CaptureYieldRow, doc: _Doc) -> None:
     target.tokens_helpful += doc.tokens_helpful
     target.tokens_unhelpful += doc.tokens_unhelpful
     target.servings_without_token_estimate += doc.untokened
+    target.ignored_servings += doc.ignored
+    target.tokens_ignored += doc.tokens_ignored
     if not doc.servings:
         target.never_served += 1
         return
@@ -902,6 +985,10 @@ def _accumulate(target: PathYield | CaptureYieldRow, doc: _Doc) -> None:
     target.graded_unhelpful += int(doc.unhelpful > 0)
     target.mixed += int(doc.helpful > 0 and doc.unhelpful > 0)
     target.served_ungraded += int(not doc.helpful and not doc.unhelpful)
+    target.graded_ignored += int(doc.ignored > 0)
+    target.served_ungraded_ignored += int(
+        doc.ignored > 0 and not doc.helpful and not doc.unhelpful
+    )
 
 
 def session_kind(subagent: bool | None, session_id: str | None) -> tuple[str, str]:
@@ -1038,10 +1125,12 @@ def _accumulate_cross(target: CaptureCrossRow, doc: _Doc) -> None:
     target.servings += doc.servings
     target.helpful_servings += doc.helpful
     target.unhelpful_servings += doc.unhelpful
+    target.ignored_servings += doc.ignored
     if doc.servings:
         target.served += 1
         target.graded_helpful += int(doc.helpful > 0)
         target.graded_unhelpful += int(doc.unhelpful > 0)
+        target.graded_ignored += int(doc.ignored > 0)
 
 
 def _parse_time(value: object) -> datetime | None:
