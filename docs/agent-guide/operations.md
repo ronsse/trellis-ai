@@ -4806,7 +4806,8 @@ noise. It is counted *inside* the unjudged bucket, so no existing number moves:
 `ignored_token_fraction` (over injected tokens) beside it, `ignored_tokens` on
 every `by_*` axis cell, `ignored_items` / `ignored_tokens` on each `by_tier` row
 and `ignored_servings` / `ignored_per_serving` on each `by_graph_selection`
-bucket (the text tables print it as "of which ignored"). Verdicts are unioned
+and `by_graph_seed_namespace` bucket (the text tables print it as "of which
+ignored"). Verdicts are unioned
 over every row naming the pack and ranked helpful > unhelpful > ignored >
 unjudged, the rule the report already used for helpful against unhelpful, so
 an id named helpful anywhere is never counted ignored. The population is the
