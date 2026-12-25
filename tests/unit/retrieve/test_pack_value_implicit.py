@@ -44,8 +44,10 @@ from trellis.stores.sqlite.event_log import SQLiteEventLog
 _T0 = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
 _SINCE = _T0 - timedelta(days=1)
 _GOLDEN = Path(__file__).parent / "pack_value_pre_implicit.json"
-#: Added to the report by this change; every other key is pinned byte for byte.
-_NEW_KEYS = ("implicit", "by_tier")
+#: Added to the report since the golden was captured; every other key is
+#: pinned byte for byte. ``by_graph_seed_namespace`` is the per-seed-namespace
+#: split added beside ``by_graph_selection``.
+_NEW_KEYS = ("implicit", "by_tier", "by_graph_seed_namespace")
 
 
 def _put(
