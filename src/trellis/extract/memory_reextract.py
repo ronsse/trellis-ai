@@ -40,8 +40,9 @@ is the reason code:
   graph.
 
 **Already done.** Whether a document is skipped turns first on its own
-extraction record (:func:`~trellis.ops.memory_extraction_health.memory_extraction_outcome`,
-the comparison ``analyze health`` makes, read without a window):
+extraction record, read without a window by
+:func:`~trellis.ops.memory_extraction_health.memory_extraction_outcome` with
+the comparison ``analyze health`` makes:
 
 * **lost** (a loss row with no strictly newer success row): eligible, whatever
   links to it. A loss means that pass wrote nothing, so any entity linked to

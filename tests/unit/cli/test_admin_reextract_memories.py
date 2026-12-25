@@ -667,7 +667,9 @@ class TestForeignWritesNeitherHideNorBlockALoss:
                 "edges": [],
             }
         )
-        written = _save("mem-m", "Follow-up to note mem-d.", _FakeLLM(reply), monkeypatch)
+        written = _save(
+            "mem-m", "Follow-up to note mem-d.", _FakeLLM(reply), monkeypatch
+        )
         assert written[0] >= 1
 
         self._assert_still_lost_and_repairable("mem-d", monkeypatch)

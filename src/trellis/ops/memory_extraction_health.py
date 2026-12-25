@@ -356,7 +356,9 @@ def _repaired_documents(
 ) -> tuple[set[str], ScanCoverage]:
     """Lost documents whose own extraction succeeded after their newest loss."""
     if not newest_loss_at:
-        return set(), ScanCoverage()
+        # Nothing to clear, so no read: an exact zero, not an unknown total,
+        # which would blank the report's merged ``matched``.
+        return set(), ScanCoverage(scanned=0, matched=0, dropped=0)
     scan = scan_events(
         event_log,
         event_type=EventType.EXTRACTION_SUCCEEDED,

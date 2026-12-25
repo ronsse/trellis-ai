@@ -546,11 +546,12 @@ _ALLOWED_UNREADABLE_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
         5,
         _PASSTHROUGH_REASON,
     ),
+    # Two: the batch's Commands, and the extraction.succeeded row's label.
     (
         "src/trellis/extract/memory_ingest_hook.py",
         "run_memory_extraction",
         "requested_by",
-    ): (1, _PASSTHROUGH_REASON),
+    ): (2, _PASSTHROUGH_REASON),
     (
         "src/trellis/extract/trace_ingest_hook.py",
         "extract_trace_batch",

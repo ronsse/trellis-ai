@@ -539,9 +539,7 @@ class TestRepairClearsALoss:
         assert report.lost_document_ids == ["doc-a"]
         assert report.repaired_documents == 0
 
-    def test_a_success_row_at_the_same_instant_stays_lost(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_success_row_at_the_same_instant_stays_lost(self, tmp_path: Path) -> None:
         log = SQLiteEventLog(tmp_path / "e.db")
         _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
         _success(log, hours_ago=3, document_id="doc-a")
@@ -603,6 +601,18 @@ class TestRepairClearsALoss:
         # The oldest success row fell off the capped read: still lost, and said.
         assert report.lost_document_ids == ["doc-a"]
         assert report.repair_scan.truncated is True
+
+    def test_no_loss_leaves_the_merged_scan_total_known(self, tmp_path: Path) -> None:
+        # Only an unrelated row in the window: the repair read is skipped, and
+        # its coverage must not blank the report's merged ``matched``.
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _row(log, "available", hours_ago=1)
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.repair_scan.matched == 0
+        assert report.scan.matched is not None
+        assert report.scan.dropped == 0
 
     def test_lost_memory_documents_is_uncapped(self, tmp_path: Path) -> None:
         from trellis.ops.memory_extraction_health import lost_memory_documents
