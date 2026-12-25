@@ -296,10 +296,15 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
                     # The stamp rewrites the target's lifecycle record, so it
                     # goes only to one that still reads as current, as in
                     # _repair_supersession. The row keeps its stored claim.
+                    # A target already stamped with this very row as its
+                    # successor keeps the claim too: an earlier checkpoint
+                    # applied it for a twin, and re-applying the same link is
+                    # what a single pass does (#1417).
                     target = doc_store.get(target_id)
-                    if (
-                        target is None
-                        or lifecycle_state_of(target.get("metadata")) != "current"
+                    target_meta = target.get("metadata") if target else None
+                    if target is None or (
+                        lifecycle_state_of(target_meta) != "current"
+                        and declared_successor(target_meta) != candidate.doc_id
                     ):
                         candidate.supersedes_doc_id = None
                 survivors.append(candidate)

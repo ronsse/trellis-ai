@@ -1521,8 +1521,12 @@ def _sort_written_ids(
             continue
         try:
             stored = doc_store.get(doc_id) is not None
-        except Exception:
-            logger.warning("capture_written_id_unread", doc_id=doc_id)
+        except Exception as exc:
+            logger.warning(
+                "capture_written_id_unread",
+                doc_id=doc_id,
+                error_type=type(exc).__name__,
+            )
             stored = False
         (writes.reput_doc_ids if stored else writes.created_doc_ids).add(doc_id)
 
