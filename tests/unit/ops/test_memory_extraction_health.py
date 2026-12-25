@@ -466,14 +466,39 @@ def _entity(
     )
 
 
-class TestRepairClearsALoss:
-    """A later entity linked to a lost memory is the repair's evidence."""
+def _success(
+    event_log: SQLiteEventLog,
+    *,
+    hours_ago: float,
+    document_id: str,
+    source_hint: str = "save_memory",
+) -> None:
+    event_log.append(
+        Event(
+            event_type=EventType.EXTRACTION_SUCCEEDED,
+            source="memory_extraction",
+            entity_id=document_id,
+            entity_type="document",
+            occurred_at=_now() - timedelta(hours=hours_ago),
+            payload={
+                "document_id": document_id,
+                "source_hint": source_hint,
+                "requested_by": "cli:admin-reextract-memories",
+                "commands_succeeded": 1,
+                "commands_refused": 0,
+            },
+        )
+    )
 
-    def test_an_entity_linked_after_the_loss_clears_it(self, tmp_path: Path) -> None:
+
+class TestRepairClearsALoss:
+    """Only the document's own success row, strictly newer, clears a loss."""
+
+    def test_a_success_row_after_the_loss_clears_it(self, tmp_path: Path) -> None:
         log = SQLiteEventLog(tmp_path / "e.db")
         _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
         _failure(log, "max_tokens_reached", hours_ago=2, document_id="doc-b")
-        _entity(log, hours_ago=1, document_ids=("doc-a",))
+        _success(log, hours_ago=1, document_id="doc-a")
 
         report = summarize_backend_health(log, days=7)
         extraction = report.memory_extraction
@@ -491,10 +516,10 @@ class TestRepairClearsALoss:
         assert any("(max_tokens_reached 1)" in r for r in report.reasons)
         assert not any("parse_error" in r for r in report.reasons)
 
-    def test_the_document_anchor_node_clears_it(self, tmp_path: Path) -> None:
+    def test_every_loss_repaired_reads_ok(self, tmp_path: Path) -> None:
         log = SQLiteEventLog(tmp_path / "e.db")
         _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
-        _entity(log, hours_ago=1, entity_id="doc-a")
+        _success(log, hours_ago=1, document_id="doc-a")
 
         report = summarize_backend_health(log, days=7)
 
@@ -502,12 +527,24 @@ class TestRepairClearsALoss:
         assert report.memory_extraction.repaired_documents == 1
         assert report.status == "ok"
 
-    def test_an_entity_older_than_the_loss_does_not_clear_it(
+    def test_a_success_row_older_than_the_loss_does_not_clear_it(
         self, tmp_path: Path
     ) -> None:
         log = SQLiteEventLog(tmp_path / "e.db")
-        _entity(log, hours_ago=4, document_ids=("doc-a",))
+        _success(log, hours_ago=4, document_id="doc-a")
         _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
+
+        report = summarize_memory_extraction(log, days=7)
+
+        assert report.lost_document_ids == ["doc-a"]
+        assert report.repaired_documents == 0
+
+    def test_a_success_row_at_the_same_instant_stays_lost(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
+        _success(log, hours_ago=3, document_id="doc-a")
 
         report = summarize_memory_extraction(log, days=7)
 
@@ -517,25 +554,55 @@ class TestRepairClearsALoss:
     def test_a_loss_after_the_repair_counts_again(self, tmp_path: Path) -> None:
         log = SQLiteEventLog(tmp_path / "e.db")
         _failure(log, "parse_error", hours_ago=5, document_id="doc-a")
-        _entity(log, hours_ago=4, document_ids=("doc-a",))
+        _success(log, hours_ago=4, document_id="doc-a")
         _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
 
         report = summarize_memory_extraction(log, days=7)
 
         assert report.lost_document_ids == ["doc-a"]
         assert report.lost_extractions == 2
+        assert report.repaired_documents == 0
 
-    def test_an_entity_for_another_document_clears_nothing(
-        self, tmp_path: Path
-    ) -> None:
+    def test_another_documents_success_clears_nothing(self, tmp_path: Path) -> None:
         log = SQLiteEventLog(tmp_path / "e.db")
         _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
-        _entity(log, hours_ago=1, entity_id="doc-b", document_ids=("doc-c",))
-        _entity(log, hours_ago=1, entity_id="ent-2", document_ids="doc-a")
+        _success(log, hours_ago=1, document_id="doc-b")
+        _success(log, hours_ago=1, document_id="doc-a", source_hint="trace")
 
         report = summarize_memory_extraction(log, days=7)
 
         assert report.lost_document_ids == ["doc-a"]
+
+    @pytest.mark.parametrize(
+        ("entity_id", "document_ids"),
+        [("doc-a", ()), ("ent-1", ("doc-a",))],
+        ids=["anchor_id", "document_ids"],
+    )
+    def test_a_later_linked_entity_clears_nothing(
+        self, tmp_path: Path, entity_id: str, document_ids: tuple[str, ...]
+    ) -> None:
+        # Any writer can link an entity to any document (#1446 review).
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
+        _entity(log, hours_ago=1, entity_id=entity_id, document_ids=document_ids)
+
+        report = summarize_memory_extraction(log, days=7)
+
+        assert report.lost_document_ids == ["doc-a"]
+        assert report.repaired_documents == 0
+
+    def test_a_capped_success_read_errs_toward_lost(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=5, document_id="doc-a")
+        _success(log, hours_ago=4, document_id="doc-a")
+        _success(log, hours_ago=2, document_id="doc-x")
+        _success(log, hours_ago=1, document_id="doc-y")
+
+        report = summarize_memory_extraction(log, days=7, limit=2)
+
+        # The oldest success row fell off the capped read: still lost, and said.
+        assert report.lost_document_ids == ["doc-a"]
+        assert report.repair_scan.truncated is True
 
     def test_lost_memory_documents_is_uncapped(self, tmp_path: Path) -> None:
         from trellis.ops.memory_extraction_health import lost_memory_documents
@@ -549,3 +616,41 @@ class TestRepairClearsALoss:
 
         assert lost.document_ids == [f"doc-{i:02d}" for i in range(24, -1, -1)]
         assert report.lost_document_ids == lost.document_ids[:20]
+
+
+class TestOutcomeForOneDocument:
+    def _outcome(self, log: SQLiteEventLog, doc_id: str = "doc-a") -> str:
+        from trellis.ops.memory_extraction_health import memory_extraction_outcome
+
+        return memory_extraction_outcome(log, doc_id)
+
+    def test_no_rows_is_none(self, tmp_path: Path) -> None:
+        assert self._outcome(SQLiteEventLog(tmp_path / "e.db")) == "none"
+
+    def test_a_loss_older_than_any_window_is_lost(self, tmp_path: Path) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=24 * 60, document_id="doc-a")
+        assert self._outcome(log) == "lost"
+
+    def test_a_later_success_is_succeeded_and_a_tie_is_lost(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "parse_error", hours_ago=3, document_id="doc-a")
+        _success(log, hours_ago=3, document_id="doc-a")
+        assert self._outcome(log) == "lost"
+        _success(log, hours_ago=2, document_id="doc-a")
+        assert self._outcome(log) == "succeeded"
+        _failure(log, "parse_error", hours_ago=1, document_id="doc-a")
+        assert self._outcome(log) == "lost"
+
+    def test_an_exempt_kind_is_not_a_loss_and_other_documents_do_not_count(
+        self, tmp_path: Path
+    ) -> None:
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "model_identity_missing", hours_ago=1, document_id="doc-a")
+        _failure(log, "parse_error", hours_ago=1, document_id="doc-b")
+        _success(log, hours_ago=1, document_id="doc-c")
+        assert self._outcome(log) == "none"
+        _success(log, hours_ago=2, document_id="doc-a")
+        assert self._outcome(log) == "succeeded"

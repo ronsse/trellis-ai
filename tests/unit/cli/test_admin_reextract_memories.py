@@ -193,16 +193,18 @@ class TestSelection:
                 },
             )
         )
-        # Repaired earlier: an entity linked after the loss clears it.
+        # Repaired earlier: its own success row after the loss clears it.
         log.append(
             Event(
-                event_type=EventType.ENTITY_CREATED,
-                source="mutation_executor",
-                entity_id="ent-1",
+                event_type=EventType.EXTRACTION_SUCCEEDED,
+                source="memory_extraction",
+                entity_id="mem-b",
                 payload={
-                    "name": "x",
-                    "node_role": "semantic",
-                    "document_ids": ["mem-b"],
+                    "document_id": "mem-b",
+                    "source_hint": "save_memory",
+                    "requested_by": "mcp:save_memory",
+                    "commands_succeeded": 1,
+                    "commands_refused": 0,
                 },
             )
         )
@@ -301,7 +303,7 @@ class TestApply:
 
         assert first_code == 0
         assert code == 0
-        assert _statuses(payload) == {"mem-a": "skipped_has_entities"}
+        assert _statuses(payload) == {"mem-a": "skipped_not_lost"}
         assert _node_count() == after_first
         assert fake_llm.calls == 1
 
@@ -320,7 +322,8 @@ class TestApply:
     def test_an_anchor_node_at_the_document_id_counts_as_extracted(
         self, cli_env: None, fake_llm: _FakeLLM
     ) -> None:
-        _seed("mem-a")
+        # Not lost (no loss row), so a link means an earlier pass ran.
+        _seed("mem-a", lost_kind=None)
         _get_registry().knowledge.graph_store.upsert_node(
             "mem-a", "CreativeWork", {"name": "anchor"}
         )
@@ -445,7 +448,7 @@ class TestRefusals:
     def test_a_full_link_scan_cannot_prove_absence(
         self, cli_env: None, fake_llm: _FakeLLM
     ) -> None:
-        _seed("mem-a")
+        _seed("mem-a", lost_kind=None)
         _get_registry().knowledge.graph_store.upsert_node(
             "other", "Person", {"name": "o"}, document_ids=["elsewhere"]
         )
@@ -546,3 +549,318 @@ class TestTextOutput:
         out = plain(result.stdout)
         assert "mem-[a]" in out
         assert "would_reextract" in out
+
+
+_TRUNCATED = '{"entities": [{"entity_ty'
+
+
+def _save(doc_id: str, content: str, llm: _FakeLLM, monkeypatch) -> tuple[int, int]:
+    """Store a memory and run the save path's own extraction over it."""
+    from trellis.extract.memory_ingest_hook import (
+        build_memory_extractor,
+        run_memory_extraction,
+    )
+
+    registry = _get_registry()
+    _install(monkeypatch, llm)
+    registry.knowledge.document_store.put(doc_id, content, {})
+    registry.operational.event_log.emit(
+        EventType.MEMORY_STORED,
+        source="mcp:save_memory",
+        entity_id=doc_id,
+        entity_type="document",
+        payload={"doc_id": doc_id},
+    )
+    extractor = build_memory_extractor(registry, opt_in=True)
+    assert extractor is not None
+    return run_memory_extraction(
+        registry, extractor, doc_id, content, requested_by="mcp:save_memory"
+    )
+
+
+def _lose(doc_id: str, monkeypatch) -> None:
+    """A real loss: the save path's extraction over a reply cut off at the cap."""
+    llm = _FakeLLM(_TRUNCATED, stop_reason=STOP_REASON_MAX_TOKENS)
+    assert _save(doc_id, "Met Ada Example about the plan.", llm, monkeypatch) == (0, 0)
+    assert llm.calls == 1
+    assert doc_id in _lost_ids()
+
+
+def _lost_ids() -> list[str]:
+    log = _get_registry().operational.event_log
+    return summarize_backend_health(log, days=7).memory_extraction.lost_document_ids
+
+
+def _executor():
+    from trellis.mutate import build_curate_executor
+
+    return build_curate_executor(_get_registry(), clearance="restricted")
+
+
+def _create(args: dict[str, Any], requested_by: str = "mcp:execute_mutation") -> None:
+    from trellis.mutate.commands import Command, CommandStatus, Operation
+
+    result = _executor().execute(
+        Command(operation=Operation.ENTITY_CREATE, args=args, requested_by=requested_by)
+    )
+    assert result.status is CommandStatus.SUCCESS
+
+
+class TestForeignWritesNeitherHideNorBlockALoss:
+    """#1446 review: an entity linked by another writer is not a repair.
+
+    Each case: a real loss, then a write that links an entity to the document
+    without being its extraction. The document must stay lost, and the command
+    must still repair it rather than skip it as already extracted.
+    """
+
+    def _assert_still_lost_and_repairable(self, doc_id: str, monkeypatch) -> None:
+        assert doc_id in _lost_ids()
+        llm = _FakeLLM()
+        _install(monkeypatch, llm)
+
+        code, payload = _invoke("--doc-id", doc_id, "--apply")
+
+        assert code == 0
+        assert _statuses(payload) == {doc_id: "reextracted"}
+        assert llm.calls == 1
+        assert doc_id not in _lost_ids()
+
+    def test_save_knowledge_with_the_memory_as_evidence(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        import trellis.mcp.server as server_mod
+        import trellis.mcp.wiring as wiring_mod
+        from tests.unit.mcp.conftest import unwrap_tool
+
+        _lose("mem-d", monkeypatch)
+        monkeypatch.setattr(wiring_mod, "_registry", _get_registry())
+        reply = unwrap_tool(server_mod.save_knowledge)(
+            "Widget plan", evidence_ref="mem-d"
+        )
+        assert "mem-d" in reply
+
+        self._assert_still_lost_and_repairable("mem-d", monkeypatch)
+
+    def test_a_caller_entity_create_naming_the_memory(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        _lose("mem-d", monkeypatch)
+        _create({"entity_type": "Concept", "name": "x", "document_ids": ["mem-d"]})
+
+        self._assert_still_lost_and_repairable("mem-d", monkeypatch)
+
+    def test_another_memorys_reply_naming_it_as_an_entity_id(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        _lose("mem-d", monkeypatch)
+        reply = json.dumps(
+            {
+                "entities": [
+                    {
+                        "entity_id": "mem-d",
+                        "entity_type": "CreativeWork",
+                        "name": "the earlier note",
+                        "confidence": 0.9,
+                    }
+                ],
+                "edges": [],
+            }
+        )
+        written = _save("mem-m", "Follow-up to note mem-d.", _FakeLLM(reply), monkeypatch)
+        assert written[0] >= 1
+
+        self._assert_still_lost_and_repairable("mem-d", monkeypatch)
+
+    def test_an_upsert_carrying_an_old_link_forward(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        _create(
+            {
+                "entity_id": "ent-e",
+                "entity_type": "Concept",
+                "name": "e",
+                "document_ids": ["mem-d"],
+            },
+            requested_by="test",
+        )
+        _lose("mem-d", monkeypatch)
+        # A later upsert of E without document_ids carries the link forward.
+        _create(
+            {"entity_id": "ent-e", "entity_type": "Concept", "name": "e2"},
+            requested_by="other",
+        )
+
+        self._assert_still_lost_and_repairable("mem-d", monkeypatch)
+
+
+class TestIdempotenceRestsOnTheSuccessRow:
+    def test_a_resolved_only_repair_clears_the_loss_and_is_not_resent(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        # The reply only names an entity that already exists: an upsert, no
+        # fresh mint and no new document link.
+        _get_registry().knowledge.graph_store.upsert_node(
+            "ent-x", "Person", {"name": "Ada Example"}
+        )
+        _seed("mem-a")
+        reply = json.dumps(
+            {
+                "entities": [
+                    {
+                        "entity_id": "ent-x",
+                        "entity_type": "Person",
+                        "name": "Ada Example",
+                        "confidence": 0.9,
+                    }
+                ],
+                "edges": [],
+            }
+        )
+        llm = _FakeLLM(reply)
+        _install(monkeypatch, llm)
+
+        first_code, first = _invoke("--doc-id", "mem-a", "--apply")
+        code, second = _invoke("--doc-id", "mem-a", "--apply")
+        lost_code, by_lost = _invoke("--lost", "--apply")
+
+        assert first_code == code == lost_code == 0
+        assert _statuses(first) == {"mem-a": "reextracted"}
+        assert "mem-a" not in _lost_ids()
+        assert _statuses(second) == {"mem-a": "skipped_not_lost"}
+        assert by_lost["documents"] == []
+        assert llm.calls == 1
+
+    def test_a_fresh_mint_repair_is_not_resent_by_lost(
+        self, cli_env: None, fake_llm: _FakeLLM
+    ) -> None:
+        _seed("mem-a")
+        _invoke("--lost", "--apply")
+        after_first = _node_count()
+
+        code, payload = _invoke("--lost", "--apply")
+
+        assert code == 0
+        assert payload["documents"] == []
+        assert _node_count() == after_first
+        assert fake_llm.calls == 1
+
+    def test_a_loss_after_a_repair_is_selected_and_repaired_again(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        _lose("mem-d", monkeypatch)
+        _install(monkeypatch, _FakeLLM())
+        assert _statuses(_invoke("--doc-id", "mem-d", "--apply")[1]) == {
+            "mem-d": "reextracted"
+        }
+        assert "mem-d" not in _lost_ids()
+        # A later pass over the same document is lost again; its entities from
+        # the repair do not hide it or block the next repair.
+        log = _get_registry().operational.event_log
+        log.append(
+            Event(
+                event_type=EventType.EXTRACTION_FAILED,
+                source="extraction_failure_helper",
+                payload={
+                    "failure_kind": "parse_error",
+                    "source_hint": "save_memory",
+                    "document_id": "mem-d",
+                },
+            )
+        )
+        assert "mem-d" in _lost_ids()
+
+        code, payload = _invoke("--lost")
+
+        assert code == 0
+        assert _statuses(payload) == {"mem-d": "would_reextract"}
+
+    def test_a_document_never_extracted_is_eligible_by_doc_id(
+        self, cli_env: None, fake_llm: _FakeLLM
+    ) -> None:
+        # A corpus document synced without --extract: no loss, no success,
+        # no link.
+        _seed("corpus:demo:notes.md", lost_kind=None)
+
+        code, payload = _invoke("--doc-id", "corpus:demo:notes.md", "--apply")
+
+        assert code == 0
+        assert _statuses(payload) == {"corpus:demo:notes.md": "reextracted"}
+
+    def test_a_lost_document_with_an_anchor_node_is_repaired(
+        self, cli_env: None, fake_llm: _FakeLLM
+    ) -> None:
+        _seed("mem-a")
+        _get_registry().knowledge.graph_store.upsert_node(
+            "mem-a", "CreativeWork", {"name": "anchor"}
+        )
+        code, payload = _invoke(
+            "--doc-id", "mem-a", "--apply", "--graph-scan-limit", "1"
+        )
+        assert code == 0
+        assert _statuses(payload) == {"mem-a": "reextracted"}
+
+
+class TestOptionsArePinned:
+    def test_lost_honours_days(self, cli_env: None, fake_llm: _FakeLLM) -> None:
+        _seed("mem-old", hours_ago=24 * 10)
+        _seed("mem-new", hours_ago=1)
+
+        _, week = _invoke("--lost")
+        _, fortnight = _invoke("--lost", "--days", "14")
+        _, one_day = _invoke("--lost", "--days", "1")
+
+        assert list(_statuses(week)) == ["mem-new"]
+        assert list(_statuses(fortnight)) == ["mem-new", "mem-old"]
+        assert list(_statuses(one_day)) == ["mem-new"]
+
+    def test_a_dry_run_refuses_a_labelled_document_and_leaves_it_out_of_the_basis(
+        self, cli_env: None, fake_llm: _FakeLLM
+    ) -> None:
+        _seed(
+            "mem-lab",
+            "x" * 50,
+            metadata={"data_classification": {"sensitivity": "confidential"}},
+        )
+        _seed("mem-ok", "y" * 7)
+
+        code, payload = _invoke("--doc-id", "mem-lab", "--doc-id", "mem-ok")
+
+        assert code == 0
+        assert _statuses(payload) == {
+            "mem-lab": "refused_labelled",
+            "mem-ok": "would_reextract",
+        }
+        assert payload["totals"]["eligible_documents"] == 1
+        assert payload["totals"]["eligible_characters"] == 7
+
+
+class TestSentCounts:
+    def test_a_document_that_failed_before_the_send_is_not_counted_sent(
+        self, cli_env: None, fake_llm: _FakeLLM, monkeypatch
+    ) -> None:
+        monkeypatch.delenv(MEMORY_EXTRACTION_FLAG)
+        _seed("mem-a", "x" * 9)
+
+        code, payload = _invoke("--doc-id", "mem-a", "--apply")
+        text = runner.invoke(
+            admin_app, ["reextract-memories", "--doc-id", "mem-a", "--apply"]
+        )
+
+        assert code == text.exit_code == 5
+        assert _statuses(payload) == {"mem-a": "failed_extraction_disabled"}
+        assert payload["totals"]["sent_documents"] == 0
+        assert payload["totals"]["sent_characters"] == 0
+        assert "Extraction sent: 0 document(s), 0 characters" in plain(text.stdout)
+
+    def test_a_document_handed_to_the_extractor_is_counted_sent(
+        self, cli_env: None, fake_llm: _FakeLLM
+    ) -> None:
+        _seed("mem-a", "Met Ada Example.")
+
+        _, payload = _invoke("--doc-id", "mem-a", "--apply")
+        _, dry = _invoke("--doc-id", "mem-a")
+
+        assert payload["totals"]["sent_documents"] == 1
+        assert payload["totals"]["sent_characters"] == len("Met Ada Example.")
+        assert dry["totals"]["sent_documents"] == 0

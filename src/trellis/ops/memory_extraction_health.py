@@ -46,23 +46,27 @@ healthy. A row counts as a memory that lost its entities unless its kind is
 one of the few in :data:`NOT_A_LOSS_ALONE_KINDS`, which do not by themselves
 mean a loss (a loss on such a pass is reported by its own
 ``entities_not_written`` row); a row whose kind cannot be read counts as lost
-under ``(malformed)``. The rows carry the ``document_id`` that lost its entities. There
-is no per-call success event on this path, so the count has no denominator:
-it says how many memories lost their entities, not what share of the window
-that is.
+under ``(malformed)``. The rows carry the ``document_id`` that lost its entities.
+The count has no denominator: it says how many memories lost their entities,
+not what share of the window that is.
 
-**A later entity clears a loss.** A document stops counting as lost once an
-``ENTITY_CREATED`` row newer than its newest loss row links to it: the row's
-``entity_id`` is the document id (the memory extractor's document-anchor node)
-or its ``payload["document_ids"]`` names it (every fresh mint the memory draft
-policy stamps). That is how ``trellis admin reextract-memories`` is seen to
-have repaired one; any other writer that later links an entity to the document
-clears it the same way, which is the claim the report makes ("stored without
-extracted entities"). The entity read is capped like every other read here and
-keeps the newest rows, so a truncated read can only leave a repaired document
-reported as lost, never the reverse; ``repair_scan`` says when it was.
-:func:`lost_memory_documents` is the one implementation of the rule, shared by
-this report and the repair command's ``--lost`` selection.
+**Only the document's own successful extraction clears a loss.** Every pass of
+:func:`~trellis.extract.memory_ingest_hook.run_memory_extraction` whose governed
+batch had a command succeed writes one ``EXTRACTION_SUCCEEDED`` row naming the
+document. A document stops counting as lost once such a row is strictly newer
+than its newest loss row; a row at the same instant leaves it lost, and a loss
+after a repair counts again. That is how ``trellis admin reextract-memories`` is
+seen to have repaired one. An ``ENTITY_CREATED`` row linked to the document
+clears nothing: ``save_knowledge`` with the document as evidence, a caller's
+``entity.create`` naming it in ``document_ids``, another memory's reply naming
+it as an entity id, and an upsert that carries an old link forward all write
+one, and none of them is this document's extraction. The success read is capped
+like every other read here and keeps the newest rows, so a truncated read can
+only leave a repaired document reported as lost, never the reverse;
+``repair_scan`` says when it was. :func:`lost_memory_documents` is the one
+implementation of the rule, shared by this report and the repair command's
+``--lost`` selection; :func:`memory_extraction_outcome` applies the same
+comparison to one document without a window.
 """
 
 from __future__ import annotations
@@ -98,6 +102,7 @@ __all__ = [
     "LostMemoryDocuments",
     "emit_memory_extraction_state",
     "lost_memory_documents",
+    "memory_extraction_outcome",
     "memory_extraction_failure_reasons",
     "summarize_memory_extraction",
 ]
@@ -209,11 +214,13 @@ class MemoryExtractionHealthReport(TrellisModel):
     #: The lost calls by ``failure_kind``: ``failures_by_kind`` less the
     #: exempt kinds and less the rows of repaired documents.
     lost_by_kind: dict[str, int] = Field(default_factory=dict)
-    #: Documents with a loss row in the window that a later
-    #: ``ENTITY_CREATED`` row links to, so they are no longer counted lost.
+    #: Documents with a loss row in the window whose own extraction later
+    #: succeeded (an ``EXTRACTION_SUCCEEDED`` row strictly newer than the
+    #: newest loss), so they are no longer counted lost.
     repaired_documents: int = 0
     failure_scan: ScanCoverage = Field(default_factory=ScanCoverage)
-    #: Coverage of the ``ENTITY_CREATED`` read that clears repaired documents.
+    #: Coverage of the ``EXTRACTION_SUCCEEDED`` read that clears repaired
+    #: documents.
     repair_scan: ScanCoverage = Field(default_factory=ScanCoverage)
 
 
@@ -347,30 +354,88 @@ def _repaired_documents(
     *,
     limit: int,
 ) -> tuple[set[str], ScanCoverage]:
-    """Lost documents an ``ENTITY_CREATED`` row newer than their loss links to."""
+    """Lost documents whose own extraction succeeded after their newest loss."""
     if not newest_loss_at:
         return set(), ScanCoverage()
     scan = scan_events(
         event_log,
-        event_type=EventType.ENTITY_CREATED,
+        event_type=EventType.EXTRACTION_SUCCEEDED,
         since=min(newest_loss_at.values()),
         limit=limit,
     )
     repaired: set[str] = set()
     for event in scan.events:
-        at = _as_utc(event.occurred_at)
-        payload: dict[str, Any] = event.payload or {}
-        linked = payload.get("document_ids")
-        candidates = [event.entity_id]
-        if isinstance(linked, list):
-            candidates.extend(linked)
-        for doc_id in candidates:
-            if not isinstance(doc_id, str):
-                continue
-            lost_at = newest_loss_at.get(doc_id)
-            if lost_at is not None and at > lost_at:
-                repaired.add(doc_id)
+        doc_id = _success_document(event)
+        if doc_id is None:
+            continue
+        lost_at = newest_loss_at.get(doc_id)
+        if lost_at is not None and _clears(_as_utc(event.occurred_at), lost_at):
+            repaired.add(doc_id)
     return repaired, scan.coverage
+
+
+def _clears(success_at: datetime, loss_at: datetime) -> bool:
+    """A success clears a loss only when strictly newer; a tie stays lost."""
+    return success_at > loss_at
+
+
+def _success_document(event: Any) -> str | None:
+    """The document a save_memory-path ``EXTRACTION_SUCCEEDED`` row names."""
+    payload: dict[str, Any] = event.payload or {}
+    if payload.get("source_hint") != SAVE_MEMORY_SOURCE_HINT:
+        return None
+    doc_id = payload.get("document_id")
+    return doc_id if isinstance(doc_id, str) and doc_id else None
+
+
+#: What :func:`memory_extraction_outcome` says about one document.
+ExtractionOutcome = Literal["lost", "succeeded", "none"]
+
+#: Rows of each type read for one document by :func:`memory_extraction_outcome`.
+_PER_DOCUMENT_LIMIT = 100
+
+
+def memory_extraction_outcome(event_log: EventLog, doc_id: str) -> ExtractionOutcome:
+    """The newest recorded extraction outcome for one document, unwindowed.
+
+    ``lost`` when its newest loss row has no strictly newer success row (the
+    rule :func:`lost_memory_documents` applies); ``succeeded`` when a success
+    row exists and no loss row is newer than or equal to it; ``none`` when
+    neither was ever written, as for a memory saved with extraction off or
+    before success rows existed. A row whose ``failure_kind`` is exempt
+    (:data:`NOT_A_LOSS_ALONE_KINDS`) is not a loss; an unreadable kind is.
+    """
+    loss_at: datetime | None = None
+    for event in event_log.get_events(
+        event_type=EventType.EXTRACTION_FAILED,
+        payload_filters={
+            "document_id": doc_id,
+            "source_hint": SAVE_MEMORY_SOURCE_HINT,
+        },
+        order="desc",
+        limit=_PER_DOCUMENT_LIMIT,
+    ):
+        kind = (event.payload or {}).get("failure_kind")
+        if isinstance(kind, str) and kind in NOT_A_LOSS_ALONE_KINDS:
+            continue
+        loss_at = _as_utc(event.occurred_at)
+        break
+    success_at: datetime | None = None
+    for event in event_log.get_events(
+        event_type=EventType.EXTRACTION_SUCCEEDED,
+        payload_filters={
+            "document_id": doc_id,
+            "source_hint": SAVE_MEMORY_SOURCE_HINT,
+        },
+        order="desc",
+        limit=1,
+    ):
+        success_at = _as_utc(event.occurred_at)
+    if loss_at is not None and (success_at is None or not _clears(success_at, loss_at)):
+        return "lost"
+    if success_at is not None:
+        return "succeeded"
+    return "none"
 
 
 def _summarize_failures(

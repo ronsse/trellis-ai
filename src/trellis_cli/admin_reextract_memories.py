@@ -65,8 +65,9 @@ def register(admin_app: typer.Typer) -> None:
             False,
             "--force",
             help=(
-                "Re-extract a document an entity already links to. Can mint "
-                "duplicates of the entities an earlier pass created."
+                "Re-extract a document that is not lost: one whose extraction "
+                "already succeeded or that an entity already links to. Can "
+                "mint duplicates of the entities an earlier pass created."
             ),
         ),
         graph_scan_limit: int = typer.Option(
@@ -136,10 +137,22 @@ def _render(payload: dict[str, Any], *, console: Console) -> None:
         f"  Selected {totals['selected']}"
         f" ({totals['not_considered']} past --limit not considered)"
     )
-    verb = "would send" if payload["dry_run"] else "sent"
+    if payload["dry_run"]:
+        verb, documents, characters = (
+            "would send",
+            totals["eligible_documents"],
+            totals["eligible_characters"],
+        )
+    else:
+        # Only what reached the extractor: a document that failed before the
+        # send (extraction off, no extractor) was not sent.
+        verb, documents, characters = (
+            "sent",
+            totals["sent_documents"],
+            totals["sent_characters"],
+        )
     console.print(
-        f"  Extraction {verb}: {totals['eligible_documents']} document(s),"
-        f" {totals['eligible_characters']} characters"
+        f"  Extraction {verb}: {documents} document(s), {characters} characters"
     )
     if not payload["dry_run"]:
         console.print(

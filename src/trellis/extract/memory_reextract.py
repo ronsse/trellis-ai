@@ -39,14 +39,32 @@ is the reason code:
   skip every save path makes, because extracted names land in an unlabelled
   graph.
 
-**Already extracted.** A document some graph entity already links to is
-skipped (``skipped_has_entities``) unless ``force``. Linked means a node whose
-id *is* the document id (the alias-match document anchor), any edge on that
-node, or a current node whose ``document_ids`` names it (every fresh mint the
-memory draft policy stamps). That check is what makes a second run a no-op:
-the drafts a run mints get new ids, so nothing else would stop a second run
-minting them again; resolved and anchor drafts upsert by id. ``force`` skips
-the check and can therefore mint duplicates of the fresh entities.
+**Already done.** Whether a document is skipped turns first on its own
+extraction record (:func:`~trellis.ops.memory_extraction_health.memory_extraction_outcome`,
+the comparison ``analyze health`` makes, read without a window):
+
+* **lost** (a loss row with no strictly newer success row): eligible, whatever
+  links to it. A loss means that pass wrote nothing, so any entity linked to
+  the document came from another writer (``save_knowledge`` evidence, a caller
+  ``entity.create``, another memory's reply) and proves nothing;
+* **succeeded** (a success row and no loss row at or after it):
+  ``skipped_not_lost``. This is what makes a second run a no-op, including a
+  run whose only write upserted an entity that already existed and so left no
+  new link;
+* **neither row** (extraction was off at save time, or the memory predates
+  success rows): skipped as ``skipped_has_entities`` when some graph entity
+  already links to it, meaning a node whose id *is* the document id (the
+  alias-match document anchor), any edge on that node, or a current node whose
+  ``document_ids`` names it; refused as ``refused_link_check_truncated`` when
+  that read came back full; eligible otherwise. A corpus document synced
+  without ``--extract`` is in this case, so ``--doc-id`` reaches it.
+
+``force`` skips all three checks and re-extracts anyway; the drafts a run mints
+get new ids, so it can duplicate the fresh entities of an earlier pass. Resolved
+and anchor drafts upsert by id.
+
+**Not locked.** Two concurrent ``apply`` runs over the same document both
+send it; run one at a time.
 """
 
 from __future__ import annotations
@@ -70,6 +88,7 @@ from trellis.ops.memory_extraction_health import (
     NOT_A_LOSS_ALONE_KINDS,
     SAVE_MEMORY_SOURCE_HINT,
     lost_memory_documents,
+    memory_extraction_outcome,
 )
 from trellis.retrieve.lifecycle import ARCHIVED_STATE, SUPERSEDED_STATE
 from trellis.schemas.classification import LIFECYCLE_KEY, sensitivity_of
@@ -105,10 +124,16 @@ DEFAULT_GRAPH_SCAN_LIMIT: Final = 20000
 STATUS_WOULD_REEXTRACT: Final = "would_reextract"
 STATUS_REEXTRACTED: Final = "reextracted"
 STATUS_SKIPPED_HAS_ENTITIES: Final = "skipped_has_entities"
+STATUS_SKIPPED_NOT_LOST: Final = "skipped_not_lost"
 
 #: Statuses outside the ``refused_<reason>`` / ``failed_<kind>`` families.
 STATUSES_FIXED: Final = frozenset(
-    {STATUS_WOULD_REEXTRACT, STATUS_REEXTRACTED, STATUS_SKIPPED_HAS_ENTITIES}
+    {
+        STATUS_WOULD_REEXTRACT,
+        STATUS_REEXTRACTED,
+        STATUS_SKIPPED_HAS_ENTITIES,
+        STATUS_SKIPPED_NOT_LOST,
+    }
 )
 
 #: Reasons a document is refused, in the order they are checked.
@@ -148,6 +173,8 @@ class ReextractOutcome:
     entities_written: int = 0
     edges_written: int = 0
     characters: int = 0
+    #: Whether the stored content was handed to the extractor on this run.
+    sent: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """The JSON row for this document."""
@@ -198,6 +225,10 @@ class ReextractReport:
                 # document, over this many characters. No price is assumed.
                 "eligible_documents": len(eligible),
                 "eligible_characters": sum(o.characters for o in eligible),
+                # What this run actually handed to the extractor: zero on a
+                # dry run, and never a document that failed before the send.
+                "sent_documents": sum(1 for o in self.outcomes if o.sent),
+                "sent_characters": sum(o.characters for o in self.outcomes if o.sent),
                 "entities_written": sum(o.entities_written for o in self.outcomes),
                 "edges_written": sum(o.edges_written for o in self.outcomes),
                 "failed": self.failed,
@@ -311,12 +342,18 @@ class _Run:
         outcome = ReextractOutcome(
             doc_id, STATUS_WOULD_REEXTRACT, characters=len(content)
         )
+        # A document that is lost had an extraction that wrote nothing, so an
+        # entity linked to it came from another writer: it never blocks the
+        # repair. Otherwise its own success row, then any link, means done.
         if not self._force:
-            if _has_linked_entities(registry, doc_id, self._linked):
-                outcome.status = STATUS_SKIPPED_HAS_ENTITIES
-                return outcome
-            if self._scan_full:
-                outcome.status = "refused_link_check_truncated"
+            state = memory_extraction_outcome(registry.operational.event_log, doc_id)
+            skip = (
+                None
+                if state == "lost"
+                else self._skip_status(doc_id, succeeded=state == "succeeded")
+            )
+            if skip is not None:
+                outcome.status = skip
                 return outcome
         if not self._apply:
             return outcome
@@ -326,6 +363,16 @@ class _Run:
             return outcome
         _reextract_one(registry, self._extractor, doc, outcome)
         return outcome
+
+    def _skip_status(self, doc_id: str, *, succeeded: bool) -> str | None:
+        """Why a document that is not lost is skipped, or ``None`` to proceed."""
+        if succeeded:
+            return STATUS_SKIPPED_NOT_LOST
+        if _has_linked_entities(self._registry, doc_id, self._linked):
+            return STATUS_SKIPPED_HAS_ENTITIES
+        if self._scan_full:
+            return "refused_link_check_truncated"
+        return None
 
     def _ensure_extractor(self) -> str | None:
         """Build the extractor once; the ``failed_<kind>`` kind if it cannot be."""
@@ -356,6 +403,7 @@ def _reextract_one(
         return
     started = datetime.now(tz=UTC)
     recorder = _RaiseRecorder(extractor)
+    outcome.sent = True
     entities, edges = run_memory_extraction(
         registry,
         recorder,
