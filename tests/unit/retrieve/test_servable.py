@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.servable import (
     NON_SERVABLE_METADATA_KEYS,
     strip_non_servable,
@@ -32,7 +33,7 @@ class TestStripNonServable:
 
         Guards against the deny-list quietly becoming an allow-list.
         """
-        assert {SHADOW_TAGS_KEY} == NON_SERVABLE_METADATA_KEYS
+        assert {SHADOW_TAGS_KEY, DOMAIN_RESOLUTION_KEY} == NON_SERVABLE_METADATA_KEYS
 
     def test_passes_everything_else_through(self) -> None:
         meta = {

@@ -168,7 +168,8 @@ _HOLDOUT_KEYS = {"holdout", "holdout_rate"}
 #: skipped for unreadable metadata, ``{}`` when none; passed next to
 #: ``strategy_failures`` for the same reason, since a withheld pack still ran
 #: its strategies), and ``variants`` (``{experiment: arm}``, ``{}`` at rate 0;
-#: ``trellis.core.variants``).
+#: ``trellis.core.variants``), and ``domain_resolution`` (how the request's
+#: ``domain`` resolves, recording only; ``None`` when no domain was sent).
 #: ``_BASE_*_KEYS`` stays an honest historical snapshot of 58be23d4 rather than
 #: being backfilled, so a *later* addition extends this set, not the base one.
 _KEYS_ADDED_SINCE_BASE = _HOLDOUT_KEYS | {
@@ -181,6 +182,7 @@ _KEYS_ADDED_SINCE_BASE = _HOLDOUT_KEYS | {
     "graph_axis_state",
     "malformed_row_skips",
     "variants",
+    "domain_resolution",
 }
 
 #: Keys only the flat payload gained since the snapshot: ``seed_entity_ids``

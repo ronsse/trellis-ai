@@ -6134,7 +6134,21 @@ Per domain it reports: document count, trace count, packs served, graded packs,
 and success rate from `FEEDBACK_RECORDED`. Items, traces, and packs with **no**
 domain are surfaced under `(none)` so coverage gaps stay visible. Text mode
 prints a Rich table sorted by document count descending; JSON mode emits
-`{"status": "ok", "days": N, "domains": [...]}`.
+`{"status": "ok", "days": N, "domains": [...], "capture_domain_resolution": {...},
+"pack_domain_resolution": {...}}`.
+
+The last two count the recording-only `domain_resolution` records
+([schemas.md](schemas.md#metadatadomain_resolution-recording-only)).
+`capture_domain_resolution` is `{captures, by_how, by_resolved, by_version}` over session
+captures (`capture:` parent rows, chunks excluded); a capture written before the
+record existed counts as `unrecorded`, and one whose session named no project
+counts under its `none_*` reason and as `(none)` by resolved.
+`pack_domain_resolution` is `{packs, by_how}` over the window's packs; a pack that
+named no domain counts as `no_domain`, and one that named a domain but carries no
+record as `unrecorded`. `by_version` counts the record's rule version `v`
+(`unversioned` when absent). Text mode prints both after the table, at most ten
+buckets per line followed by "and N more"; JSON lists every bucket. Each bucket
+map is largest first.
 
 Use this to decide which domains to seed in
 [`classify.domain_keywords`](tagging-for-retrieval.md#seeding-your-own-domains).
