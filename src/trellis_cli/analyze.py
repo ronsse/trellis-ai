@@ -5031,6 +5031,26 @@ def domains(
             rate_cell,
         )
     console.print(table)
+    _print_domain_resolution(report.to_payload())
+
+
+def _print_domain_resolution(payload: dict[str, Any]) -> None:
+    """The recording-only ``domain_resolution`` tallies, one line per bucket."""
+    captures = payload["capture_domain_resolution"]
+    packs = payload["pack_domain_resolution"]
+    console.print()
+    console.print(
+        f"[bold]Capture project records[/bold] ({captures['captures']} captures,"
+        " recording only)"
+    )
+    for title, counts in (
+        ("by how", captures["by_how"]),
+        ("by resolved", captures["by_resolved"]),
+    ):
+        cells = ", ".join(f"{escape(k)} {v}" for k, v in counts.items()) or "-"
+        console.print(f"  {title}: {cells}")
+    cells = ", ".join(f"{escape(k)} {v}" for k, v in packs["by_how"].items()) or "-"
+    console.print(f"[bold]Pack domain records[/bold] ({packs['packs']} packs): {cells}")
 
 
 # ---------------------------------------------------------------------------

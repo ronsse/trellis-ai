@@ -154,6 +154,18 @@ Context in which a trace was executed.
 
 Nothing reads this record. Precedents, advisories, graph seeding, domain nodes, per-domain reports and budgets all still read `context.domain`. Readers switch to `resolved` only by a later decision, taken after the 2026-12-23 holdout readout.
 
+**On a session capture.** The session-capture sweep records the same resolution on each memory it writes, for the project the session ran in. `domain` and `content_tags` are left exactly as before, so a capture still carries no domain.
+
+```json
+{"domain_resolution": {"raw": "widget-app", "resolved": "widget-app", "how": "exact", "project_from": "cwd"}}
+```
+
+`raw` is the last component of the session's launch directory: the transcript record's `cwd`, or its nearest ancestor, whose Claude Code encoding (every character but an ASCII letter or digit replaced by `-`) equals the transcript's project directory. The directory name alone cannot be decoded (`-srv-widget-app` could be `widget-app` or `app`), and the rest of the path is never stored. `project_from` is `cwd`, `worktree` (a `<repo>/.claude/worktrees/<x>` path, or a directory whose `.git` file points into `<repo>/.git/worktrees/`, reads as `<repo>`'s name) or `cwd_absent` (the directory is gone, so a worktree could not be told apart). A session that names no project records `{"raw": null, "resolved": null, "how": <reason>}`, never a guess from the content: `none_no_cwd`, `none_cwd_mismatch` (no ancestor encodes to the directory), `none_home` (`/`, `/root`, `/home/<user>`, `/Users/<user>` or the sweep's own home), `none_mount` (`/mnt/<x>`, `/media/<x>`, `/media/<user>/<x>`, `/Volumes/<x>`) or `none_container` (a generic name such as `projects`, `src` or `Desktop`; the list is `CONTAINER_NAMES` in `trellis_workers.session_capture.project`). A memory put again with identical text is the same row and is skipped, so the first record stays; a chunk repair of the same text rewrites the record with the rest of the metadata, without moving `updated_at`. A resolver failure writes the capture without the record.
+
+**On a pack.** `PACK_ASSEMBLED` carries `domain_resolution` beside `domain` on flat and sectioned packs: the same `{raw, resolved, how}` for the request's domain, through the same vocabulary, or `null` when the request named no domain or the resolver failed. `domain` is stored and used exactly as sent. The `get_lessons` pack event does not carry it yet.
+
+The key is in the serving boundary's deny-list (`NON_SERVABLE_METADATA_KEYS` in `trellis.retrieve.servable`), so it never reaches a pack item, and domain scoping reads `domain` and `content_tags.domain` only. It does ride on an unchunked capture's vector row (the row copies document metadata) and on `GET /api/v1/documents`, which return full metadata. `trellis analyze domains` counts both records ([operations.md](operations.md#trellis-analyze-domains)).
+
 **A key's default domain.** A trace written over MCP (`save_experience`,
 `execute_mutation` `trace.ingest`), `POST /traces` or a `trace.ingest` command in
 `POST /commands/batch` with an API key that carries a

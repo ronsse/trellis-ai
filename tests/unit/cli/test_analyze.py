@@ -2300,6 +2300,49 @@ class TestAnalyzeDomains:
         assert "payments" in result.stdout
         assert "(none)" in result.stdout
 
+    def _seed_capture(self, registry: StoreRegistry) -> None:
+        registry.knowledge.document_store.put(
+            "capture:claude-code:abc",
+            "memory",
+            {
+                "domain_resolution": {
+                    "raw": "[widget]_app",
+                    "resolved": "[widget]-app",
+                    "how": "new",
+                }
+            },
+        )
+
+    def test_json_carries_the_resolution_counts(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        self._seed(temp_stores)
+        self._seed_capture(temp_stores)
+        result = runner.invoke(app, ["analyze", "domains", "--format", "json"])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout.strip())
+        assert data["capture_domain_resolution"] == {
+            "captures": 1,
+            "by_how": {"new": 1},
+            "by_resolved": {"[widget]-app": 1},
+        }
+        assert data["pack_domain_resolution"] == {
+            "packs": 2,
+            "by_how": {"unrecorded": 2},
+        }
+
+    def test_text_prints_the_resolution_counts_unmangled(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        self._seed(temp_stores)
+        self._seed_capture(temp_stores)
+        result = runner.invoke(app, ["analyze", "domains"])
+        assert result.exit_code == 0, result.output
+        out = plain(result.stdout)
+        assert "Capture project records (1 captures, recording only)" in out
+        assert "by resolved: [widget]-app 1" in out
+        assert "Pack domain records (2 packs): unrecorded 2" in out
+
 
 class TestAnalyzeHelp:
     def test_help(self) -> None:
