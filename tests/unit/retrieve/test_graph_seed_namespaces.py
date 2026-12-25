@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from trellis.core.settings_registry import (
     SETTINGS_REGISTRY,
@@ -33,8 +34,10 @@ from trellis.extract.entity_resolution import NAME_ALIAS_SOURCE_SYSTEM
 from trellis.retrieve.builder_factory import (
     GRAPH_RECENCY_FALLBACK_ENV,
     GRAPH_SEED_NAMESPACES_ENV,
+    GRAPH_SEED_NAMESPACES_INVALID,
     GRAPH_SEEDING_ENV,
     _graph_seed_namespaces,
+    _resolve_seed_namespaces,
     build_pack_builder,
     describe_axes,
 )
@@ -320,30 +323,160 @@ class TestAliasesAreNotANamespace:
         # The namespace guesses probed are exactly the roster's.
         assert store.subgraph_calls[-1][1:] == [f"{ns}:ledgerly" for ns in roster]
 
+    def test_an_alias_bound_id_records_alias_even_when_a_namespace_reached_it_first(
+        self,
+    ) -> None:
+        """``ledgerly`` reaches ``domain:ledgerly`` as a namespace guess before
+        ``zeta`` reaches it through its alias binding; the binding check is
+        what admits it, so the record is ``alias``."""
+        store = _AliasStore("domain:ledgerly", "zeta")
+        assert NamespaceSeedExtractor(store).extract_with_paths("ledgerly zeta") == [
+            ("domain:ledgerly", SEED_PATH_ALIAS)
+        ]
+
+
+class TestAxesAreWithheldFromPublicOnlyCallers:
+    def test_neither_key_reaches_a_public_only_caller(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain")
+        narrowed = build_pack_builder(registry, surface="test")
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "bogus")
+        invalid = build_pack_builder(registry, surface="test")
+        for builder, key in (
+            (narrowed, "graph_seed_namespaces"),
+            (invalid, "graph_seed_namespaces_state"),
+        ):
+            private = describe_axes(builder, ["graph"], embedder_configured=False)
+            public = describe_axes(
+                builder, ["graph"], embedder_configured=False, public_only=True
+            )
+            assert key in private
+            assert key not in public
+
 
 class TestRejection:
+    """Loud where the value is written; at pack build, default plus a marker.
+
+    A retrieval-tuning knob must not be able to take retrieval down, and the
+    default list is the shipped behaviour, so a pack build falls back to it.
+    The fallback is reported on every pack and in one warning per value.
+    """
+
     @pytest.mark.parametrize("value", ["domain,bogus", "tools", ",", " , ,"])
-    def test_a_bad_env_value_is_a_config_error(
+    def test_a_bad_env_value_builds_with_the_default_and_marks_it(
         self,
         registry: StoreRegistry,
         monkeypatch: pytest.MonkeyPatch,
         value: str,
     ) -> None:
         monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, value)
-        with pytest.raises(ConfigError) as info:
-            build_pack_builder(registry, surface="test")
-        # The message names the allowed list, never the operator's value.
-        assert "bogus" not in str(info.value)
-        assert "tools" not in str(info.value)
+        builder = build_pack_builder(registry, surface="test")
+        assert _extractor(builder).namespaces == DEFAULT_SEED_NAMESPACES
+        assert builder.graph_seed_namespaces is None
+        assert builder.graph_seed_namespaces_state == GRAPH_SEED_NAMESPACES_INVALID
 
     @pytest.mark.parametrize("value", ["bogus", ",", 3, True])
-    def test_a_bad_settings_value_is_a_config_error(
+    def test_a_bad_settings_value_builds_with_the_default_and_marks_it(
         self, registry: StoreRegistry, value: Any
     ) -> None:
         assert registry.stores_dir is not None
         SettingsStore(registry.stores_dir / "settings.json").set(_SETTING, value)
-        with pytest.raises(ConfigError):
+        builder = build_pack_builder(registry, surface="test")
+        assert _extractor(builder).namespaces == DEFAULT_SEED_NAMESPACES
+        assert builder.graph_seed_namespaces_state == GRAPH_SEED_NAMESPACES_INVALID
+
+    def test_the_strict_reader_still_raises_without_echoing_the_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain,bogus")
+        with pytest.raises(ConfigError) as info:
+            _graph_seed_namespaces()
+        assert "bogus" not in str(info.value)
+
+    def test_a_bad_value_pack_is_seeded_with_the_default_and_carries_the_marker(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The gate's cross-check: the pack builds, seeds through the default
+        list (``tool`` included), and says so on the axes and the event."""
+        _seed_graph(registry)
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain,bogus")
+        builder = build_pack_builder(registry, surface="test")
+        pack = builder.build("deploy the ledgerly change", clearance="restricted")
+
+        paths = {
+            i.metadata[GRAPH_SEED_NAMESPACE_KEY]
+            for i in pack.items
+            if GRAPH_SEED_NAMESPACE_KEY in (i.metadata or {})
+        }
+        assert "tool" in paths
+        axes = _axes(builder, pack.retrieval_report)
+        assert axes["graph_seed_namespaces_state"] == GRAPH_SEED_NAMESPACES_INVALID
+        assert "graph_seed_namespaces" not in axes
+        row = _assembled(registry, pack.pack_id)
+        assert row["graph_seed_namespaces_state"] == GRAPH_SEED_NAMESPACES_INVALID
+        assert "graph_seed_namespaces" not in row
+
+    def test_the_sectioned_event_carries_the_marker_too(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _seed_graph(registry)
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, ",")
+        pack = build_pack_builder(registry, surface="test").build_sectioned(
+            "deploy the ledgerly change",
+            sections=[SectionRequest(name="a"), SectionRequest(name="b")],
+            clearance="restricted",
+        )
+        row = _assembled(registry, pack.pack_id)
+        assert row["graph_seed_namespaces_state"] == GRAPH_SEED_NAMESPACES_INVALID
+
+    def test_one_warning_per_distinct_value_and_never_the_value(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "trellis.retrieve.builder_factory._WARNED_SEED_NAMESPACE_VALUES", set()
+        )
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain,firstbadword")
+        with capture_logs() as logs:
             build_pack_builder(registry, surface="test")
+            build_pack_builder(registry, surface="test")
+            monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain,secondbadword")
+            build_pack_builder(registry, surface="test")
+        warned = [
+            e
+            for e in logs
+            if e["event"] == "graph_seed_namespaces_invalid_fallback_default"
+        ]
+        assert len(warned) == 2
+        assert all(e["log_level"] == "warning" for e in warned)
+        assert "badword" not in repr(logs)
+
+    def test_a_good_value_carries_no_marker(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain")
+        builder = build_pack_builder(registry, surface="test")
+        assert builder.graph_seed_namespaces_state is None
+
+    def test_with_seeding_off_the_list_is_not_read(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decision: seeding off means no extractor, so the list has nothing
+        to govern; it is not parsed, cannot warn and cannot mark a pack."""
+
+        def _must_not_run(*_: Any, **__: Any) -> Any:
+            msg = "the roster was read with seeding off"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(
+            "trellis.retrieve.builder_factory._graph_seed_namespaces", _must_not_run
+        )
+        monkeypatch.setenv(GRAPH_SEEDING_ENV, "off")
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "bogus")
+        builder = build_pack_builder(registry, surface="test")
+        assert builder.graph_seed_namespaces_state is None
+        graph = next(s for s in builder._strategies if isinstance(s, GraphSearch))
+        assert graph._seed_extractor is None
 
     @pytest.mark.parametrize("value", ["bogus", "domain,bogus", ",", ""])
     def test_validate_value_refuses_it(self, value: str) -> None:
@@ -506,6 +639,53 @@ class TestTheRecordReachesTheEvent:
         assert graph
         assert all(GRAPH_SEED_NAMESPACE_KEY not in i.metadata for i in graph)
 
+    def test_a_forged_property_on_a_recency_item_reaches_no_record_or_bucket(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from trellis.retrieve.pack_value import (
+            GRAPH_SEED_NAMESPACE_UNSEEDED,
+            graph_seed_namespace_bucket,
+        )
+
+        monkeypatch.setenv(GRAPH_RECENCY_FALLBACK_ENV, "1")
+        registry.knowledge.graph_store.upsert_node(
+            "act:forged",
+            "activity",
+            {
+                "name": "something",
+                "description": "y" * 60,
+                GRAPH_SEED_NAMESPACE_KEY: "tool",
+            },
+        )
+        pack = build_pack_builder(registry, surface="test").build(
+            "zzzz qqqq", clearance="restricted"
+        )
+        item = next(i for i in pack.items if i.item_id == "act:forged")
+        assert GRAPH_SEED_NAMESPACE_KEY not in item.metadata
+        row = next(
+            r
+            for r in _assembled(registry, pack.pack_id)["injected_items"]
+            if r["item_id"] == "act:forged"
+        )
+        assert GRAPH_SEED_NAMESPACE_KEY not in row
+        assert graph_seed_namespace_bucket(row) == GRAPH_SEED_NAMESPACE_UNSEEDED
+        # Even a row that somehow carried it buckets by its selection.
+        forged = {**row, GRAPH_SEED_NAMESPACE_KEY: "tool"}
+        assert graph_seed_namespace_bucket(forged) == GRAPH_SEED_NAMESPACE_UNSEEDED
+
+    def test_a_non_graph_row_ignores_a_recorded_value(self) -> None:
+        from trellis.retrieve.pack_value import (
+            GRAPH_SELECTION_NOT_GRAPH,
+            graph_seed_namespace_bucket,
+        )
+
+        row = {
+            "item_id": "d",
+            "strategy_source": "semantic",
+            GRAPH_SEED_NAMESPACE_KEY: "tool",
+        }
+        assert graph_seed_namespace_bucket(row) == GRAPH_SELECTION_NOT_GRAPH
+
     def test_a_stored_property_cannot_forge_the_record(
         self, registry: StoreRegistry
     ) -> None:
@@ -545,12 +725,24 @@ class TestSettingsRouteReportsIt:
         effective, _ = _effective_values({_SETTING: "team"})
         assert effective[_SETTING] == "domain,tool"
 
-    def test_a_bad_value_degrades_with_a_value_free_reason(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("env", "stored"), [("domain,bogusword", None), ("", "bogusword"), ("", 7)]
+    )
+    def test_a_bad_value_reports_the_default_the_packs_actually_use(
+        self, monkeypatch: pytest.MonkeyPatch, env: str, stored: Any
     ) -> None:
+        """The default *is* effective now: the pack build falls back to it."""
         from trellis_api.routes.settings import _effective_values
 
-        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, "domain,bogusword")
-        effective, errors = _effective_values({})
+        monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, env)
+        settings = {} if stored is None else {_SETTING: stored}
+        effective, errors = _effective_values(settings)
         assert effective[_SETTING] == ",".join(DEFAULT_SEED_NAMESPACES)
+        assert errors[_SETTING] == (
+            "unusable value; packs are built with the default roster"
+        )
         assert "bogusword" not in errors[_SETTING]
+        assert _resolve_seed_namespaces(settings) == (
+            None,
+            GRAPH_SEED_NAMESPACES_INVALID,
+        )
