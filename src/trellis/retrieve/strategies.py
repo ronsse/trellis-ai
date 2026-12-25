@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from trellis.ops.registry import ParameterRegistry
     from trellis.retrieve.pack_builder import StrategyFailure
+    from trellis.stores.base.graph import GraphStore
     from trellis.stores.registry import StoreRegistry
 
 logger = structlog.get_logger()
@@ -2354,27 +2355,28 @@ class GraphSearch(SearchStrategy):
         DSL compiler yet still work.
         """
         # ``self._store`` is typed ``Any`` (graph store backends share
-        # an open ABC), so we annotate locally to keep the ``Any`` taint
-        # from leaking into ``GraphSearch.search``'s caller chain.
-        rows: list[dict[str, Any]]
+        # an open ABC). Naming the ABC here gives these calls its declared
+        # return type, so the ``Any`` does not leak into
+        # ``GraphSearch.search``'s caller chain. A local annotation on
+        # ``rows`` no longer does that: mypy narrows it to ``Any`` on
+        # assignment.
+        store: GraphStore = self._store
         if node_type is None:
-            rows = self._store.query(
+            return store.query(
                 node_type=None,
                 properties=properties,
                 limit=limit,
             )
-            return rows
 
         expanded = expand_entity_type_query(node_type)
         if len(expanded) == 1:
             # No alias fan-out — the legacy single-string filter is
             # sufficient and avoids the DSL hop.
-            rows = self._store.query(
+            return store.query(
                 node_type=expanded[0],
                 properties=properties,
                 limit=limit,
             )
-            return rows
 
         # Multi-value expansion routes through the DSL so backends
         # compile a single ``node_type IN (...)`` query rather than
@@ -2388,10 +2390,9 @@ class GraphSearch(SearchStrategy):
             clauses.append(
                 FilterClause(field=f"properties.{key}", op="eq", value=value)
             )
-        rows = self._store.execute_node_query(
+        return store.execute_node_query(
             NodeQuery(filters=tuple(clauses), limit=limit),
         )
-        return rows
 
     @property
     def seed_namespaces(self) -> tuple[str, ...] | None:

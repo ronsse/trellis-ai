@@ -670,6 +670,9 @@ class _Gate(Mapping[str, Any]):
         raise AssertionError(msg)
 
     __iter__ = __len__ = __bool__ = __repr__ = __eq__ = _refuse  # type: ignore[assignment]
+    # Defining ``__eq__`` already makes the class unhashable; say so explicitly.
+    # The ignore: typeshed's ``Mapping`` inherits ``object.__hash__`` as a callable.
+    __hash__ = None  # type: ignore[assignment]
 
 
 class _Sealed(_Gate):
@@ -714,6 +717,8 @@ class _PackIds(list[Any]):
     sort = reverse = clear = __setitem__ = __delitem__ = _refuse  # type: ignore[assignment]
     __add__ = __radd__ = __iadd__ = __mul__ = __rmul__ = __imul__ = _refuse  # type: ignore[assignment]
     __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __repr__ = _refuse  # type: ignore[assignment]
+    # Defining ``__eq__`` already makes the class unhashable; say so explicitly.
+    __hash__ = None
 
 
 class _JoinGate(_Gate):
