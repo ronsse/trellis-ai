@@ -173,3 +173,69 @@ class TestAnalyzeDomains:
             "graded_successes",
             "success_rate",
         }
+
+
+def _capture(document_store, doc_id: str, record: object = None) -> None:
+    metadata: dict[str, object] = {"source_system": "claude-code"}
+    if record is not None:
+        metadata["domain_resolution"] = record
+    document_store.put(f"capture:claude-code:{doc_id}", f"memory {doc_id}", metadata)
+
+
+class TestDomainResolutionCounts:
+    """Captures and packs counted by their recorded resolution (recording only)."""
+
+    def test_captures_by_how_and_resolved_with_an_unrecorded_bucket(
+        self, stores
+    ) -> None:
+        trace_store, document_store, event_log = stores
+        exact = {"raw": "widget-app", "resolved": "widget-app", "how": "exact", "v": 1}
+        _capture(document_store, "a", exact)
+        _capture(document_store, "b", exact)
+        no_project = {"raw": None, "resolved": None, "how": "none_home"}  # no v
+        _capture(document_store, "c", no_project)
+        _capture(document_store, "d")  # written before the record existed
+        # Not captures: a chunk row and an ordinary document.
+        document_store.put(
+            "capture:claude-code:a#chunk-0", "part", {"domain_resolution": exact}
+        )
+        document_store.put("doc-1", "other", {"domain_resolution": exact})
+
+        payload = analyze_domains(trace_store, document_store, event_log).to_payload()
+
+        assert payload["capture_domain_resolution"] == {
+            "captures": 4,
+            "by_how": {"exact": 2, "none_home": 1, "unrecorded": 1},
+            "by_resolved": {"widget-app": 2, NO_DOMAIN_KEY: 1, "unrecorded": 1},
+            "by_version": {"1": 2, "unrecorded": 1, "unversioned": 1},
+        }
+
+    def test_packs_by_how_split_no_domain_from_unrecorded(self, stores) -> None:
+        trace_store, document_store, event_log = stores
+        record = {"raw": "Widget", "resolved": "widget", "how": "normalised"}
+        event_log.emit(
+            EventType.PACK_ASSEMBLED,
+            source="test",
+            entity_id="p1",
+            entity_type="pack",
+            payload={"domain": "Widget", "domain_resolution": record},
+        )
+        _emit_pack(event_log, "p2", None)
+        _emit_pack(event_log, "p3", "widget")  # predates the record
+
+        payload = analyze_domains(trace_store, document_store, event_log).to_payload()
+
+        assert payload["pack_domain_resolution"] == {
+            "packs": 3,
+            "by_how": {"normalised": 1, "no_domain": 1, "unrecorded": 1},
+        }
+
+    def test_empty_stores_report_zero_counts(self, stores) -> None:
+        payload = analyze_domains(*stores).to_payload()
+        assert payload["capture_domain_resolution"] == {
+            "captures": 0,
+            "by_how": {},
+            "by_resolved": {},
+            "by_version": {},
+        }
+        assert payload["pack_domain_resolution"] == {"packs": 0, "by_how": {}}

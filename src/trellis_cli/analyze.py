@@ -5072,6 +5072,43 @@ def domains(
             rate_cell,
         )
     console.print(table)
+    _print_domain_resolution(report.to_payload())
+
+
+def _print_domain_resolution(payload: dict[str, Any]) -> None:
+    """The recording-only ``domain_resolution`` tallies, one line per bucket."""
+    captures = payload["capture_domain_resolution"]
+    packs = payload["pack_domain_resolution"]
+    console.print()
+    console.print(
+        f"[bold]Capture project records[/bold] ({captures['captures']} captures,"
+        " recording only)"
+    )
+    for title, counts in (
+        ("by how", captures["by_how"]),
+        ("by resolved", captures["by_resolved"]),
+        ("by rule version", captures["by_version"]),
+    ):
+        console.print(f"  {title}: {_top_counts(counts)}")
+    console.print(
+        f"[bold]Pack domain records[/bold] ({packs['packs']} packs):"
+        f" {_top_counts(packs['by_how'])}"
+    )
+
+
+#: Most buckets one text line of the domain-resolution counts shows. JSON
+#: carries every bucket.
+_DOMAIN_RESOLUTION_TOP_N = 10
+
+
+def _top_counts(counts: dict[str, int]) -> str:
+    """The first :data:`_DOMAIN_RESOLUTION_TOP_N` buckets, then "and N more"."""
+    items = list(counts.items())
+    shown = ", ".join(f"{escape(k)} {v}" for k, v in items[:_DOMAIN_RESOLUTION_TOP_N])
+    hidden = len(items) - _DOMAIN_RESOLUTION_TOP_N
+    if hidden > 0:
+        shown += f", and {hidden} more (--format json lists all)"
+    return shown or "-"
 
 
 # ---------------------------------------------------------------------------

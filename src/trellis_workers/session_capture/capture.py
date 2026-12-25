@@ -71,6 +71,7 @@ from trellis.mcp.reconcile import (
     UPDATES_DOC_KEY,
     reconcile_on_write_enabled,
 )
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.schemas.classification import (
     DATA_CLASSIFICATION_KEY,
     DataClassification,
@@ -90,6 +91,10 @@ from trellis_workers.session_capture.models import (
     CandidateMemory,
     CaptureReport,
     SessionDigest,
+)
+from trellis_workers.session_capture.project import (
+    project_domain_record,
+    session_project,
 )
 from trellis_workers.session_capture.secret_scan import scan as scan_for_leak_classes
 from trellis_workers.session_capture.transcripts import (
@@ -227,6 +232,34 @@ def _candidate_metadata(candidate: CandidateMemory) -> dict[str, object]:
             classified_by=[SESSION_INHERIT_CLASSIFIER],
         ).model_dump(mode="json")
     return metadata
+
+
+def _session_domain_record(
+    registry: StoreRegistry, path: Path, root: Path
+) -> dict[str, Any] | None:
+    """The session's ``domain_resolution`` record, or ``None`` on any failure.
+
+    Advisory and wrapped whole, path reading included, so no failure in it can
+    fail or skip a capture write (the ``resolve_stamp_staleness`` rule).
+    """
+    try:
+        return project_domain_record(registry, session_project(path, root))
+    except Exception:  # advisory; never fail a capture write
+        logger.warning("capture_domain_record_failed", exc_info=True)
+        return None
+
+
+def _with_domain_record(
+    metadata: dict[str, object], record: dict[str, Any] | None
+) -> dict[str, object]:
+    """``metadata`` with the record added under ``domain_resolution``, if any.
+
+    Never under ``domain`` and never in ``content_tags``: those are what
+    retrieval scopes on, and this record must change nothing served.
+    """
+    if record is None:
+        return metadata
+    return {**metadata, DOMAIN_RESOLUTION_KEY: record}
 
 
 #: :attr:`GateDecision.gate` values, in the order the gates run.
@@ -502,6 +535,14 @@ def run_capture(
                 )
                 continue
 
+            # Recording only: which project the session ran in. Read after
+            # the judge, from the transcript path and its ``cwd``, so the
+            # judge's prompt is unchanged, and never raises.
+            domain_record = (
+                _session_domain_record(registry, path, transcripts_root)
+                if survivors
+                else None
+            )
             session_records = [
                 SyncRecord(
                     doc_id=candidate.doc_id,
@@ -509,7 +550,9 @@ def run_capture(
                     # not a path: the transcript is found by ``session_id``.
                     source_key=f"session/{candidate.session_id}#{i}",
                     content=candidate.content,
-                    handler_metadata=_candidate_metadata(candidate),
+                    handler_metadata=_with_domain_record(
+                        _candidate_metadata(candidate), domain_record
+                    ),
                 )
                 for i, candidate in enumerate(survivors)
             ]

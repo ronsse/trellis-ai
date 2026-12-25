@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import structlog
@@ -35,6 +36,7 @@ from trellis.core.settings_registry import parse_member_list
 from trellis.core.write_config import WriteBehaviourConfig
 from trellis.errors import ConfigError
 from trellis.ops import ParameterRegistry
+from trellis.ops.domain_resolution import domain_resolution_record
 from trellis.retrieve.authority_rank import resolve_authority_rank_config
 from trellis.retrieve.class_prior import resolve_class_prior_config
 from trellis.retrieve.disclosure import DisclosureConfig
@@ -294,6 +296,10 @@ def build_pack_builder(
         # Jaccard per the config's guidance table.
         semantic_dedup=SemanticDedupConfig(),
         project=project,
+        # Recording only: how each request's ``domain`` resolves, through the
+        # vocabulary a trace's domain resolves against, rides on
+        # ``PACK_ASSEMBLED`` beside ``domain``. No reader uses it.
+        domain_resolver=partial(domain_resolution_record, registry),
         graph_seed_namespaces_state=seed_namespaces_state,
         # The pack-effect holdout (``TRELLIS_PACK_HOLDOUT_RATE``), read per
         # build like every surface's builder, so no surface escapes it.

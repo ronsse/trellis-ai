@@ -2321,6 +2321,74 @@ class TestAnalyzeDomains:
         assert "payments" in result.stdout
         assert "(none)" in result.stdout
 
+    def _seed_capture(self, registry: StoreRegistry) -> None:
+        registry.knowledge.document_store.put(
+            "capture:claude-code:abc",
+            "memory",
+            {
+                "domain_resolution": {
+                    "raw": "[widget]_app",
+                    "resolved": "[widget]-app",
+                    "how": "new",
+                }
+            },
+        )
+
+    def test_json_carries_the_resolution_counts(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        self._seed(temp_stores)
+        self._seed_capture(temp_stores)
+        result = runner.invoke(app, ["analyze", "domains", "--format", "json"])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout.strip())
+        assert data["capture_domain_resolution"] == {
+            "captures": 1,
+            "by_how": {"new": 1},
+            "by_resolved": {"[widget]-app": 1},
+            "by_version": {"unversioned": 1},
+        }
+        assert data["pack_domain_resolution"] == {
+            "packs": 2,
+            "by_how": {"unrecorded": 2},
+        }
+
+    def test_text_prints_the_resolution_counts_unmangled(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        self._seed(temp_stores)
+        self._seed_capture(temp_stores)
+        result = runner.invoke(app, ["analyze", "domains"])
+        assert result.exit_code == 0, result.output
+        out = plain(result.stdout)
+        assert "Capture project records (1 captures, recording only)" in out
+        assert "by resolved: [widget]-app 1" in out
+        assert "Pack domain records (2 packs): unrecorded 2" in out
+
+    def test_text_caps_a_long_bucket_line_and_json_keeps_every_bucket(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        store = temp_stores.knowledge.document_store
+        for i in range(13):
+            store.put(
+                f"capture:claude-code:n{i}",
+                f"memory {i}",
+                {
+                    "domain_resolution": {
+                        "raw": f"proj-{i:02d}",
+                        "resolved": f"proj-{i:02d}",
+                        "how": "new",
+                        "v": 1,
+                    }
+                },
+            )
+        text = plain(runner.invoke(app, ["analyze", "domains"]).stdout)
+        assert "proj-09 1, and 3 more (--format json lists all)" in text
+        assert "proj-10" not in text
+        result = runner.invoke(app, ["analyze", "domains", "--format", "json"])
+        data = json.loads(result.stdout.strip())
+        assert len(data["capture_domain_resolution"]["by_resolved"]) == 13
+
 
 class TestAnalyzeHelp:
     def test_help(self) -> None:
