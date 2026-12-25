@@ -188,6 +188,78 @@ class TestClasses:
         assert report.rows_without_token_estimate == 1
 
 
+class TestPointerUpgrade:
+    """``pointer_upgrade``: the one return session dedup allows (#1426)."""
+
+    def _seed(self, stores: StoreRegistry) -> None:
+        for doc_id, text in (
+            ("doc-up", seed.BASE),
+            ("doc-again", seed.FRESH),
+            ("doc-body", seed.OTHER),
+        ):
+            seed.put_doc(stores, doc_id, text)
+        log = stores.operational.event_log
+        seed.pack(
+            log,
+            "p1",
+            SESSION,
+            _minutes(0),
+            [("doc-body", 4), ("doc-up", 2), ("doc-again", 3)],
+            pointers=frozenset({"doc-up", "doc-again"}),
+        )
+        # doc-up returns with a body; doc-again as a pointer again; doc-body
+        # as a body again.
+        seed.pack(
+            log,
+            "p2",
+            SESSION,
+            _minutes(10),
+            [("doc-up", 9), ("doc-again", 3), ("doc-body", 4)],
+            pointers=frozenset({"doc-again"}),
+        )
+
+    def test_only_a_body_after_pointers_counts(self, stores: StoreRegistry) -> None:
+        self._seed(stores)
+
+        report = _run(stores)
+
+        assert (report.exact_repeat.items, report.exact_repeat.estimated_tokens) == (
+            3,
+            16,
+        )
+        assert (
+            report.pointer_upgrade.items,
+            report.pointer_upgrade.estimated_tokens,
+        ) == (1, 9)
+
+    def test_a_third_serving_after_the_upgrade_is_not_an_upgrade(
+        self, stores: StoreRegistry
+    ) -> None:
+        self._seed(stores)
+        seed.pack(
+            stores.operational.event_log,
+            "p3",
+            SESSION,
+            _minutes(20),
+            [("doc-up", 9)],
+        )
+
+        report = _run(stores)
+
+        assert report.exact_repeat.items == 4
+        assert report.pointer_upgrade.items == 1
+
+    def test_rows_without_a_selection_reason_read_as_bodies(
+        self, stores: StoreRegistry
+    ) -> None:
+        _seed_main_session(stores)
+
+        report = _run(stores)
+
+        assert report.exact_repeat.items == 1
+        assert report.pointer_upgrade.items == 0
+
+
 class TestWindowAndPackSelection:
     def _two_packs_apart(self, stores: StoreRegistry, gap_minutes: int) -> None:
         seed.put_doc(stores, "doc-a", seed.BASE)

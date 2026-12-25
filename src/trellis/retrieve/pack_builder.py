@@ -70,6 +70,7 @@ from trellis.retrieve.concentration import measure_parent_concentration
 from trellis.retrieve.disclosure import (
     DEFAULT_DISCLOSURE,
     DISCLOSURE_OFF,
+    SESSION_DEDUP_POINTER_REPEAT_REASON,
     DisclosureConfig,
     DisclosureResult,
     apply_disclosure,
@@ -213,12 +214,6 @@ DEFAULT_SESSION_DEDUP_WINDOW_MINUTES = 60
 #: assembles more than this many packs inside the time window will re-serve
 #: items last seen beyond the cap: bounded, documented staleness.
 DEFAULT_SESSION_DEDUP_EVENT_LIMIT = 200
-
-#: ``RejectedItem.reason`` for an unchanged item the session has seen only as
-#: a disclosure pointer and that disclosure would serve as a pointer again
-#: (#1426). Such an item may come back once, with a body; a second pointer
-#: is withheld under this reason. See :meth:`PackBuilder._is_suppressed`.
-SESSION_DEDUP_POINTER_REPEAT_REASON = "session_dedup_pointer_repeat"
 
 #: Allowed values for the optional ``retrieval_phase`` passed to :meth:`build`
 #: / :meth:`build_sectioned` — when in the task this pack was fetched,
@@ -1723,9 +1718,7 @@ class PackBuilder:
             selected, repeats = self._partition(
                 selected, lambda item: item.item_id in repeat_ids
             )
-            rejected.extend(
-                self._reject(repeats, SESSION_DEDUP_POINTER_REPEAT_REASON)
-            )
+            rejected.extend(self._reject(repeats, SESSION_DEDUP_POINTER_REPEAT_REASON))
             budget_trace = [
                 step for step in budget_trace if step.item_id not in repeat_ids
             ]

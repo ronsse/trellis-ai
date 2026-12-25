@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trellis.core.pack_holdout import HOLDOUT_KEY
+from trellis.retrieve.disclosure import POINTER_SELECTION_REASON
 from trellis.stores.base.event_log import Event, EventLog, EventType
 
 NOW = datetime(2026, 11, 8, 12, 0, tzinfo=UTC)
@@ -66,8 +67,13 @@ def pack(
     holdout: bool = False,
     sectioned: bool = False,
     rows: bool = True,
+    pointers: frozenset[str] = frozenset(),
 ) -> None:
-    """Append one ``PACK_ASSEMBLED`` serving ``items`` (``(item_id, tokens)``)."""
+    """Append one ``PACK_ASSEMBLED`` serving ``items`` (``(item_id, tokens)``).
+
+    ``pointers`` names the ids the pack served as disclosure pointers; their
+    rows carry the pointer ``selection_reason`` the builder writes.
+    """
     payload: dict[str, Any] = {
         "intent": "synthetic",
         "injected_item_ids": [item_id for item_id, _ in items],
@@ -78,6 +84,11 @@ def pack(
                 "item_id": item_id,
                 **({} if tokens is None else {"estimated_tokens": tokens}),
                 "rank": rank,
+                **(
+                    {"selection_reason": POINTER_SELECTION_REASON}
+                    if item_id in pointers
+                    else {}
+                ),
             }
             for rank, (item_id, tokens) in enumerate(items, start=1)
         ]

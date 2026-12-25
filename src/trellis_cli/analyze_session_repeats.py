@@ -58,6 +58,10 @@ def _render_text(report: SessionRepeatsReport) -> None:
             f"{tally.estimated_tokens} estimated tokens"
         )
     console.print(
+        f"  of the exact repeats, pointer upgrades: {report.pointer_upgrade.items} "
+        f"items, {report.pointer_upgrade.estimated_tokens} estimated tokens"
+    )
+    console.print(
         f"  near-duplicate share of later-pack items: "
         f"{_pct(report.near_duplicate_share)}"
     )

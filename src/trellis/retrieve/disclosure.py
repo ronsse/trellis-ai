@@ -118,6 +118,14 @@ POINTER_LABEL_MAX_CHARS = 80
 #: ``PACK_ASSEMBLED.payload["disclosure"]``.
 POINTER_SELECTION_REASON = "disclosure_pointer"
 
+#: ``RejectedItem.reason`` for an unchanged item a session has seen only as a
+#: pointer and that disclosure would serve as a pointer again (#1426). Such an
+#: item may come back once, with a body; a second pointer is withheld under
+#: this reason by :meth:`~trellis.retrieve.pack_builder.PackBuilder.build`,
+#: which owns session dedup. Defined here, beside the pointer it is about, so
+#: the replay modules can name it without importing the builder.
+SESSION_DEDUP_POINTER_REPEAT_REASON = "session_dedup_pointer_repeat"
+
 DisclosureMode = Literal["graduated", "off"]
 
 
@@ -310,6 +318,7 @@ __all__ = [
     "DISCLOSURE_OFF",
     "POINTER_LABEL_MAX_CHARS",
     "POINTER_SELECTION_REASON",
+    "SESSION_DEDUP_POINTER_REPEAT_REASON",
     "DisclosureConfig",
     "DisclosureMode",
     "DisclosureResult",
