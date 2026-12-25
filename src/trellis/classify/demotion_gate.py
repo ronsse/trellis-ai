@@ -63,6 +63,17 @@ Screening is a *decision* and is kept separate from the write —
 so a caller performing a deliberate manual demotion (which is not an
 inference and needs no evidence) is unaffected.
 
+**Citation scope** (:data:`CITATION_SCOPE_SETTING`, default ``all``). An
+agent working in one project that marks another project's memory unhelpful
+is usually saying "wrong project", not "bad memory". Under ``own_project``
+such a citation is not counted as evidence, but only when both the citing
+pack and the item record a project and the two differ; an unknown side
+counts, so the setting can only narrow what ``all`` would demote. Every
+decision reports the counted figure and the foreign and unknown splits, and
+every screen carries both scopes' outcomes
+(:class:`CitationScopeComparison`), so switching can be priced first.
+Nothing here un-tags an item already demoted.
+
 Demotion remains a **penalty, not an exclusion**, and remains reversible:
 an admitted item is tagged ``signal_quality="noise"`` and dropped from
 packs by default, and ``retention.restore`` can undo the archival that

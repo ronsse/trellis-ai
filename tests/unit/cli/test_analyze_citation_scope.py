@@ -154,7 +154,7 @@ def test_curate_noise_stage_dry_run_matches_live_under_own_project(
 ) -> None:
     """The nightly stage reads item records on both arms, so its dry run
     previews what its live run writes under ``own_project``."""
-    from trellis_cli.worker import _curate_stage_noise_tags  # noqa: PLC0415
+    from trellis_cli.worker import _curate_stage_noise_tags
 
     _seed(temp_stores)
     registry = StoreRegistry(stores_dir=temp_stores.stores_dir)

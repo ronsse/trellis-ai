@@ -4676,6 +4676,39 @@ trellis analyze context-effectiveness [--days N] [--min-appearances N] [--format
 
 Shows per-item success rates and flags noise candidates (items correlating with failure).
 
+It is the read-only dry run of `apply-noise-tags`: it reads the event log and
+the document store and writes nothing. Beside the demotion gate's verdict it
+prints both **citation scopes** side by side, from
+`demotion_screen.scope_comparison` in `--format json`:
+
+| Field | Meaning |
+|-------|---------|
+| `demoted_under_all` / `demoted_under_own_project` | Item ids the gate admits under each scope |
+| `demoted_only_under_all` / `demoted_only_under_own_project` | The set difference both ways (the second is empty by construction) |
+| `unhelpful_citations` | Unhelpful citations on the screened candidates |
+| `unhelpful_same_project` / `unhelpful_foreign_project` / `unhelpful_unknown_side` | The same citations split by side |
+
+The scope is `noise_demotion_citation_scope` (`TRELLIS_DEMOTION_CITATION_SCOPE`,
+settings key of the same name; `all` by default). Under `all` every unhelpful
+citation is evidence, as before the setting existed. Under `own_project` a
+citation is discounted only when the citing pack's
+`domain_resolution.resolved` and the item's own
+`metadata["domain_resolution"].resolved` are both names and differ. Either
+side unrecorded or `none_*`, or a pack that named no domain, counts as under
+`all`: unknown is not evidence of a wrong project, and history carries no
+records. Helpful citations are never scoped. The item side is the item's own
+document row: a chunk is not read through its parent, and a trace id has no
+row, so both read as unknown. Each `demotion_screen.decisions[]` row carries
+`unhelpful_counted` (what the active scope counted), `unhelpful_foreign_project`
+and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An unrecognised
+env or stored value resolves to `all` with a warning naming the variable or
+setting, never the value; `trellis admin settings set` refuses one.
+
+Switching to `own_project` noise-tags fewer items from then on, so more are
+served. It never un-tags an item already tagged `signal_quality="noise"`:
+`apply_noise_tags` stays a dumb writer, and re-screening existing tags is a
+separate action an operator would have to approve.
+
 ### `trellis analyze token-usage`
 
 Analyze token usage across CLI, MCP, and SDK layers.
