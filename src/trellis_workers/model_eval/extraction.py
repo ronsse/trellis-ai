@@ -98,7 +98,10 @@ from trellis.extract.draft_policy import (
 )
 from trellis.extract.llm import _parse_json_with_exception
 from trellis.extract.memory_ingest_hook import _MAX_EXTRACT_TOKENS, _MAX_LLM_CALLS
-from trellis.extract.save_memory import build_save_memory_extractor
+from trellis.extract.save_memory import (
+    MEMORY_EXTRACT_MAX_TOKENS,
+    build_save_memory_extractor,
+)
 from trellis.extract.telemetry import ExtractionFailureError
 from trellis.llm.egress import EgressGate, may_reach_route
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
@@ -264,15 +267,31 @@ class LLMExtractionArm(EvalArm):
     local: bool = Field(default=False, strict=True)
     #: The registry's ``llm.reasoning_effort``; unset sends none.
     reasoning_effort: str | None = Field(default=None, min_length=1)
+    #: The completion budget sent with each call. Unset sends the stage's
+    #: production default (the extraction or reconcile completion-tokens
+    #: knob's default), so an arm without one measures production.
+    max_tokens: int | None = Field(default=None, gt=0, strict=True)
 
     def fingerprint_fields(self) -> dict[str, Any]:
-        """Everything a call depends on, never the key's variable."""
+        """Everything a call depends on, never the key's variable.
+
+        An unset ``max_tokens`` is left out, so an arm file written before
+        the field existed keeps its fingerprint and its resume.
+        """
         fields = super().fingerprint_fields()
         fields.pop("api_key_env", None)
+        if fields.get("max_tokens") is None:
+            fields.pop("max_tokens", None)
         return fields
 
+    def completion_tokens(self, production_default: int) -> int:
+        """The budget this arm sends: its own, else ``production_default``."""
+        return production_default if self.max_tokens is None else self.max_tokens
 
-_FINGERPRINT_HINT = " (kind, model, base_url, provider, local or reasoning_effort)"
+
+_FINGERPRINT_HINT = (
+    " (kind, model, base_url, provider, local, reasoning_effort or max_tokens)"
+)
 
 
 class ExtractionArmFile(TrellisModel):
@@ -287,6 +306,19 @@ class ExtractionArmFile(TrellisModel):
             msg = "arm names must be unique"
             raise ValueError(msg)
         return self
+
+
+def refuse_arm_max_tokens(arms: Sequence[LLMExtractionArm], stage: str) -> None:
+    """Refuse an arm that sets ``max_tokens`` on a stage that cannot send it.
+
+    The arm model is shared by every stage, and only the extraction and
+    reconcile stages pass the arm's budget to the call; elsewhere a set
+    value would be silently ignored and the run would not measure it.
+    """
+    named = sorted(arm.name for arm in arms if arm.max_tokens is not None)
+    if named:
+        msg = f"{stage} does not honour an arm's max_tokens; set on: {named}"
+        raise EvalConfigError(msg)
 
 
 def load_arms(path: Path) -> list[LLMExtractionArm]:
@@ -572,11 +604,14 @@ def extract_with_llm(
     *,
     local: bool,
     timeout: float,
+    max_tokens: int = MEMORY_EXTRACT_MAX_TOKENS,
 ) -> CallResult:
     """Production's memory extractor on one row, once the row's label admits the route.
 
     The extractor is built here, per call, around the arm's client, as the
     MCP wiring builds it, and called as ``run_memory_extraction`` calls it.
+    ``max_tokens`` is the completion budget the extractor sends; the default
+    is production's.
     """
     if not may_send(row.sensitivity, local=local):
         return CallResult(
@@ -584,7 +619,7 @@ def extract_with_llm(
         )
     guarded = GuardedClient(client, timeout=timeout)
     extractor = build_save_memory_extractor(
-        alias_resolver=_no_alias, llm_client=guarded
+        alias_resolver=_no_alias, llm_client=guarded, max_tokens=max_tokens
     )
     try:
         result = asyncio.run(
@@ -680,6 +715,7 @@ class ExtractionRunner:
             client,
             local=self._locality[arm.name],
             timeout=self._timeout,
+            max_tokens=arm.completion_tokens(MEMORY_EXTRACT_MAX_TOKENS),
         )
 
 

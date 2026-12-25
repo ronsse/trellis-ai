@@ -33,7 +33,11 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from trellis.core.write_config import MEMORY_EXTRACTION_FLAG, resolve_write_behaviour
+from trellis.core.write_config import (
+    MEMORY_EXTRACTION_FLAG,
+    memory_extraction_completion_tokens,
+    resolve_write_behaviour,
+)
 from trellis.extract.entity_resolution import build_name_alias_resolver
 from trellis.extract.save_memory import MEMORY_EXTRACT_MAX_TOKENS
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
@@ -114,6 +118,7 @@ def build_memory_extractor(registry: StoreRegistry, *, opt_in: bool) -> Any | No
         extractor = build_save_memory_extractor(
             alias_resolver=_graph_alias_resolver(registry),
             llm_client=llm_client,
+            max_tokens=memory_extraction_completion_tokens(registry),
         )
     except Exception:
         logger.exception("memory_extractor_build_failed")

@@ -31,7 +31,9 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from trellis.core.write_config import reconcile_completion_tokens
 from trellis.llm.routing import LLMConsumer
+from trellis.mcp.reconcile import reconcile_on_write_enabled
 from trellis.stores.registry import StoreRegistry
 from trellis_workers.session_capture.capture import (
     DEFAULT_SAMPLE_DENOMINATOR,
@@ -213,7 +215,8 @@ def run_sweep(
         CaptureJudgeUnavailableError: no distillation judge could be built.
         ConfigError: ``TRELLIS_CAPTURE_PROMPT_VARIANT`` names no known prompt,
             or ``TRELLIS_CAPTURE_COMPLETION_TOKENS`` is set and is not a
-            positive integer.
+            positive integer, or reconcile-on-write is on and
+            ``TRELLIS_RECONCILE_COMPLETION_TOKENS`` is set and is not one.
     """
     root = Path(os.environ.get(ENV_ROOT, str(_default_root())))
     watermark = Path(os.environ.get(ENV_WATERMARK, str(_default_watermark())))
@@ -225,6 +228,11 @@ def run_sweep(
     store_registry = registry
     if store_registry is None:
         store_registry = StoreRegistry.from_config_dir()
+    if reconcile_on_write_enabled(store_registry):
+        # The reconcile judge's budget is resolved per sweep inside the
+        # reconcile pass; reading it here makes a refused value fail the run
+        # before any session is judged, as the capture budget does.
+        reconcile_completion_tokens(store_registry)
     client = build_judge_client(store_registry)
 
     return run_capture(

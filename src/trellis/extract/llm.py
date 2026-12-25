@@ -36,6 +36,7 @@ from trellis.extract.base import ExtractorTier
 from trellis.extract.prompts import ENTITY_EXTRACTION_V1, PromptTemplate, render
 from trellis.extract.telemetry import (
     ExtractionFailureError,
+    ExtractionFailureKind,
     ParseSalvageKind,
     emit_extraction_failure,
     emit_parse_salvaged,
@@ -45,6 +46,7 @@ from trellis.llm.json_response import (
     coerce_finite_float,
     parse_json_response,
 )
+from trellis.llm.types import stopped_at_max_tokens
 from trellis.schemas.enums import NodeRole
 from trellis.schemas.extraction import (
     EdgeDraft,
@@ -160,11 +162,19 @@ class LLMExtractor:
         # response was not a clean JSON object — the happy path skips it.
         parsed, parse_exc, salvage_kind = _parse_json_with_exception(response.content)
         if parsed is None:
+            # A cut-off is decided by the client's stop reason alone, never by
+            # the reply's length (ADR §2.5): no reason reported stays a
+            # ``parse_error``.
+            failure_kind: ExtractionFailureKind = (
+                "max_tokens_reached"
+                if stopped_at_max_tokens(response)
+                else "parse_error"
+            )
             emit_extraction_failure(
                 event_log=self._event_log,
                 extractor_id=self.__class__.__name__,
                 extractor_tier="llm",
-                failure_kind="parse_error",
+                failure_kind=failure_kind,
                 source_hint=source_hint,
                 prompt_hash=_prompt_hash(messages),
                 source_excerpt_hash=content_hash(text) if text else None,
@@ -184,6 +194,8 @@ class LLMExtractor:
                 "llm_extractor_parse_failed",
                 extractor=self.name,
                 response_len=len(response.content),
+                failure_kind=failure_kind,
+                max_tokens=self._max_tokens,
             )
             # POC directive: silent fallbacks are forbidden. The
             # dispatcher catches this and degrades explicitly with a
@@ -195,7 +207,7 @@ class LLMExtractor:
             )
             raise ExtractionFailureError(
                 msg,
-                failure_kind="parse_error",
+                failure_kind=failure_kind,
                 extractor_id=self.__class__.__name__,
             )
 

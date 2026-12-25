@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from trellis.core.write_config import DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS
 from trellis.extract.alias_match import AliasMatchExtractor, AliasResolver
 from trellis.extract.hybrid import HybridJSONExtractor
 from trellis.extract.llm import LLMExtractor
@@ -29,11 +30,13 @@ from trellis.extract.prompts.extraction import MEMORY_EXTRACTION_V1
 if TYPE_CHECKING:
     from trellis.llm.protocol import LLMClient
 
-#: Output-token cap for the one LLM call a memory gets. 400 truncated a
-#: Claude reply on an entity-dense memory (a complete one needed ~420), and a
-#: truncated reply is a JSON parse failure that writes no entity at all. The
-#: cap is a ceiling, not a spend: a short memory's reply stays short.
-MEMORY_EXTRACT_MAX_TOKENS = 1000
+#: Output-token cap for the one LLM call a memory gets, when the operator sets
+#: none. 400 truncated a Claude reply on an entity-dense memory (a complete one
+#: needed ~420), and a truncated reply writes no entity at all. The cap is a
+#: ceiling, not a spend: a short memory's reply stays short. Production callers
+#: pass :func:`~trellis.core.write_config.memory_extraction_completion_tokens`,
+#: whose default this is.
+MEMORY_EXTRACT_MAX_TOKENS = DEFAULT_MEMORY_EXTRACTION_COMPLETION_TOKENS
 
 
 def build_save_memory_extractor(

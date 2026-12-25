@@ -116,6 +116,7 @@ from trellis_workers.model_eval.extraction import (
     _usage,
     build_client_for,
     load_arms,
+    refuse_arm_max_tokens,
     route_is_local,
 )
 from trellis_workers.model_eval.files import read_jsonl, write_private
@@ -625,6 +626,7 @@ def run_eval(
     fake); the guard, the runner, the distiller, its prompt and its parser are
     unchanged.
     """
+    refuse_arm_max_tokens(arms, "eval-precedent")
     sample = load_sample(sample_path)
     locality = {arm.name: arm_route_is_local(arm) for arm in arms}
     hosted = [name for name, local in locality.items() if not local]

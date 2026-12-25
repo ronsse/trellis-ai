@@ -194,6 +194,7 @@ class AnthropicClient:
             content=content,
             model=getattr(resp, "model", chosen_model),
             usage=usage,
+            stop_reason=_stop_reason(getattr(resp, "stop_reason", None)),
         )
 
 
@@ -209,6 +210,14 @@ def _split_system(
         else:
             conversation.append({"role": m.role, "content": m.content})
     return "\n\n".join(system_parts), conversation
+
+
+def _stop_reason(stop_reason: object) -> str | None:
+    """Anthropic's ``stop_reason``, which already names a cut-off ``max_tokens``.
+
+    A non-string (absent, or a stub's attribute) is ``None``.
+    """
+    return stop_reason if isinstance(stop_reason, str) else None
 
 
 def _extract_text(resp: Any) -> str:

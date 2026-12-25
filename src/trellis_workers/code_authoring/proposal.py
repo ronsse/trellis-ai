@@ -185,6 +185,12 @@ _FAILURE_KIND_ACTIONS: dict[str, str] = {
         "log the offending input shape before re-raising — silent fallbacks "
         "here are the defect Item 4 was meant to retire."
     ),
+    "max_tokens_reached": (
+        "The model's reply was cut off at the completion budget before it "
+        "finished the JSON. Check whether the model reasons before it "
+        "answers; if it does, raise the stage's completion-budget knob "
+        "before changing the prompt or the parser."
+    ),
     "validation_error": (
         "An extraction validator is flagging malformed drafts. Audit the "
         "validator rule set vs. the extractor's output schema — drift "

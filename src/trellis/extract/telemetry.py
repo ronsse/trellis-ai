@@ -77,8 +77,17 @@ logger = structlog.get_logger(__name__)
 #: rare collector-level escapes for free; analyzers that care about
 #: pipeline-only failures can filter on
 #: ``payload.failure_kind != "batch_collector_error"``.
+#:
+#: ``max_tokens_reached`` is a reply that could not be parsed **and** whose
+#: client reported it was cut off at the request's ``max_tokens``
+#: (:func:`trellis.llm.types.stopped_at_max_tokens`). It is the
+#: ``parse_error`` a larger completion budget would fix, kept apart so an
+#: operator raises the budget rather than debugging the prompt. A client
+#: that reports no stop reason keeps every unparseable reply a
+#: ``parse_error``; the reply's length never decides (ADR §2.5).
 ExtractionFailureKind = Literal[
     "parse_error",
+    "max_tokens_reached",
     "validation_error",
     "policy_violation",
     "low_confidence",

@@ -22,7 +22,7 @@ from trellis.llm.providers.openai import (
     OpenAIEmbedder,
     _extract_usage,
 )
-from trellis.llm.types import Message, TokenUsage
+from trellis.llm.types import STOP_REASON_MAX_TOKENS, Message, TokenUsage
 
 # -- Mock builders ---------------------------------------------------------
 
@@ -640,3 +640,42 @@ class TestReasoningTokens:
         assert "completion_tokens_details" in types.CompletionUsage.model_fields
         details = types.completion_usage.CompletionTokensDetails
         assert "reasoning_tokens" in details.model_fields
+
+
+class TestStopReason:
+    """``finish_reason`` reaches ``LLMResponse.stop_reason``, a cut-off normalised."""
+
+    @staticmethod
+    def _response(finish_reason: object) -> SimpleNamespace:
+        resp = _make_chat_response()
+        resp.choices[0].finish_reason = finish_reason
+        return resp
+
+    async def test_length_is_normalised_to_max_tokens(self) -> None:
+        client_obj, _ = _chat_mock(self._response("length"))
+        resp = await OpenAIClient(client=client_obj).generate(
+            messages=[Message(role="user", content="hi")]
+        )
+        assert resp.stop_reason == STOP_REASON_MAX_TOKENS
+
+    async def test_other_reasons_pass_through(self) -> None:
+        client_obj, _ = _chat_mock(self._response("stop"))
+        resp = await OpenAIClient(client=client_obj).generate(
+            messages=[Message(role="user", content="hi")]
+        )
+        assert resp.stop_reason == "stop"
+
+    @pytest.mark.parametrize("finish_reason", [None, 7])
+    async def test_absent_or_non_string_is_none(self, finish_reason: object) -> None:
+        client_obj, _ = _chat_mock(self._response(finish_reason))
+        resp = await OpenAIClient(client=client_obj).generate(
+            messages=[Message(role="user", content="hi")]
+        )
+        assert resp.stop_reason is None
+
+    async def test_choice_without_the_attribute_is_none(self) -> None:
+        client_obj, _ = _chat_mock(_make_chat_response())
+        resp = await OpenAIClient(client=client_obj).generate(
+            messages=[Message(role="user", content="hi")]
+        )
+        assert resp.stop_reason is None

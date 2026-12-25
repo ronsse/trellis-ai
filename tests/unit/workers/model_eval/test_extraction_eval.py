@@ -967,3 +967,45 @@ def test_the_command_is_dispatched_from_the_capture_entry_point(
     )
     assert entry.main(["eval-extraction", "--sample", "x"]) == 0
     assert seen == [["--sample", "x"]]
+
+
+# --- the arm's completion budget (#1419) --------------------------------------
+
+
+def _sent_max_tokens(tmp_path: Path, arm: LLMExtractionArm) -> list[int]:
+    seen: list[int] = []
+
+    class Recording(FakeLLM):
+        async def generate(self, *, messages: list[Any], **kw: Any) -> LLMResponse:
+            seen.append(kw["max_tokens"])
+            return await super().generate(messages=messages)
+
+    with capture_logs():
+        run_eval(
+            _write_jsonl(tmp_path / "s.jsonl", _EGRESS_ROWS[:1]),
+            [arm],
+            tmp_path / "out",
+            build_client=lambda _arm: Recording([]),
+        )
+    return seen
+
+
+def test_an_arm_s_max_tokens_is_the_budget_sent(tmp_path: Path) -> None:
+    assert _sent_max_tokens(tmp_path, _llm_arm(max_tokens=4000)) == [4000]
+
+
+def test_an_arm_without_max_tokens_sends_production_s(tmp_path: Path) -> None:
+    assert _sent_max_tokens(tmp_path, _llm_arm()) == [MEMORY_EXTRACT_MAX_TOKENS]
+
+
+def test_an_unset_max_tokens_leaves_the_fingerprint_unchanged() -> None:
+    """An arm file written before the field keeps its resume."""
+    arm = _llm_arm()
+    assert "max_tokens" not in arm.fingerprint_fields()
+    assert _llm_arm(max_tokens=4000).fingerprint() != arm.fingerprint()
+
+
+@pytest.mark.parametrize("value", [0, -1, "4000", True, 1.5])
+def test_max_tokens_must_be_a_positive_integer(value: Any) -> None:
+    with pytest.raises(ValueError, match="max_tokens"):
+        _llm_arm(max_tokens=value)
