@@ -16,8 +16,9 @@ reversed: ``-srv-widget-app`` is ``/srv/widget-app`` or ``/srv/widget/app``.
 So the name is read from the ``cwd`` field the transcript's records carry, and
 trusted only once one of its ancestors (or the cwd itself) encodes to exactly
 the project directory, which is then the launch directory. ``raw`` is that
-directory's last component: a project name, never a path, so no user name
-from the rest of the path is stored.
+directory's last component, never a path, so the rest of the path (where a
+user name usually sits) is not stored. The last component itself is stored,
+so a home directory the rule below does not recognise records its name.
 
 **Sessions that name no project** record ``raw: None, resolved: None`` and a
 ``how`` that says why. The rule is conservative, a structural check of the
@@ -25,8 +26,11 @@ path and never a reading of the content:
 
 * :data:`NONE_NO_CWD`: no record carries a usable ``cwd``.
 * :data:`NONE_CWD_MISMATCH`: no ancestor of the cwd encodes to the directory.
-* :data:`NONE_HOME`: the launch directory is ``/``, ``/root``,
-  ``/home/<user>``, ``/Users/<user>`` or the sweep's own home.
+* :data:`NONE_HOME`: the launch directory is ``/``, ``/root``, the sweep's
+  own home, or any directory whose parent is named ``home`` or ``Users``
+  (case-insensitive, at any depth: ``/home/<u>``, ``/var/home/<u>``,
+  ``/mnt/c/Users/<u>``). A home under another layout (``/data/<u>``) is not
+  recognised and records its last component.
 * :data:`NONE_MOUNT`: a mount root, ``/mnt/<x>``, ``/media/<x>``,
   ``/media/<user>/<x>`` or ``/Volumes/<x>``.
 * :data:`NONE_CONTAINER`: a directory whose name is a generic container of
@@ -35,7 +39,10 @@ path and never a reading of the content:
 **Worktrees.** A launch directory that is a git worktree is named for its
 branch, not its project. A path under ``<repo>/.claude/worktrees/`` and a
 directory whose ``.git`` file points into ``<repo>/.git/worktrees/`` both
-read as ``<repo>``'s name (:data:`PROJECT_FROM_WORKTREE`). A launch directory
+read as ``<repo>``'s name (:data:`PROJECT_FROM_WORKTREE`); a relative
+``gitdir:`` is resolved against the worktree. The ``.git`` file is read only
+when it is a regular file, so a FIFO or device there cannot block the sweep.
+A launch directory
 that no longer exists cannot be checked and is marked
 :data:`PROJECT_FROM_CWD_ABSENT`, so a report can discount it.
 """
@@ -43,7 +50,9 @@ that no longer exists cannot be checked and is marked
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -53,6 +62,12 @@ from trellis.ops.domain_resolution import domain_resolution_record
 
 if TYPE_CHECKING:
     from trellis.stores.registry import StoreRegistry
+
+#: Version of the rules in this module, recorded as ``v`` on every record.
+#: Bump it whenever a ``NONE_*``, worktree or launch-directory rule changes:
+#: the first record wins on a re-put, so a report must be able to tell "the
+#: session had no project" from "an older rule could not tell".
+RULE_VERSION = 1
 
 #: ``project_from`` when the launch directory itself names the project.
 PROJECT_FROM_CWD = "cwd"
@@ -95,7 +110,8 @@ CONTAINER_NAMES = frozenset(
     }
 )
 
-_HOME_ROOTS = frozenset({"home", "Users"})
+#: Parent-directory names, casefolded, whose children are home directories.
+_HOME_PARENTS = frozenset({"home", "users"})
 _MOUNT_ROOTS = frozenset({"mnt", "media", "Volumes"})
 
 #: How many leading records are read looking for a ``cwd``. Claude Code puts
@@ -155,7 +171,7 @@ def _no_project_reason(directory: PurePosixPath) -> str | None:
     parts = directory.parts
     if len(parts) <= 1 or str(directory) == "/root":
         return NONE_HOME
-    if len(parts) == 3 and parts[1] in _HOME_ROOTS:  # noqa: PLR2004 - /home/<user>
+    if len(parts) > 2 and directory.parent.name.casefold() in _HOME_PARENTS:  # noqa: PLR2004
         return NONE_HOME
     try:
         if directory == PurePosixPath(Path.home()):
@@ -177,14 +193,22 @@ def _worktree_repository(directory: PurePosixPath) -> PurePosixPath | None:
     for index in range(1, len(parts) - 1):
         if parts[index] == ".claude" and parts[index + 1] == "worktrees":
             return PurePosixPath(*parts[:index])
+    git_file = Path(directory, ".git")
     try:
-        with Path(directory, ".git").open(encoding="utf-8") as handle:
+        # Only a regular file is opened: lstat follows no link, and a FIFO or
+        # device would block ``open`` where no wrapper can catch it.
+        if not stat.S_ISREG(os.lstat(git_file).st_mode):
+            return None  # a plain repository's directory, or anything odd
+        with git_file.open(encoding="utf-8") as handle:
             text = handle.read(_GIT_FILE_MAX_BYTES)
     except (OSError, UnicodeDecodeError):
-        return None  # a plain repository, no repository, or unreadable
+        return None  # no repository, or unreadable
     if not text.startswith("gitdir:"):
         return None
-    gitdir = PurePosixPath(text.removeprefix("gitdir:").strip())
+    target = text.removeprefix("gitdir:").strip()
+    # git 2.48+ may write a relative gitdir, relative to the worktree.
+    # ``/`` keeps an absolute target as is; normpath folds the ``..`` parts.
+    gitdir = PurePosixPath(os.path.normpath(directory / target))
     git_parts = gitdir.parts
     for index in range(len(git_parts) - 1):
         if git_parts[index] == ".git" and git_parts[index + 1] == "worktrees":
@@ -214,6 +238,8 @@ def session_project(path: Path, root: Path) -> SessionProject:
         return SessionProject(None, reason)
     if repository is not None:
         return SessionProject(directory.name, PROJECT_FROM_WORKTREE)
+    # A stat on a dead network mount can block; that is not cheaply made
+    # safe, and a launch directory on one is rare enough to accept the risk.
     try:
         present = path_is_present(Path(launch))
     except OSError:
@@ -235,11 +261,11 @@ def project_domain_record(
     reason as ``how``.
     """
     if found.name is None:
-        return {"raw": None, "resolved": None, "how": found.source}
+        return {"raw": None, "resolved": None, "how": found.source, "v": RULE_VERSION}
     record = domain_resolution_record(registry, found.name)
     if record is None:
         return None
-    return {**record, "project_from": found.source}
+    return {**record, "project_from": found.source, "v": RULE_VERSION}
 
 
 __all__ = [
@@ -252,6 +278,7 @@ __all__ = [
     "PROJECT_FROM_CWD",
     "PROJECT_FROM_CWD_ABSENT",
     "PROJECT_FROM_WORKTREE",
+    "RULE_VERSION",
     "SessionProject",
     "encode_project_dir",
     "project_domain_record",

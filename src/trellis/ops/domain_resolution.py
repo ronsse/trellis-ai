@@ -64,9 +64,18 @@ class DomainVocabulary:
     known: frozenset[str]
 
 
-_cache: weakref.WeakKeyDictionary[StoreRegistry, tuple[float, DomainVocabulary]] = (
-    weakref.WeakKeyDictionary()
-)
+class VocabularyUnavailableError(RuntimeError):
+    """The vocabulary read failed within the current TTL window.
+
+    Raised from the cache, without re-reading, so a broken store is read and
+    logged (with its traceback) once per window rather than on every write or
+    pack that names a domain. Callers treat it like any resolver failure.
+    """
+
+
+_cache: weakref.WeakKeyDictionary[
+    StoreRegistry, tuple[float, DomainVocabulary | None]
+] = weakref.WeakKeyDictionary()
 _cache_lock = threading.Lock()
 
 
@@ -100,13 +109,28 @@ def read_domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
 
 
 def domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
-    """The vocabulary for ``registry``, read at most once per TTL."""
+    """The vocabulary for ``registry``, read at most once per TTL.
+
+    A failed read is cached for the same TTL as a success: it is logged once,
+    with its traceback, and every call in the window raises
+    :class:`VocabularyUnavailableError` without reading again.
+    """
     now = time.monotonic()
     with _cache_lock:
         cached = _cache.get(registry)
-        if cached is not None and cached[0] > now:
-            return cached[1]
-    vocabulary = read_domain_vocabulary(registry)
+    if cached is not None and cached[0] > now:
+        if cached[1] is None:
+            msg = "domain vocabulary read failed within the current window"
+            raise VocabularyUnavailableError(msg)
+        return cached[1]
+    try:
+        vocabulary = read_domain_vocabulary(registry)
+    except Exception as exc:
+        logger.warning("domain_resolution.vocabulary_read_failed", exc_info=True)
+        with _cache_lock:
+            _cache[registry] = (now + VOCABULARY_TTL_SECONDS, None)
+        msg = "domain vocabulary read failed"
+        raise VocabularyUnavailableError(msg) from exc
     with _cache_lock:
         _cache[registry] = (now + VOCABULARY_TTL_SECONDS, vocabulary)
     return vocabulary
@@ -133,6 +157,8 @@ def domain_resolution_record(
         return None
     try:
         return resolve_with_registry(registry, raw).to_record()
+    except VocabularyUnavailableError:
+        return None  # already logged once for this window
     except Exception:  # advisory; never fail a write or a pack
         logger.warning("domain_resolution.record_failed", exc_info=True)
         return None
@@ -155,6 +181,8 @@ def stamp_domain_resolution(
         resolution = resolve_with_registry(registry, domain)
         metadata = {**trace.metadata, DOMAIN_RESOLUTION_KEY: resolution.to_record()}
         return trace.model_copy(update={"metadata": metadata}), resolution
+    except VocabularyUnavailableError:
+        return trace, None  # already logged once for this window
     except Exception:  # advisory; never fail a write
         logger.warning("domain_resolution.stamp_failed", exc_info=True)
         return trace, None

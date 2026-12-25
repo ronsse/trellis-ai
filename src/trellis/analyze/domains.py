@@ -13,7 +13,9 @@ The output is the empirical substrate a human needs to decide domain slices.
 Two recording-only tallies ride beside the per-domain rows. Session captures
 are counted by their ``metadata["domain_resolution"]`` record (the project the
 session ran in, by ``how`` and by ``resolved``), and packs by the
-``domain_resolution`` on ``PACK_ASSEMBLED`` (by ``how``). A capture written
+``domain_resolution`` on ``PACK_ASSEMBLED`` (by ``how``). Captures are also
+counted by the record's rule version ``v``, since the first record wins on a
+re-put and a later rule may place a session an older one could not. A capture written
 before the record existed counts as ``unrecorded``, as does a pack that named
 a domain and carries no record; a pack that named none counts as
 ``no_domain``. Nothing reads either record to serve; these counts are what a
@@ -53,6 +55,9 @@ NO_DOMAIN_KEY = "(none)"
 
 #: Bucket for a capture, or a pack that named a domain, with no record.
 UNRECORDED_KEY = "unrecorded"
+
+#: Version bucket for a capture record that carries no rule version ``v``.
+UNVERSIONED_KEY = "unversioned"
 
 #: Bucket for a pack whose request named no domain.
 NO_PACK_DOMAIN_KEY = "no_domain"
@@ -101,12 +106,17 @@ class ResolutionTally:
     total: int = 0
     by_how: dict[str, int] = field(default_factory=dict)
     by_resolved: dict[str, int] = field(default_factory=dict)
+    by_version: dict[str, int] = field(default_factory=dict)
 
-    def add(self, how: str, resolved: str | None = None) -> None:
+    def add(
+        self, how: str, resolved: str | None = None, version: str | None = None
+    ) -> None:
         self.total += 1
         self.by_how[how] = self.by_how.get(how, 0) + 1
         if resolved is not None:
             self.by_resolved[resolved] = self.by_resolved.get(resolved, 0) + 1
+        if version is not None:
+            self.by_version[version] = self.by_version.get(version, 0) + 1
 
 
 @dataclass
@@ -127,6 +137,7 @@ class DomainReport:
                 "captures": self.captures.total,
                 "by_how": _sorted_counts(self.captures.by_how),
                 "by_resolved": _sorted_counts(self.captures.by_resolved),
+                "by_version": _sorted_counts(self.captures.by_version),
             },
             "pack_domain_resolution": {
                 "packs": self.packs.total,
@@ -145,11 +156,15 @@ def _tally_capture(tally: ResolutionTally, metadata: Mapping[str, Any]) -> None:
     record = metadata.get(DOMAIN_RESOLUTION_KEY)
     how = record.get("how") if isinstance(record, Mapping) else None
     if not isinstance(how, str) or not how:
-        tally.add(UNRECORDED_KEY, UNRECORDED_KEY)
+        tally.add(UNRECORDED_KEY, UNRECORDED_KEY, UNRECORDED_KEY)
         return
     resolved = record.get("resolved") if isinstance(record, Mapping) else None
+    named = isinstance(resolved, str) and bool(resolved)
+    version = record.get("v") if isinstance(record, Mapping) else None
     tally.add(
-        how, resolved if isinstance(resolved, str) and resolved else NO_DOMAIN_KEY
+        how,
+        resolved if named else NO_DOMAIN_KEY,
+        str(version) if isinstance(version, int) else UNVERSIONED_KEY,
     )
 
 
@@ -297,6 +312,7 @@ __all__ = [
     "NO_DOMAIN_KEY",
     "NO_PACK_DOMAIN_KEY",
     "UNRECORDED_KEY",
+    "UNVERSIONED_KEY",
     "DomainReport",
     "DomainUsage",
     "ResolutionTally",

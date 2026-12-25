@@ -9,6 +9,8 @@ project, path and name here is invented.
 
 from __future__ import annotations
 
+import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from trellis_workers.session_capture.project import (
     PROJECT_FROM_CWD,
     PROJECT_FROM_CWD_ABSENT,
     PROJECT_FROM_WORKTREE,
+    RULE_VERSION,
     SessionProject,
     encode_project_dir,
     session_project,
@@ -177,7 +180,17 @@ class TestSessionProject:
 
     @pytest.mark.parametrize(
         "cwd",
-        ["/", "/root", "/home/someone", "/Users/someone", "/home"],
+        [
+            "/",
+            "/root",
+            "/home/someone",
+            "/Users/someone",
+            "/home",
+            "/mnt/c/Users/someone",
+            "/var/home/someone",
+            "/export/home/someone",
+            "/srv/x/HOME/someone",
+        ],
     )
     def test_a_home_directory_records_none(self, tmp_path: Path, cwd: str) -> None:
         root = tmp_path / "projects"
@@ -231,6 +244,53 @@ class TestSessionProject:
             "widget-app", PROJECT_FROM_WORKTREE
         )
 
+    @pytest.mark.parametrize(
+        ("gitdir", "repo_name"),
+        [
+            ("../.git/worktrees/wt", "repo1"),
+            ("../../repo2/.git/worktrees/wt2", "repo2"),
+        ],
+    )
+    def test_a_relative_gitdir_is_read_from_the_worktree(
+        self, tmp_path: Path, gitdir: str, repo_name: str
+    ) -> None:
+        if repo_name == "repo1":
+            launch = tmp_path / "repo1" / "wt"  # a worktree inside its repo
+        else:
+            launch = tmp_path / "trees" / "wt2"
+        launch.mkdir(parents=True)
+        (launch / ".git").write_text(f"gitdir: {gitdir}\n")
+        root = tmp_path / "projects"
+        assert session_project(_session(root, str(launch)), root) == SessionProject(
+            repo_name, PROJECT_FROM_WORKTREE
+        )
+
+    def test_a_fifo_where_the_git_file_sits_does_not_block(
+        self, tmp_path: Path
+    ) -> None:
+        launch = tmp_path / "code" / "widget-app"
+        launch.mkdir(parents=True)
+        os.mkfifo(launch / ".git")
+        root = tmp_path / "projects"
+        path = _session(root, str(launch))
+        found: list[SessionProject] = []
+        worker = threading.Thread(
+            target=lambda: found.append(session_project(path, root)), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=5)
+        if worker.is_alive():
+            # Unblock the reader so the test process can exit, then fail.
+            fd = os.open(launch / ".git", os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+            pytest.fail("session_project blocked on a FIFO at <launch>/.git")
+        assert found == [SessionProject("widget-app", PROJECT_FROM_CWD)]
+
+    def test_a_relative_cwd_is_refused(self, tmp_path: Path) -> None:
+        root = tmp_path / "projects"
+        path = _session(root, "widget-app", project_dir="widget-app")
+        assert session_project(path, root) == SessionProject(None, NONE_NO_CWD)
+
     def test_a_vanished_launch_directory_is_marked(self, tmp_path: Path) -> None:
         root = tmp_path / "projects"
         gone = tmp_path / "gone" / "widget-app"
@@ -262,6 +322,7 @@ class TestSweepRecords:
             "resolved": "widget-app",
             "how": "normalised",
             "project_from": PROJECT_FROM_CWD,
+            "v": RULE_VERSION,
         }
         assert "domain" not in metadata
         assert "domain" not in (metadata.get("content_tags") or {})
@@ -287,6 +348,7 @@ class TestSweepRecords:
             "raw": None,
             "resolved": None,
             "how": NONE_HOME,
+            "v": RULE_VERSION,
         }
 
     @pytest.mark.parametrize(
@@ -385,3 +447,47 @@ class TestNoReaderSeesIt:
         """A domain-less capture passes every scope, whatever it recorded."""
         assert _passes_domain_scope({DOMAIN_RESOLUTION_KEY: _RECORD}, asked)
         assert _passes_domain_scope({}, asked)
+
+
+class TestVocabularyFailureIsCached:
+    """A broken vocabulary read is read and logged once per TTL window."""
+
+    def test_one_read_and_one_traceback_per_window(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        calls: list[object] = []
+
+        def boom(reg: object) -> Any:
+            calls.append(reg)
+            msg = "vocabulary exploded"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(resolution_mod, "read_domain_vocabulary", boom)
+        with capture_logs() as logs:
+            for _ in range(5):
+                assert resolution_mod.domain_resolution_record(registry, "x") is None
+        assert len(calls) == 1
+        warnings = [e for e in logs if e["log_level"] == "warning"]
+        assert [e["event"] for e in warnings] == [
+            "domain_resolution.vocabulary_read_failed"
+        ]
+
+    def test_the_window_expires(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[object] = []
+
+        def boom(reg: object) -> Any:
+            calls.append(reg)
+            msg = "vocabulary exploded"
+            raise RuntimeError(msg)
+
+        clock = [1000.0]
+        monkeypatch.setattr(resolution_mod, "read_domain_vocabulary", boom)
+        monkeypatch.setattr(resolution_mod.time, "monotonic", lambda: clock[0])
+        resolution_mod.domain_resolution_record(registry, "x")
+        clock[0] += resolution_mod.VOCABULARY_TTL_SECONDS + 1
+        resolution_mod.domain_resolution_record(registry, "x")
+        assert len(calls) == 2
