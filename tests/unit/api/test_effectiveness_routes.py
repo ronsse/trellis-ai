@@ -303,3 +303,49 @@ class TestEffectivenessRouteSettingsWiring:
         noisy = registry.knowledge.document_store.get(THIN_DOC)
         assert noisy is not None
         assert noisy["metadata"]["content_tags"]["signal_quality"] == "noise"
+
+
+def test_effectiveness_route_reads_item_records(
+    client: TestClient, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``GET /effectiveness`` passes the document store, so a foreign-project
+    citation is told apart from an unknown one."""
+    monkeypatch.setenv("TRELLIS_DEMOTION_CITATION_SCOPE", "own_project")
+    item = "capture:route-foreign"
+    record = {"raw": "alpha-svc", "resolved": "alpha-svc", "how": "exact"}
+    registry.knowledge.document_store.put(
+        item, "synthetic body", {"domain_resolution": record}
+    )
+    event_log = registry.operational.event_log
+    beta = {"raw": "beta-svc", "resolved": "beta-svc", "how": "exact"}
+    for i in range(5):
+        pack_id = f"route-scope-{i}"
+        event_log.emit(
+            EventType.PACK_ASSEMBLED,
+            source="test",
+            entity_id=pack_id,
+            entity_type="pack",
+            payload={
+                "injected_item_ids": [item],
+                "domain": "beta-svc",
+                "domain_resolution": beta,
+            },
+        )
+        event_log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="test",
+            entity_id=pack_id,
+            entity_type="pack",
+            payload={
+                "pack_id": pack_id,
+                "success": False,
+                "unhelpful_item_ids": [item],
+            },
+        )
+    resp = client.get("/api/v1/effectiveness")
+    assert resp.status_code == 200
+    screen = resp.json()["demotion_screen"]
+    assert screen["citation_scope"] == "own_project"
+    assert screen["admitted"] == []
+    assert screen["scope_comparison"]["demoted_only_under_all"] == [item]
+    assert screen["scope_comparison"]["unhelpful_foreign_project"] == 5

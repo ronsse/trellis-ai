@@ -531,6 +531,7 @@ def effectiveness(
         days=days,
         min_appearances=min_appearances,
         demotion_settings=settings_values,
+        document_store=registry.knowledge.document_store,
     )
     return {"status": "ok", **report.model_dump()}
 
