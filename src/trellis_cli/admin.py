@@ -3794,6 +3794,17 @@ _register_backfill_name_aliases(admin_app)
 
 
 # ---------------------------------------------------------------------------
+# reextract-memories — repair memories whose entity extraction was lost
+# ---------------------------------------------------------------------------
+
+from trellis_cli.admin_reextract_memories import (  # noqa: E402
+    register as _register_reextract_memories,
+)
+
+_register_reextract_memories(admin_app)
+
+
+# ---------------------------------------------------------------------------
 # backfill-outcomes — replay feedback history into the ops-tier store (B3)
 # ---------------------------------------------------------------------------
 

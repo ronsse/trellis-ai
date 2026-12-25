@@ -1278,6 +1278,50 @@ value, so retrying after a transient alias failure repairs the index. Alias
 maintenance remains fail-soft for that primary entity write; the backfill is
 strict and never reports `status: ok` when alias maintenance fails.
 
+### `trellis admin reextract-memories` (lost-extraction repair)
+
+Re-run entity extraction for memories `trellis analyze health` reports as lost (`memory_extraction.lost_document_ids`): stored, but with no entity extracted because the extraction call failed. Saving the memory again cannot repair it, because the exact-hash dedup answers "already exists". **Dry run by default**: without `--apply` no extractor is built, no LLM is called and nothing is written.
+
+```bash
+trellis admin reextract-memories [--doc-id <id> ...] [--lost] [--days <n>] [--limit <n>] [--apply] [--force] [--graph-scan-limit <n>] [--format text|json]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--doc-id` | — | A document to re-extract. Repeatable. |
+| `--lost` | off | Select what `analyze health` reports as lost, read through the same function (`lost_memory_documents`), uncapped and newest loss first. One of `--doc-id` / `--lost` is required (exit `2`). |
+| `--days` | `7` | The health window for `--lost`, as in `analyze health --days`. |
+| `--limit` | all | Consider at most this many documents (`--lost` ones first). |
+| `--apply` | off | Re-extract. Needs `TRELLIS_ENABLE_MEMORY_EXTRACTION` and an LLM route, as every save path does. |
+| `--force` | off | Re-extract a document that is not lost: one whose extraction already succeeded, or one an entity already links to. Can mint duplicates of the entities an earlier pass created. |
+| `--graph-scan-limit` | `20000` | Doc-linked graph nodes read for the already-extracted check. |
+
+Each document goes through `run_memory_extraction`, the function MCP `save_memory`, corpus sync and conversation ingest call, so the draft policy, the governed `MutationExecutor` batch and the `extraction.failed` telemetry are the save path's own. The audit identifier is `cli:admin-reextract-memories`; a conversation gets the conversation reader's participant names. The document row is only read: content, hash, tags, lifecycle and `updated_at` are untouched. Every pass that writes something, here and on each save path, adds one `extraction.succeeded` event naming the document (counts and labels only); that row is what health and this command read as "done".
+
+**Eligible documents**, checked in this order, each refusal with its reason: `refused_not_found`, `refused_chunk` (a corpus chunk id), `refused_capture` (a `capture:` id; capture never extracts), `refused_not_a_memory` (no `memory.stored` event names the id), `refused_archived`, `refused_superseded`, `refused_labelled` (above what an undeclared route may carry, the skip every save path makes).
+
+**What is skipped** turns first on the document's own extraction record, read without a window:
+
+- **Lost** (a loss row with no strictly newer `extraction.succeeded` row): eligible, whatever links to it. The pass that lost it wrote nothing, so an entity linked to it came from another writer (`save_knowledge` evidence, a caller `entity.create`, another memory's reply) and proves nothing. One exception, from history: a loss recorded by a build that wrote no `extraction.succeeded` rows, followed by a successful pass on that same older build, still reads as lost, and re-extracting it mints its entities a second time. Every document row carries `linked_entities` (`true` for a lost document some graph entity already links to), and text mode marks those rows: inspect them in the dry run before `--apply`, and pass `--doc-id` for the ones you mean.
+- **Succeeded** (an `extraction.succeeded` row and no loss at or after it): `skipped_not_lost`. This makes a second run a no-op, including a run whose only write upserted an entity that already existed.
+- **Neither row** (a memory saved with extraction off, before success rows existed, or a corpus document synced without `--extract`, which `--doc-id` reaches): `skipped_has_entities` when a node's id is the document id (the document-anchor node), that node has an edge, or a current node's `document_ids` names it; `refused_link_check_truncated` when that link read came back full without finding it (raise `--graph-scan-limit`); eligible otherwise.
+
+**A partial earlier pass** (some commands of its batch succeeded, others failed) wrote an `extraction.succeeded` row and no loss row, so health does not list it and the command reports `skipped_not_lost`. To complete it, re-run it with `--doc-id <id> --apply --force`; the drafts it mints again get new ids, so check for duplicates of the entities the first pass wrote.
+
+**Run one at a time.** Concurrent `--apply` runs are not locked against each other and both send a document they both select.
+
+**Statuses** (closed set): `would_reextract` (dry run), `reextracted`, `skipped_not_lost`, `skipped_has_entities`, `refused_<reason>` (`not_found`, `chunk`, `capture`, `not_a_memory`, `archived`, `superseded`, `labelled`, `link_check_truncated`), and `failed_<kind>`: `failed_extraction_disabled`, `failed_extractor_unavailable`, `failed_extractor_raised`, `failed_no_drafts`, or the `failure_kind` of the `extraction.failed` row the pass wrote (for example `failed_parse_error`, `failed_max_tokens_reached`, `failed_entities_not_written`). A failure does not stop the run; any `failed_*` makes `status: partial` and exit `5`, in both formats.
+
+**Spend basis.** `totals.eligible_documents` and `totals.eligible_characters` are the documents a dry run would send, one extraction call each, and their characters. On `--apply`, `totals.sent_documents` and `totals.sent_characters` count only the documents handed to the extractor, so a document that failed before the send (`failed_extraction_disabled`, `failed_extractor_unavailable`) is not in them; the text output's "Extraction sent" line reads them. No price is assumed.
+
+**Health.** A document stops counting as lost only once an `extraction.succeeded` row for it is strictly newer than its newest loss row, so a successful repair clears it from `lost_document_ids` and `memory_extraction.repaired_documents` counts it. A row at the same instant leaves it lost, and a later loss counts again. An `entity.created` row linked to the document clears nothing, since any writer can link an entity to any document.
+
+**JSON output:**
+
+```json
+{"status": "ok", "dry_run": true, "documents": [{"doc_id": "01EXAMPLE", "status": "would_reextract", "entities_written": 0, "edges_written": 0, "characters": 412, "linked_entities": false}], "totals": {"selected": 1, "not_considered": 0, "by_status": {"would_reextract": 1}, "eligible_documents": 1, "eligible_characters": 412, "sent_documents": 0, "sent_characters": 0, "entities_written": 0, "edges_written": 0, "failed": 0}, "lost_scan_truncated": false}
+```
+
 #### Document → content tags (opt-in)
 
 By default document ingestion writes no retrieval-shaping tags — the document is retrievable, but `PackBuilder`'s `tag_filters`, the `signal_quality="noise"` exclusion and the tag-derived importance boost have nothing to work with. Set `TRELLIS_ENABLE_CLASSIFY_ON_INGEST=1` (also accepts `true`/`yes`/`on`) to turn on **classify-on-write**: an inline, deterministic pass (structural + keyword-domain + source-system classifiers, no LLM, microseconds) that stamps `metadata.content_tags` and `metadata.auto_importance` as the document is written.

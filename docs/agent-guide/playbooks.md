@@ -813,6 +813,17 @@ route that reaches no code.
 
 ---
 
+### Repairing a lost extraction
+
+When `trellis analyze health --format json` lists ids under `memory_extraction.lost_document_ids`, those memories are stored with no entity extracted. To repair them:
+
+1. Fix the cause first (the failure kinds are in `memory_extraction.lost_by_kind`; `max_tokens_reached` means the completion budget, `TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS`, is too low).
+2. Dry run: `trellis admin reextract-memories --lost --format json`. Check each document's `status` and `totals.eligible_documents` / `totals.eligible_characters`, the basis of the LLM spend.
+3. Apply: `trellis admin reextract-memories --lost --apply --format json`. A `failed_<kind>` status is the pass's own failure; the run continues past it and exits `5`.
+4. Re-run `trellis analyze health --format json`: a repaired document is gone from `lost_document_ids` and counted in `repaired_documents`. A second `--apply` reports `skipped_not_lost` for each repaired document (with `--lost` it no longer selects them) and sends nothing. Run one `--apply` at a time; concurrent runs are not locked.
+
+---
+
 ## Playbook 13: Building a client extractor package
 
 **When to use:** You need to feed metadata from a custom source system (Unity Catalog, dbt, OpenLineage, internal asset catalog, …) into Trellis, and the source has domain-specific types that don't fit the agent-centric core enums.

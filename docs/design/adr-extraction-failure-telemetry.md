@@ -121,6 +121,14 @@ A reasoning model can spend its whole completion budget before it writes the JSO
 
 Each budget is an operator knob in `write_config.py`: `TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS` (default 1000) and `TRELLIS_RECONCILE_COMPLETION_TOKENS` (default 200). With neither set, the requests are unchanged.
 
+### 2.6 A memory extraction that wrote something is recorded (#1446)
+
+`run_memory_extraction` writes one `extraction.succeeded` row per pass whose governed batch had at least one command succeed. It is the mirror image of the `entities_not_written` failure row, and `analyze health` clears a document's loss only on such a row, strictly newer than the document's newest loss. An `entity.created` row linked to the document cannot do that job, because `save_knowledge` evidence, a caller `entity.create`, another memory's reply and a carried-forward upsert all link entities to documents they did not extract.
+
+- **Its own type.** Not a `failure_kind`, for the reason in §2.4, and not `extraction.dispatched`, which is the dispatcher's row and the fallback and validation analyzers' denominator.
+- **Counts and labels only:** `document_id`, `source_hint`, `requested_by`, `commands_succeeded`, `commands_refused`.
+- **Unsampled and fail-soft**, like the failure row it mirrors. It adds one event per successful memory extraction on every save path.
+
 ## 3. Consequences
 
 ### 3.1 What changes for callers
