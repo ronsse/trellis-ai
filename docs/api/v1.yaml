@@ -426,6 +426,11 @@ components:
             type: array
           - type: 'null'
           title: Graph Seed Namespaces
+        graph_seed_namespaces_state:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Graph Seed Namespaces State
         ran:
           items:
             type: string
