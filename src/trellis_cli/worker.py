@@ -844,7 +844,10 @@ def _curate_stage_noise_tags(
     ) as record:
         if dry_run:
             report = analyze_effectiveness(
-                event_log, days=days, demotion_settings=settings
+                event_log,
+                days=days,
+                demotion_settings=settings,
+                document_store=document_store,
             )
         else:
             report = run_effectiveness_feedback(

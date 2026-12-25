@@ -210,7 +210,9 @@ def _effective_values(
 
     * :func:`trellis.classify.demotion_gate.resolve_demotion_thresholds`
       for ``noise_demotion_min_attributed_packs`` /
-      ``noise_demotion_min_unhelpful_citations``.
+      ``noise_demotion_min_unhelpful_citations``, and
+      :func:`~trellis.classify.demotion_gate.resolve_citation_scope` for
+      ``noise_demotion_citation_scope`` (never raises).
     * :func:`trellis.retrieve.advisory_generator.resolve_advisory_thresholds`
       for ``advisory_min_sample_size`` / ``advisory_min_effect_size``.
     * :func:`trellis.ops.capture_health.resolve_capture_thresholds` for
@@ -262,6 +264,7 @@ def _effective_values(
     effective["excerpt_max_chars"] = resolve_excerpt_max_chars(settings_values)
 
     from trellis.classify.demotion_gate import (  # noqa: PLC0415
+        resolve_citation_scope,
         resolve_demotion_thresholds,
     )
     from trellis.retrieve.advisory_generator import (  # noqa: PLC0415
@@ -273,6 +276,7 @@ def _effective_values(
         effective["noise_demotion_min_attributed_packs"],
         effective["noise_demotion_min_unhelpful_citations"],
     ) = resolve_demotion_thresholds(settings_values)
+    effective["noise_demotion_citation_scope"] = resolve_citation_scope(settings_values)
     (
         effective["advisory_min_sample_size"],
         effective["advisory_min_effect_size"],
