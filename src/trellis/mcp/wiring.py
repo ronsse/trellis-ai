@@ -15,7 +15,11 @@ from typing import Any
 import structlog
 
 from trellis.core.project import project_override, resolve_project
-from trellis.core.write_config import MINHASH_SEED_MAX_DOCS_ENV, resolve_write_behaviour
+from trellis.core.write_config import (
+    MINHASH_SEED_MAX_DOCS_ENV,
+    memory_extraction_completion_tokens,
+    resolve_write_behaviour,
+)
 from trellis.extract.entity_resolution import build_name_alias_resolver
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
 from trellis.mcp.auth import TRANSPORT_HTTP, resolve_transport
@@ -239,6 +243,7 @@ def _get_memory_extractor(registry: StoreRegistry) -> Any:
             _memory_extractor = build_save_memory_extractor(
                 alias_resolver=alias_resolver,
                 llm_client=llm_client,
+                max_tokens=memory_extraction_completion_tokens(registry),
                 event_log=registry.operational.event_log,
             )
         except Exception as exc:

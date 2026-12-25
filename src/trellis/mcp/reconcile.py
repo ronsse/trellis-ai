@@ -59,7 +59,7 @@ from trellis.llm.json_response import (
     coerce_finite_float,
     parse_json_response,
 )
-from trellis.llm.types import Message
+from trellis.llm.types import Message, stopped_at_max_tokens
 from trellis.retrieve.sensitivity import DocumentClearance
 from trellis.schemas.classification import Lifecycle
 from trellis.schemas.memory_op import (
@@ -157,6 +157,14 @@ class ReconcileFallbackReason(StrEnum):
     #: the reason #514 is about: the JSON seam parsed, and what it parsed was
     #: not a verdict this code can act on.
     MALFORMED_RESPONSE = "malformed_response"
+    #: The answer was not a usable verdict **and** the client reported it was
+    #: cut off at the completion budget
+    #: (``TRELLIS_RECONCILE_COMPLETION_TOKENS``). The
+    #: :attr:`MALFORMED_RESPONSE` a larger budget would fix, kept apart so an
+    #: operator raises the budget rather than debugging the prompt. Decided by
+    #: the stop reason alone, never by the reply's length; a client that
+    #: reports none keeps it :attr:`MALFORMED_RESPONSE`.
+    MAX_TOKENS_REACHED = "max_tokens_reached"
     #: No client could be built — the tier is off, or no provider is wired.
     MODEL_UNAVAILABLE = "model_unavailable"
     #: Phase B escaped its own exhaustive handling and hit the
@@ -246,6 +254,11 @@ class ReconcileOutcome(TrellisModel):
     model_id: str
     fallback: bool = False
     fallback_reason: ReconcileFallbackReason | None = None
+    #: The configuration variable behind a fallback, when one caused it (an
+    #: unusable ``TRELLIS_RECONCILE_COMPLETION_TOKENS``): its name only,
+    #: never its value. Lands in the ``RECONCILE_DEGRADED`` payload as
+    #: ``setting``, so a ``model_unavailable`` that no model caused says so.
+    config_setting: str | None = None
 
     @model_validator(mode="after")
     def _fallback_carries_a_reason(self) -> ReconcileOutcome:
@@ -378,6 +391,7 @@ def judge_reconcile(
     candidate: ReconcileCandidate,
     timeout: float,
     model_id: str,
+    max_tokens: int = write_config.DEFAULT_RECONCILE_COMPLETION_TOKENS,
 ) -> ReconcileOutcome:
     """Compute the verdict via a model call — **only ever outside the lock**.
 
@@ -388,12 +402,19 @@ def judge_reconcile(
     Never raises for a model problem: timeout, transport error, or malformed
     JSON all resolve to a fallback ADD outcome so capture never fails on the
     judge's availability.
+
+    ``max_tokens`` is the completion budget sent with the call; production
+    callers pass :func:`~trellis.core.write_config.reconcile_completion_tokens`.
+    An unusable reply the client reports as cut off at it is
+    :attr:`ReconcileFallbackReason.MAX_TOKENS_REACHED`.
     """
     messages = build_reconcile_messages(new_content, candidate)
     try:
         response = asyncio.run(
             asyncio.wait_for(
-                client.generate(messages=messages, temperature=0.0, max_tokens=200),
+                client.generate(
+                    messages=messages, temperature=0.0, max_tokens=max_tokens
+                ),
                 timeout=timeout,
             )
         )
@@ -409,6 +430,13 @@ def judge_reconcile(
 
     parsed = parse_verdict(response.content)
     if parsed is None:
+        if stopped_at_max_tokens(response):
+            logger.warning(
+                "reconcile_verdict_max_tokens_reached", max_tokens=max_tokens
+            )
+            return _fallback_outcome(
+                model_id, ReconcileFallbackReason.MAX_TOKENS_REACHED
+            )
         logger.warning("reconcile_verdict_malformed")
         return _fallback_outcome(model_id, ReconcileFallbackReason.MALFORMED_RESPONSE)
 
@@ -683,6 +711,8 @@ def emit_reconcile_degraded(
         "subject_ref_type": subject_ref_type,
         "subject_ref_id": subject_ref_id,
     }
+    if outcome.config_setting is not None:
+        payload["setting"] = outcome.config_setting
     try:
         event_log.emit(
             EventType.RECONCILE_DEGRADED,

@@ -55,6 +55,7 @@ from trellis.core.document_write import is_redaction_tombstone, put_document
 from trellis.core.hashing import content_hash
 from trellis.core.precedent_document import is_promoted_precedent_document
 from trellis.core.vector_metadata import resolve_vector_store
+from trellis.core.write_config import reconcile_completion_tokens
 from trellis.ingest_corpus.models import is_chunk_doc_id
 from trellis.ingest_corpus.sync import record_landed
 from trellis.llm.egress import EgressGate
@@ -258,6 +259,7 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     event_log = registry.operational.event_log
     model_id = configured_model_id(registry)
     timeout = reconcile_timeout_seconds(registry)
+    max_tokens = reconcile_completion_tokens(registry)
 
     egress = EgressGate.for_route(registry, LLMConsumer.SESSION_CAPTURE, doc_store)
     existing, withheld = _load_existing(
@@ -333,6 +335,7 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
                 ),
                 timeout=timeout,
                 model_id=model_id,
+                max_tokens=max_tokens,
             )
             if not outcome.fallback and not dry_run:
                 emit_reconcile_verdict(

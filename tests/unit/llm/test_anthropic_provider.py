@@ -25,7 +25,7 @@ from trellis.llm.providers.anthropic import (
     _extract_usage,
     _split_system,
 )
-from trellis.llm.types import Message, TokenUsage
+from trellis.llm.types import STOP_REASON_MAX_TOKENS, Message, TokenUsage
 
 # -- Mock builders ---------------------------------------------------------
 
@@ -894,3 +894,32 @@ class TestReasoningEffort:
         result = _extract_usage(usage)
         assert result is not None
         assert result.reasoning_tokens is None
+
+
+class TestStopReason:
+    """Anthropic's ``stop_reason`` reaches ``LLMResponse.stop_reason`` unchanged."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("max_tokens", STOP_REASON_MAX_TOKENS),
+            ("end_turn", "end_turn"),
+            (None, None),
+            (3, None),
+        ],
+    )
+    async def test_stop_reason(self, raw: object, expected: str | None) -> None:
+        response = _make_message_response()
+        response.stop_reason = raw
+        client_obj, _ = _messages_mock(response)
+        resp = await AnthropicClient(client=client_obj).generate(
+            messages=[Message(role="user", content="hi")]
+        )
+        assert resp.stop_reason == expected
+
+    async def test_response_without_the_attribute_is_none(self) -> None:
+        client_obj, _ = _messages_mock(_make_message_response())
+        resp = await AnthropicClient(client=client_obj).generate(
+            messages=[Message(role="user", content="hi")]
+        )
+        assert resp.stop_reason is None

@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Any, cast
 import structlog
 
 from trellis.errors import ConfigError
-from trellis.llm.types import EmbeddingResponse, LLMResponse, Message, TokenUsage
+from trellis.llm.types import (
+    STOP_REASON_MAX_TOKENS,
+    EmbeddingResponse,
+    LLMResponse,
+    Message,
+    TokenUsage,
+)
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -122,7 +128,31 @@ class OpenAIClient:
         choice = resp.choices[0]
         content = choice.message.content or ""
         usage = _extract_usage(resp.usage)
-        return LLMResponse(content=content, model=resp.model, usage=usage)
+        return LLMResponse(
+            content=content,
+            model=resp.model,
+            usage=usage,
+            stop_reason=_stop_reason(getattr(choice, "finish_reason", None)),
+        )
+
+
+#: OpenAI's ``finish_reason`` for a reply cut off at ``max_tokens``.
+_FINISH_REASON_LENGTH = "length"
+
+
+def _stop_reason(finish_reason: object) -> str | None:
+    """``finish_reason`` as an ``LLMResponse.stop_reason``.
+
+    ``"length"`` becomes :data:`~trellis.llm.types.STOP_REASON_MAX_TOKENS`, so
+    a cut-off reads the same on every provider; any other string passes
+    through, and anything else (absent, or a non-string from a stub) is
+    ``None``.
+    """
+    if not isinstance(finish_reason, str):
+        return None
+    if finish_reason == _FINISH_REASON_LENGTH:
+        return STOP_REASON_MAX_TOKENS
+    return finish_reason
 
 
 class OpenAIEmbedder:

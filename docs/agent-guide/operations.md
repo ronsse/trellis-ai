@@ -1760,6 +1760,25 @@ and routed through the governed `MutationExecutor`; the run report gains
 extractor never fails the ingest. With either gate off (the default), no
 extraction runs.
 
+**Completion budgets.** `TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS`
+(default `1000`) is the `max_tokens` the memory extractor sends, on this path
+and on MCP `save_memory`; `TRELLIS_RECONCILE_COMPLETION_TOKENS` (default `200`)
+is the reconcile judge's. A reasoning model can spend a small budget before it
+writes any JSON: the extractor then reports `extraction.failed` with
+`failure_kind: max_tokens_reached`, and the judge falls back with
+`fallback_reason: max_tokens_reached`, but only when the provider reports the
+cut-off as its stop reason (a reply's length is never read as one). A set value
+that is not a whole number from 1 to 1000000 reads as `null` in `trellis admin write-config`
+and `GET /api/version`, with a `completion_tokens_invalid` warning, and is never
+replaced by the default: memory extraction is skipped (MCP records it as a
+`build_failed` extraction state), a `save_memory` reconcile falls back to a
+plain ADD as `model_unavailable` with `setting` naming the variable in the
+`RECONCILE_DEGRADED` payload, and the capture sweep and `reconcile rejudge`
+fail with a `ConfigError`. Both knobs take settings-store overrides; the
+extraction one needs an MCP restart, because the server builds its extractor
+once per process. `GET /api/v1/settings` reports an invalid value as
+`effective_value: null` with a fixed `parse_error` reason.
+
 **JSON output (abridged):**
 
 ```json
@@ -3429,10 +3448,10 @@ database.
 
 `<data_dir>/stores/settings.json` holds per-deployment overrides for the
 write-behaviour knobs reported by `trellis admin write-config` and
-`GET /api/version`, plus `graph_seeding` — 13 tunables total
-(`src/trellis/core/settings_registry.py`'s `SETTINGS_REGISTRY`: the 12
-`WriteBehaviourConfig` fields plus `graph_seeding`, explicitly **not**
-`learning.auto_promote.*`, which stays out by owner decision).
+`GET /api/version`, plus the other registered tunables
+(`src/trellis/core/settings_registry.py`'s `SETTINGS_REGISTRY`: every
+`WriteBehaviourConfig` field, plus the entries
+`tests/unit/core/test_settings_registry.py` lists beside them).
 
 **The write surface**: `trellis admin settings set <name> <value>` /
 `settings unset <name>` and `PUT`/`POST /api/v1/settings/{name}` (admin
@@ -3462,7 +3481,7 @@ and provenance; **no CLI equivalent ships yet** — `trellis admin
 settings list` is not a real subcommand today even though
 `SettingsStore`'s stale-write recovery text below still names it (#854),
 so follow that text's advice with the REST route, or `trellis admin
-write-config` for the twelve `WriteBehaviourConfig` fields, until one is
+write-config` for the `WriteBehaviourConfig` fields, until one is
 added.
 
 ### Precedence: env > settings > default
@@ -6855,12 +6874,13 @@ arms:
     provider: openai             # or anthropic
     local: true                  # same meaning as llm.local in config.yaml; never inferred
     reasoning_effort: low        # optional
+    max_tokens: 4000             # optional completion budget; unset sends production's
     concurrency: 1               # optional, never fingerprinted
     input_usd_per_mtok: 0.10     # optional prices for estimated_cost_usd
     output_usd_per_mtok: 0.40
 ```
 
-**What an arm runs.** Production's memory extractor, `build_save_memory_extractor` (the path MCP `save_memory` and corpus sync run), built per row around a client the registry's own provider code builds for the arm (`build_llm_client` for the `memory_extraction` consumer), and called as `run_memory_extraction` calls it: `source_hint="save_memory"` and the same call and token budget (one call, `max_tokens` 400). The prompt (`MEMORY_EXTRACTION_V1`) and the parser are production's, unchanged. The extractor's alias-match stage answers no match, because the eval opens no graph, so every draft comes from the LLM stage. There is no deterministic arm: no shipped deterministic extractor reads prose. The eval wraps the arm's client only to apply `--timeout`, time the call and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint (no `base_url`) exits `1` naming the arm.
+**What an arm runs.** Production's memory extractor, `build_save_memory_extractor` (the path MCP `save_memory` and corpus sync run), built per row around a client the registry's own provider code builds for the arm (`build_llm_client` for the `memory_extraction` consumer), and called as `run_memory_extraction` calls it: `source_hint="save_memory"` and the same call and token budget (one call; `max_tokens` is the default of `TRELLIS_MEMORY_EXTRACTION_COMPLETION_TOKENS`, 1000, unless the arm sets `max_tokens`; the eval does not read the variable, so an arm without one measures the shipped default). The prompt (`MEMORY_EXTRACTION_V1`) and the parser are production's, unchanged. The extractor's alias-match stage answers no match, because the eval opens no graph, so every draft comes from the LLM stage. There is no deterministic arm: no shipped deterministic extractor reads prose. The eval wraps the arm's client only to apply `--timeout`, time the call and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint (no `base_url`) exits `1` naming the arm.
 
 **Which figure is which.** `raw` scores the extractor's result as returned, before the memory draft policy and before any write. `policy_kept` scores the subset of the same drafts that `apply_memory_draft_policy` would keep: it drops a person-typed draft named as a conversation participant (the built-in labels plus the row's `participant_names`) and every edge naming one. Neither figure is what a write stores. `MEMORY_EXTRACTION_V1` tells the model not to produce edges, so the edge figures measure output the production prompt forbids.
 
@@ -6868,7 +6888,7 @@ arms:
 
 **Egress.** A row reaches an arm only when `may_reach_route` admits its label on that arm's route, and the route is local only when the arm says `local: true`, read through `EgressGate.for_route`. **A row with no `sensitivity` is judged `restricted`**, so an unlabelled row reaches only a local arm. A withheld row is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored.
 
-**Outcomes.** `ok` (at least one draft), `empty` (the extractor answered with none), `failed` (with `failure_kind`: the extractor's own, such as `parse_error`, or `error` for a transport error or a timeout, with `error` naming the exception class) and `withheld`. Rows that are `ok` or `empty` are scored; `failed` and `withheld` rows are counted and not. A reply the parser read only by salvage is scored and counted in `salvaged` by salvage kind.
+**Outcomes.** `ok` (at least one draft), `empty` (the extractor answered with none), `failed` (with `failure_kind`: the extractor's own, such as `parse_error` or `max_tokens_reached` for an unparseable reply the provider reports as cut off at the budget, or `error` for a transport error or a timeout, with `error` naming the exception class) and `withheld`. Rows that are `ok` or `empty` are scored; `failed` and `withheld` rows are counted and not. A reply the parser read only by salvage is scored and counted in `salvaged` by salvage kind.
 
 **Metrics**, per arm, for `raw` and `policy_kept`, over the arm's own scored rows and again over the **common set**, the rows every arm scored (`common.rows`, `common.raw` and `common.policy_kept` per arm, `common_rows` in the report). Compare arms on the common set.
 
@@ -6896,13 +6916,13 @@ trellis-session-capture eval-reconcile \
 **Inputs.** Both are the operator's own files; none ships in the repo.
 
 - Sample JSONL, one row per pair: `{"id": "r1", "new": "...", "candidate": "...", "expected": "SUPERSEDE", "similarity": 0.9, "sensitivity": "internal", "metadata": {}}`. `new` is the incoming memory's text, `candidate` the stored near-duplicate's. `expected` is `ADD`, `UPDATE`, `SUPERSEDE` or `NOOP` in any case. `similarity` (0 to 1, default `0.85`, the MinHash index's default threshold) is printed in the judge's prompt as production prints the candidate's score. `sensitivity` is the pair's one label: production asks the predicate of both texts, so give the higher of the two. `metadata` is kept on the row and read by nothing. Unknown keys, an unknown verdict, a blank text and a duplicate `id` exit `1` naming the line and field, never the row's text.
-- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices).
+- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `max_tokens`, `concurrency`, prices). An arm without `max_tokens` sends the default of `TRELLIS_RECONCILE_COMPLETION_TOKENS` (200).
 
 **What an arm runs.** Production's reconcile judge, `judge_reconcile`, called as `save_memory` calls it: the new text, a `ReconcileCandidate` (the row's `candidate` text and `similarity`), `--timeout` and the arm's `model` as the model id, on a client the registry's own provider code builds for the arm (`build_llm_client` for the `reconcile` consumer). The prompt (`build_reconcile_messages`) and the parser (`parse_verdict`) are production's, unchanged. `judge_reconcile` reads no store and emits no event; the client is wrapped only to time the call, record its usage and replace a provider exception with one carrying its class name alone, since the judge logs what it catches. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint exits `1` naming the arm.
 
 **Egress.** As in `eval-extraction`: a row reaches an arm only when `may_reach_route` admits its label on the arm's route, read through `EgressGate.for_route` for the `reconcile` consumer, and **a row with no `sensitivity` is judged `restricted`**, so it reaches only a `local: true` arm. A withheld row is `outcome: withheld` (`egress_reason: label_above_route`), never sent and never scored.
 
-**Outcomes.** `ok` (the judge returned the model's verdict, with `predicted` and `confidence`), `failed` and `withheld`. A judge fallback is `failed` with `fallback_reason` (and `failure_kind`) `timeout`, `model_error` (the call raised; `error` names the class) or `malformed_response` (the parser refused the reply, an unknown verdict included). Only `ok` rows are scored; a fallback is counted in `fallbacks` by reason, because production stores it as a plain ADD the model did not choose.
+**Outcomes.** `ok` (the judge returned the model's verdict, with `predicted` and `confidence`), `failed` and `withheld`. A judge fallback is `failed` with `fallback_reason` (and `failure_kind`) `timeout`, `model_error` (the call raised; `error` names the class), `malformed_response` (the parser refused the reply, an unknown verdict included) or `max_tokens_reached` (the parser refused a reply the provider reports as cut off at the arm's budget). Only `ok` rows are scored; a fallback is counted in `fallbacks` by reason, because production stores it as a plain ADD the model did not choose.
 
 **Metrics**, per arm over its own scored rows, and again in `common` over the rows every arm scored (`common_rows` in the report). Compare arms on the common set.
 
@@ -6934,7 +6954,7 @@ trellis-session-capture eval-pack-judge \
 **Inputs.** Both are the operator's own files; none ships in the repo.
 
 - Sample JSONL, one row per judged item: `{"id": "p1", "intent": "...", "item_text": "...", "expected": "unhelpful", "sensitivity": "internal", "metadata": {}}`. `intent` is a pack's task intent, `item_text` the text of one item it served. `expected` is `helpful`, `unhelpful` or `unsure` in any case; `unparsed` and `unjudgeable` are not answers and are refused. `sensitivity` is the pair's one label: the intent names what the pack served, and production keeps a whole pack off a non-local route when any of its items is not permitted, so give the higher of the two. `metadata` is kept on the row and read by nothing. Unknown keys, an unknown label, a blank text, an empty file and a duplicate `id` exit `1` naming the line and field, never the row's text.
-- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices).
+- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices). This stage does not send an arm's `max_tokens`, so an arm that sets one is refused (exit `1`).
 
 **What an arm runs.** Production's one question, `_ask_judge` in `trellis.learning.pack_judge`, called as `judge_window` calls it (the intent and the item text), on a client the registry's own provider code builds for the arm (`build_llm_client` for the `pack_judge` consumer). The system prompt, the user template, the elision limits, the temperature, the answer cap and the strict parser (`parse_label`) are production's, imported unchanged. The client is wrapped to apply `--timeout` (`_ask_judge` sets none), time the call, record its usage and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint exits `1` naming the arm.
 
@@ -6973,7 +6993,7 @@ trellis-session-capture eval-precedent \
 **Inputs.** Both are the operator's own files; none ships in the repo.
 
 - Sample JSONL, one row per trace: `{"id": "p1", "trace": {...}, "expected": {"verdict": "lesson", "lessons": [{"kind": "avoid", "terms": ["lockfile"]}]}, "sensitivity": "internal", "metadata": {}}`. `trace` is a whole trace as `trellis ingest trace` takes it. `expected.verdict` is `lesson` or `no_lesson`. `expected.lessons` is optional and allowed only with `lesson`: each entry names a lesson's direction (`do` or `avoid`) and one or more words its text must carry. `sensitivity` is the trace's label. `metadata` is kept on the row and read by nothing. Unknown keys, an unknown verdict or kind, a bad trace and a duplicate `id` exit `1` naming the line and field, never the row's text.
-- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices).
+- Arm file (YAML or JSON), `{"arms": [...]}`, exactly as `eval-extraction` takes it (`kind: llm`, `model`, `base_url`, `api_key_env`, `provider`, `local`, `reasoning_effort`, `concurrency`, prices). This stage does not send an arm's `max_tokens`, so an arm that sets one is refused (exit `1`).
 
 **What an arm runs.** Production's `distill_trace_local` on the row's trace, through a `LocalModelRunner` built for the `precedent_distill` consumer from the arm's own `llm:` block, with no document store and no event log, on a client the registry's own provider code builds for the arm. The prompt, the strict parser, the drop of a lesson that restates the intent, the drop of one that fails the record schema and the confidence cap (`0.5`) are production's, unchanged; the per-call `MEMORY_OP_JUDGED` event production emits is not. The client is wrapped to time the call against `--timeout`, record its usage and replace a provider exception with one carrying its class name alone. A missing key variable, a missing provider package, or `local: true` on the hosted default endpoint exits `1` naming the arm.
 

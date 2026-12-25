@@ -707,3 +707,15 @@ def test_the_command_is_dispatched_from_the_capture_entry_point(
     )
     assert entry.main(["eval-precedent", "--sample", "x"]) == 0
     assert seen == [["--sample", "x"]]
+
+
+def test_an_arm_that_sets_max_tokens_is_refused(tmp_path: Path) -> None:
+    """This stage sends production's own budget, so an arm's would be
+    silently ignored and the run would not measure it (#1419)."""
+    with pytest.raises(EvalConfigError, match=r"max_tokens.*llm-a"):
+        run_eval(
+            tmp_path / "never-read.jsonl",
+            [_arm(max_tokens=64), _arm(name="llm-b")],
+            tmp_path / "out",
+        )
+    assert not (tmp_path / "out").exists()

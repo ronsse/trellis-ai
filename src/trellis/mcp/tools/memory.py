@@ -11,6 +11,8 @@ from mcp.shared.exceptions import MCPError
 from trellis.auth import SCOPE_INGEST
 from trellis.core.document_write import put_document
 from trellis.core.vector_metadata import resolve_vector_store
+from trellis.core.write_config import reconcile_completion_tokens
+from trellis.errors import ConfigError
 from trellis.extract.memory_ingest_hook import run_memory_extraction
 from trellis.llm.egress import EgressGate, may_reach_route
 from trellis.llm.routing import LLMConsumer
@@ -788,6 +790,22 @@ def _compute_reconcile_outcome(
             fallback_reason=ReconcileFallbackReason.EGRESS_WITHHELD,
         )
     try:
+        max_tokens = reconcile_completion_tokens(registry)
+    except ConfigError as exc:
+        # A refused completion budget means no request can be sent, which
+        # is the same outcome as an unbuildable client: a plain ADD. The
+        # event names the variable (never its value), so the operator is
+        # not sent looking at the model.
+        logger.warning("reconcile_completion_tokens_invalid", setting=exc.setting)
+        return ReconcileOutcome(
+            decision=ReconcileDecision.ADD,
+            confidence=0.0,
+            model_id=model_id,
+            fallback=True,
+            fallback_reason=ReconcileFallbackReason.MODEL_UNAVAILABLE,
+            config_setting=exc.setting,
+        )
+    try:
         client = _build_llm_client(registry, LLMConsumer.RECONCILE)
     except Exception:
         # A misconfigured / uninstalled provider must not fail a capture —
@@ -809,6 +827,7 @@ def _compute_reconcile_outcome(
         candidate=candidate,
         timeout=reconcile_timeout_seconds(registry),
         model_id=model_id,
+        max_tokens=max_tokens,
     )
 
 
