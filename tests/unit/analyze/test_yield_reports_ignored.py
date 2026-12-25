@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from typer.testing import CliRunner
 
 from tests.ast_rules import assert_hand_read_floor, iter_modules
 from tests.cli_output import plain
+from tests.structlog_isolation import IsolatedCliRunner
 from tests.unit.analyze import yield_ignored_seed as seed_set
 from trellis.stores.registry import StoreRegistry
 from trellis_cli.main import app
@@ -323,9 +323,14 @@ def test_unanswered_ignored_is_unioned_across_rows(registry: StoreRegistry) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_text_output_prints_ignored_beside_unhelpful(registry: StoreRegistry) -> None:
+def test_text_output_prints_ignored_beside_unhelpful(
+    registry: StoreRegistry, cli_runner: IsolatedCliRunner
+) -> None:
+    # ``cli_runner``, not a bare ``CliRunner()``: a CLI invocation outside
+    # ``tests/unit/cli`` leaves its log level memoised in every structlog
+    # proxy, and a later ``capture_logs`` test on the same worker sees nothing.
     seed_set.seed(registry)
-    runner = CliRunner()
+    runner = cli_runner
     value = runner.invoke(app, ["analyze", "value", "--no-meta-trace"])
     assert value.exit_code == 0, value.output
     assert "ignored" in plain(value.output)
