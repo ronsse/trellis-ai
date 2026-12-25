@@ -2188,6 +2188,7 @@ def summarize_backend_health(
         serve.scan,
         capture.scan,
         extraction.scan,
+        extraction.failure_scan,
         precedent_sync.scan,
         embed_egress.scan,
         retrieval.scan,

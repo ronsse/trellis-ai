@@ -3112,7 +3112,7 @@ class TestAnalyzeHealthMemoryExtraction:
         text = runner.invoke(app, ["analyze", "health"])
         assert text.exit_code == 0, text.output
         out = " ".join(plain(text.stdout).split())
-        assert "1 save_memory extraction call(s) failed (parse_error 1)" in out
+        assert "1 memory extraction call(s) failed (parse_error 1)" in out
 
 
 class TestAnalyzeHealthServingBuilds:

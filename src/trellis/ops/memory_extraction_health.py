@@ -42,9 +42,9 @@ newest event in the window says, and since when. Three limits are deliberate:
 second half of the report reads the ``EXTRACTION_FAILED`` rows the extractor
 writes per failed call with ``source_hint="save_memory"`` (#1424), so a
 deployment whose every reply is truncated or malformed no longer reads as
-healthy. ``parse_error`` and ``validation_error`` are the kinds that leave a
-memory with no extracted entity at all; :data:`LOST_EXTRACTION_KINDS` names
-them, and their rows carry the ``document_id`` that lost its entities. There
+healthy. A row counts as a memory that lost its entities unless its kind is
+one of the few in :data:`WROTE_ENTITIES_KINDS`, telemetry from a pass that
+still wrote them; the rows carry the ``document_id`` that lost its entities. There
 is no per-call success event on this path, so the count has no denominator:
 it says how many memories lost their entities, not what share of the window
 that is.
@@ -73,7 +73,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 __all__ = [
-    "LOST_EXTRACTION_KINDS",
+    "WROTE_ENTITIES_KINDS",
     "REASON_BUILD_FAILED",
     "REASON_NO_LLM_CLIENT",
     "STATE_AVAILABLE",
@@ -103,11 +103,17 @@ UNAVAILABLE_REASONS: Final = frozenset({REASON_NO_LLM_CLIENT, REASON_BUILD_FAILE
 #: ``EXTRACTION_FAILED`` rows (MCP ``save_memory`` and the ingest hook).
 SAVE_MEMORY_SOURCE_HINT: Final = "save_memory"
 
-#: Failure kinds after which the memory got no extracted entity: the reply
-#: could not be read at all. Other kinds on this path (a missing model
-#: identity, a judged-op correlation miss) are telemetry about a pass that
-#: still wrote its entities, so they are counted by kind but not as lost.
-LOST_EXTRACTION_KINDS: Final = frozenset({"parse_error", "validation_error"})
+#: Failure kinds on this path that are telemetry about a pass which still
+#: wrote its entities: a missing model identity, a judged-op correlation miss.
+#: They are counted by kind and never as lost. Every other kind counts as a
+#: memory that lost its entities, including a kind added after this reader
+#: (a new raising kind such as a token-cap truncation): the set is a short
+#: list of exemptions rather than an allowlist of losses, so a reader that
+#: has not heard of a kind fails toward "lost" and warns, never toward a
+#: healthy report over memories stored with nothing extracted.
+WROTE_ENTITIES_KINDS: Final = frozenset(
+    {"model_identity_missing", "judged_op_correlation_failed"}
+)
 
 #: Most document ids the report lists, newest first. The count is exact.
 _FAILED_DOCUMENT_IDS_SHOWN = 20
@@ -166,12 +172,12 @@ class MemoryExtractionHealthReport(TrellisModel):
     #: ``failure_kind`` (#1424). Every kind the path wrote, lost or not.
     failures_by_kind: dict[str, int] = Field(default_factory=dict)
     #: Calls that left a memory with no extracted entity: the rows whose kind
-    #: is in :data:`LOST_EXTRACTION_KINDS`. A count of calls, not documents.
+    #: is not in :data:`WROTE_ENTITIES_KINDS`. A count of calls, not documents.
     lost_extractions: int = 0
     #: Distinct documents among those rows that named one.
     lost_documents: int = 0
-    #: Up to 20 of those document ids, newest first, so they can be found and
-    #: re-extracted. Ids only; the event never carries memory text.
+    #: Up to 20 of those document ids, newest first, so they can be found.
+    #: Ids only; the event never carries memory text.
     lost_document_ids: list[str] = Field(default_factory=list)
     failure_scan: ScanCoverage = Field(default_factory=ScanCoverage)
 
@@ -239,7 +245,7 @@ def _summarize_failures(
         if not isinstance(kind, str):
             continue
         by_kind[kind] = by_kind.get(kind, 0) + 1
-        if kind not in LOST_EXTRACTION_KINDS:
+        if kind in WROTE_ENTITIES_KINDS:
             continue
         lost += 1
         doc_id = payload.get("document_id")
@@ -268,10 +274,10 @@ def memory_extraction_failure_reasons(
     kinds = ", ".join(
         f"{kind} {count}"
         for kind, count in sorted(report.failures_by_kind.items())
-        if kind in LOST_EXTRACTION_KINDS
+        if kind not in WROTE_ENTITIES_KINDS
     )
     reason = (
-        f"memory extraction: {report.lost_extractions} save_memory extraction "
+        f"memory extraction: {report.lost_extractions} memory extraction "
         f"call(s) failed ({kinds}) across {report.lost_documents} document(s) "
         f"in {days} day(s); those memories are stored without extracted "
         "entities (ids in memory_extraction.lost_document_ids)"

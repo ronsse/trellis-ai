@@ -235,7 +235,7 @@ class TestExtractionFailures:
         assert report.memory_extraction.lost_document_ids == ["doc-a"]
         assert report.status == "warn"
         (reason,) = [r for r in report.reasons if "extraction call(s) failed" in r]
-        assert "1 save_memory extraction call(s) failed (parse_error 1)" in reason
+        assert "1 memory extraction call(s) failed (parse_error 1)" in reason
         assert "across 1 document(s)" in reason
 
     def test_counts_by_kind_and_lists_documents_newest_first(
