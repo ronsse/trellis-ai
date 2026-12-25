@@ -29,6 +29,7 @@ from trellis.extract.prompts.extraction import MEMORY_EXTRACTION_V1
 
 if TYPE_CHECKING:
     from trellis.llm.protocol import LLMClient
+    from trellis.stores.base.event_log import EventLog
 
 #: Output-token cap for the one LLM call a memory gets, when the operator sets
 #: none. 400 truncated a Claude reply on an entity-dense memory (a complete one
@@ -48,6 +49,7 @@ def build_save_memory_extractor(
     confidence_threshold: float = 0.7,
     name: str = "save_memory",
     version: str = "0.1.0",
+    event_log: EventLog | None = None,
 ) -> HybridJSONExtractor:
     """Build the default extractor used by the ``save_memory`` MCP path.
 
@@ -79,6 +81,10 @@ def build_save_memory_extractor(
         name / version: Surfaced on the composite extractor's
             provenance.  The inner extractors carry their own
             names and versions.
+        event_log: Where the LLM stage writes ``extraction.failed`` when a
+            reply cannot be parsed or validated (#1424). ``None`` writes
+            nothing, which leaves such a failure visible only in a log line;
+            production call sites pass their registry's event log.
     """
     alias = AliasMatchExtractor(
         alias_resolver=alias_resolver,
@@ -91,6 +97,7 @@ def build_save_memory_extractor(
         model=model,
         max_tokens=max_tokens,
         supported_sources=["save_memory"],
+        event_log=event_log,
     )
     return HybridJSONExtractor(
         name=name,

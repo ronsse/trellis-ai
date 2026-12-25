@@ -1035,6 +1035,7 @@ class TestNonObjectResponse:
             "error_class": "NonObjectResponse",
             "error_excerpt": f"expected a JSON object, got {type_name}",
             "correlation_id": None,
+            "document_id": None,
             "cluster_count": 1,
             "sampled": False,
         }

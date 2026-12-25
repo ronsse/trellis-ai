@@ -244,6 +244,7 @@ def _get_memory_extractor(registry: StoreRegistry) -> Any:
                 alias_resolver=alias_resolver,
                 llm_client=llm_client,
                 max_tokens=memory_extraction_completion_tokens(registry),
+                event_log=registry.operational.event_log,
             )
         except Exception as exc:
             # GRACEFUL-DEGRADATION: wrapped whole, MCPError included (an
