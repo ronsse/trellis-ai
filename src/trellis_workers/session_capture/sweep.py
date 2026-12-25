@@ -91,6 +91,19 @@ def _default_root() -> Path:
     return Path.home() / ".claude" / "projects"
 
 
+def transcripts_root() -> Path:
+    """The transcripts root: ``TRELLIS_CAPTURE_TRANSCRIPTS_ROOT``, else the default.
+
+    Defaults to Claude Code's ``~/.claude/projects``.
+    """
+    return Path(os.environ.get(ENV_ROOT, str(_default_root())))
+
+
+def capture_source_system() -> str:
+    """The capture source system: ``$TRELLIS_CAPTURE_SOURCE_SYSTEM`` or the default."""
+    return os.environ.get(ENV_SOURCE_SYSTEM, DEFAULT_SOURCE_SYSTEM)
+
+
 def _default_watermark() -> Path:
     return _config_dir() / "capture-watermark.json"
 
@@ -218,9 +231,9 @@ def run_sweep(
             positive integer, or reconcile-on-write is on and
             ``TRELLIS_RECONCILE_COMPLETION_TOKENS`` is set and is not one.
     """
-    root = Path(os.environ.get(ENV_ROOT, str(_default_root())))
+    root = transcripts_root()
     watermark = Path(os.environ.get(ENV_WATERMARK, str(_default_watermark())))
-    source_system = os.environ.get(ENV_SOURCE_SYSTEM, DEFAULT_SOURCE_SYSTEM)
+    source_system = capture_source_system()
     model_id = os.environ.get(ENV_MODEL, DEFAULT_DISTILL_MODEL)
     judge_system_prompt = capture_system_prompt()
     judge_completion_tokens = completion_tokens()
@@ -263,8 +276,8 @@ def run_rejoin(
     needed) and never touches the watermark file, whose path is not even
     resolved. See :func:`~trellis_workers.session_capture.capture.rejoin_sessions`.
     """
-    root = Path(os.environ.get(ENV_ROOT, str(_default_root())))
-    source_system = os.environ.get(ENV_SOURCE_SYSTEM, DEFAULT_SOURCE_SYSTEM)
+    root = transcripts_root()
+    source_system = capture_source_system()
     store_registry = registry
     if store_registry is None:
         store_registry = StoreRegistry.from_config_dir()
