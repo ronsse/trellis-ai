@@ -115,6 +115,7 @@ class TestCatalogMembership:
             == set(ENV_VAR_BY_FIELD)
             | {
                 "graph_seeding",
+                "graph_seed_namespaces",
                 "graph_recency_fallback",
                 "get_lessons_pack_event",
                 "filter_legacy_advisories",
@@ -139,8 +140,8 @@ class TestCatalogMembership:
             | _PACK_BUDGET_KNOB_NAMES
         )
 
-    def test_fiftythree_entries_total(self) -> None:
-        assert len(SETTINGS_REGISTRY) == 53
+    def test_fiftyfour_entries_total(self) -> None:
+        assert len(SETTINGS_REGISTRY) == 54
 
     def test_class_prior_mode_enum_has_no_demote_option(self) -> None:
         """A dropped mode must not linger in the registry as an allowed

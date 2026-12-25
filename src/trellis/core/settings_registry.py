@@ -29,7 +29,10 @@ Registered: the 12 :class:`~trellis.core.write_config.WriteBehaviourConfig`
 fields; ``graph_seeding``
 (:data:`trellis.retrieve.builder_factory.GRAPH_SEEDING_ENV`),
 ``graph_recency_fallback``
-(:data:`trellis.retrieve.builder_factory.GRAPH_RECENCY_FALLBACK_ENV`) and
+(:data:`trellis.retrieve.builder_factory.GRAPH_RECENCY_FALLBACK_ENV`),
+``graph_seed_namespaces``
+(:data:`trellis.retrieve.builder_factory.GRAPH_SEED_NAMESPACES_ENV`, the
+one list-valued entry, see ``SettingSpec.list_members``) and
 ``filter_legacy_advisories``
 (:data:`trellis.retrieve.pack_builder.FILTER_LEGACY_ADVISORIES_ENV`) as
 catalog entries outside ``WriteBehaviourConfig``; ``class_prior_mode``
@@ -268,6 +271,12 @@ class SettingSpec:
     #: a value there would be accepted and echoed back by
     #: ``GET /settings`` with no code path that could ever make it real.
     settings_writable: bool = True
+    #: Non-``None`` makes a ``"str"`` entry a comma-separated list drawn from
+    #: these members (:func:`parse_member_list`): :func:`validate_value`
+    #: refuses an unknown member or an empty list and stores the list
+    #: normalised to this tuple's order. ``graph_seed_namespaces`` is the
+    #: only such entry today.
+    list_members: tuple[str, ...] | None = None
 
 
 _SPECS: tuple[SettingSpec, ...] = (
@@ -691,6 +700,34 @@ _SPECS: tuple[SettingSpec, ...] = (
         group="retrieval",
         settings_live=True,
         env_var="TRELLIS_GRAPH_SEEDING",
+    ),
+    SettingSpec(
+        name="graph_seed_namespaces",
+        label="Graph seed namespaces",
+        type="str",
+        default="domain,team,artifact,agent,tool",
+        description=(
+            "Comma-separated id namespaces the graph retrieval axis may "
+            "seed from when it reads entity names out of a pack's intent. "
+            "Allowed names: domain, team, artifact, agent, tool; the "
+            "default is all five. An unknown name or an empty list is "
+            "refused, not ignored. Name aliases are not a namespace and "
+            "always apply; turning seeding off is graph_seeding's job. "
+            "Changing this changes which graph candidates exist, which "
+            "replay cannot price; measure it before and after the change "
+            "in trellis analyze value."
+        ),
+        # Same home and shape as graph_seeding: a retrieval knob, so not
+        # in write_config.py. The member literal is spelled out here
+        # because trellis.core does not import trellis.retrieve; a test
+        # pins it to DEFAULT_SEED_NAMESPACES.
+        surfaces=("mcp", "api", "cli"),
+        restart_required=False,
+        risk="low",
+        group="retrieval",
+        settings_live=True,
+        env_var="TRELLIS_GRAPH_SEED_NAMESPACES",
+        list_members=("domain", "team", "artifact", "agent", "tool"),
     ),
     SettingSpec(
         name="graph_recency_fallback",
@@ -1919,6 +1956,26 @@ def _check_bounds(spec: SettingSpec, value: bool | int | float | str) -> None:
         raise ValueError(msg)
 
 
+def parse_member_list(name: str, raw: str, members: tuple[str, ...]) -> tuple[str, ...]:
+    """Parse a comma-separated list drawn from ``members``, or raise.
+
+    Names are stripped and lower-cased, and the result is in ``members``
+    order with duplicates dropped, so two spellings of one set are one
+    value. Raises :class:`ValueError` naming ``name`` on an unknown member
+    or an empty list: a typo must not quietly narrow the list to nothing.
+    """
+    names = [part.strip().lower() for part in raw.split(",")]
+    names = [n for n in names if n]
+    unknown = sorted({n for n in names if n not in members})
+    if unknown:
+        msg = f"{name} has unknown member(s) {unknown!r}; allowed: {list(members)!r}"
+        raise ValueError(msg)
+    if not names:
+        msg = f"{name} must name at least one of {list(members)!r}"
+        raise ValueError(msg)
+    return tuple(m for m in members if m in names)
+
+
 def validate_value(spec: SettingSpec, raw: Any) -> bool | int | float | str:
     """Coerce ``raw`` to ``spec.type`` and bounds-check it, or raise.
 
@@ -1955,6 +2012,8 @@ def validate_value(spec: SettingSpec, raw: Any) -> bool | int | float | str:
         value = _coerce_float(spec.name, raw)
     else:
         value = _coerce_str(spec.name, raw)
+        if spec.list_members is not None:
+            value = ",".join(parse_member_list(spec.name, value, spec.list_members))
     _check_bounds(spec, value)
     if spec.refused_values and value in spec.refused_values:
         msg = spec.refused_reason or f"{spec.name}={value!r} is not accepted."
@@ -1971,6 +2030,7 @@ __all__ = [
     "SettingType",
     "get_setting",
     "list_settings",
+    "parse_member_list",
     "resolve_source",
     "validate_value",
 ]

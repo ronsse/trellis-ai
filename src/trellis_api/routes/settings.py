@@ -111,6 +111,34 @@ def resolve_env_pinned_bool_setting(
     return bool(spec.default)
 
 
+def _resolve_graph_seed_namespaces(
+    settings_values: dict[str, Any],
+    effective: dict[str, Any],
+    parse_errors: dict[str, str],
+) -> None:
+    """Fill ``graph_seed_namespaces`` from the pack builder's own reader.
+
+    The real resolver, not a generic read of the stored row: env beats
+    settings, and a bad value raises ``ConfigError`` there so a pack build
+    refuses it. This route must still answer for every other setting, so a
+    bad value degrades to the default here with a fixed, value-free reason,
+    the same posture as the auto-promote families.
+    """
+    from trellis.retrieve.builder_factory import (  # noqa: PLC0415
+        GRAPH_SEED_NAMESPACES_SETTING,
+        _graph_seed_namespaces,
+    )
+
+    spec = SETTINGS_REGISTRY[GRAPH_SEED_NAMESPACES_SETTING]
+    try:
+        namespaces = _graph_seed_namespaces(settings_values)
+    except ConfigError:
+        effective[spec.name] = spec.default
+        parse_errors[spec.name] = _family_parse_error_reason()
+        return
+    effective[spec.name] = spec.default if namespaces is None else ",".join(namespaces)
+
+
 def _effective_values(
     settings_values: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -201,6 +229,7 @@ def _effective_values(
     effective = WriteBehaviourConfig.from_env_and_settings(
         settings=settings_values
     ).as_dict()
+    parse_errors: dict[str, str] = {}
     for name, env_fn in (
         ("graph_seeding", _graph_seeding_enabled),
         ("graph_recency_fallback", _graph_recency_fallback_enabled),
@@ -307,6 +336,8 @@ def _effective_values(
         "on" if resolve_pack_provenance_line(settings_values) else "off"
     )
 
+    _resolve_graph_seed_namespaces(settings_values, effective, parse_errors)
+
     # The three auto-promote/demote families resolve env > settings >
     # default here, through the same resolver functions every other
     # caller of AutoPromotePolicy, LearningCandidateAutoPromotePolicy and
@@ -319,7 +350,6 @@ def _effective_values(
     # mislead when the stored/default value IS what's reported and
     # config.yaml sets something else -- the same honest-preview caveat
     # settings_live=False already carries for minhash_seed_max_docs.
-    parse_errors: dict[str, str] = {}
     for prefix, resolve in (
         (
             "learning.auto_promote.",

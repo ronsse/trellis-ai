@@ -183,6 +183,10 @@ class AxisReportResponse(WireModel):
     graph: str = "ran"
     embedder_error_type: str | None = None
     embedder_setting: str | None = None
+    #: The graph seed namespaces in force, set only when the server's
+    #: ``TRELLIS_GRAPH_SEED_NAMESPACES`` narrows them from the default;
+    #: ``None`` means the default list (or an older server).
+    graph_seed_namespaces: list[str] | None = None
 
 
 class NearbyGroupResponse(WireModel):

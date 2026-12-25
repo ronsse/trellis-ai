@@ -325,6 +325,41 @@ GRAPH_SLICE_PRIORITISED_KEY = "graph_slice_prioritised"
 #: the seeds once, not once per graph item.
 GRAPH_SEED_IDS_KEY = "graph_seed_ids"
 
+#: ``PackItem.metadata`` key naming **how the seed that reached this item was
+#: found**: a namespace of :class:`NamespaceSeedExtractor` (``"domain"``,
+#: ``"tool"``, ...), or one of the ``SEED_PATH_*`` values below. It sits beside
+#: ``graph_selection`` and is forwarded into ``PACK_ASSEMBLED.injected_items[]``
+#: the same way, so ``trellis analyze value`` can split citations by it. It
+#: records a path name only, never the seed id, the intent word or the entity
+#: name. Absent on an item no seed reached (the recency window). Withheld from
+#: the property spread, so a stored property cannot forge it.
+#:
+#: **Two seeds, one item.** Each item records the seed *nearest* to it over
+#: the edges the subgraph returned, read undirected; a tie goes to the seed
+#: that comes first in the search's own seed order: caller-named seeds, then
+#: the extractor's in the order the intent mentions them. A seed records its
+#: own path. A node no returned edge connects to a seed records
+#: :data:`SEED_PATH_UNATTRIBUTED`.
+GRAPH_SEED_NAMESPACE_KEY = "graph_seed_namespace"
+
+#: The seed was an id the alias index bound to an intent word. Not a
+#: namespace, and ``TRELLIS_GRAPH_SEED_NAMESPACES`` cannot turn it off.
+SEED_PATH_ALIAS = "alias"
+
+#: The seed was an entity the caller named (a sectioned pack's ``entity_ids``).
+SEED_PATH_CALLER = "caller"
+
+#: The seed came from an explicit ``filters["seed_ids"]``.
+SEED_PATH_SEED_IDS = "seed_ids"
+
+#: The extractor probed the bare key as a whole node id (the empty-string
+#: namespace member).
+SEED_PATH_BARE_ID = "bare_id"
+
+#: No path can be named: the extractor does not report one, or no returned
+#: edge connects the item to a seed.
+SEED_PATH_UNATTRIBUTED = "unattributed"
+
 #: ``SearchStrategy.name`` of the graph axis, for a reader (``PackBuilder``)
 #: that must act only on what that axis produced, never on a same-named
 #: metadata key a document happens to carry.
@@ -508,6 +543,46 @@ def _select_for_scoring(
     if all(a is b for a, b in zip(prioritised, kept, strict=True)):
         return kept, False
     return prioritised, True
+
+
+def _seed_path_by_node(
+    nodes: Collection[dict[str, Any]],
+    *,
+    edges: Collection[dict[str, Any]],
+    seeds: Sequence[str],
+    seed_paths: dict[str, str],
+) -> dict[str, str]:
+    """Map each node a seed reaches to the path of its nearest seed.
+
+    The rule :data:`GRAPH_SEED_NAMESPACE_KEY` documents: a breadth-first
+    walk from every seed at once over *edges* read undirected, one ring at a
+    time, with the seeds started in *seeds* order so a node equidistant from
+    two seeds takes the earlier one's path. A seed maps to its own path. A
+    node no edge connects to a seed is left out, and the caller records
+    :data:`SEED_PATH_UNATTRIBUTED` for it.
+    """
+    node_ids = {n.get("node_id") for n in nodes}
+    adjacency: dict[str, list[str]] = {}
+    for edge in edges:
+        source, target = edge.get("source_id"), edge.get("target_id")
+        if isinstance(source, str) and isinstance(target, str):
+            adjacency.setdefault(source, []).append(target)
+            adjacency.setdefault(target, []).append(source)
+    path_by_node: dict[str, str] = {}
+    frontier: list[str] = []
+    for seed in seeds:
+        if seed in node_ids and seed not in path_by_node:
+            path_by_node[seed] = seed_paths.get(seed, SEED_PATH_UNATTRIBUTED)
+            frontier.append(seed)
+    while frontier:
+        next_frontier: list[str] = []
+        for current in frontier:
+            for neighbour in adjacency.get(current, ()):
+                if neighbour in node_ids and neighbour not in path_by_node:
+                    path_by_node[neighbour] = path_by_node[current]
+                    next_frontier.append(neighbour)
+        frontier = next_frontier
+    return path_by_node
 
 
 def _node_matches_domain(props: dict[str, Any], domain: str) -> bool:
@@ -768,6 +843,11 @@ class NamespaceSeedExtractor:
         self._max_keys = max_keys
         self._max_seeds = max_seeds
 
+    @property
+    def namespaces(self) -> tuple[str, ...]:
+        """The id prefixes this extractor probes, in probe order."""
+        return self._namespaces
+
     def extract(self, intent: str) -> list[str]:
         """Return live node ids the intent names, best first.
 
@@ -775,6 +855,16 @@ class NamespaceSeedExtractor:
         a valid answer — :class:`GraphSearch` reads it as *unseeded*, which
         serves the recency window only when that is opted in (#961) and
         nothing otherwise. It is never an error.
+        """
+        return [seed for seed, _ in self.extract_with_paths(intent)]
+
+    def extract_with_paths(self, intent: str) -> list[tuple[str, str]]:
+        """:meth:`extract`, with how each seed was found: ``(seed_id, path)``.
+
+        ``path`` is :data:`SEED_PATH_ALIAS` for an id the alias index bound
+        (the binding check applies to it), otherwise the namespace whose
+        candidate it was, or :data:`SEED_PATH_BARE_ID` for the empty-string
+        member. Same seeds, same order as :meth:`extract`.
         """
         keys = self._keys(intent)
         if not keys:
@@ -796,15 +886,20 @@ class NamespaceSeedExtractor:
         # the entities were mentioned in, which is the only ranking signal
         # available at this layer.
         ordered: list[str] = []
-        seen: set[str] = set()
+        path_by_id: dict[str, str] = {}
         for key in keys:
-            for candidate in self._candidates(key, alias_by_id):
-                if candidate not in seen:
-                    seen.add(candidate)
+            for candidate, path in self._candidates(key, alias_by_id):
+                if candidate not in path_by_id:
+                    # An id the alias index bound is an alias seed whichever
+                    # key put it here first: the binding check below applies
+                    # to it either way, so that is the path that admitted it.
+                    path_by_id[candidate] = (
+                        SEED_PATH_ALIAS if candidate in alias_by_id else path
+                    )
                     ordered.append(candidate)
 
         live = self._confirm(ordered)
-        seeds: list[str] = []
+        seeds: list[tuple[str, str]] = []
         for candidate in ordered:
             node = live.get(candidate)
             if node is None:
@@ -812,7 +907,7 @@ class NamespaceSeedExtractor:
             alias_key = alias_by_id.get(candidate)
             if alias_key is not None and not _alias_binding_matches(node, alias_key):
                 continue
-            seeds.append(candidate)
+            seeds.append((candidate, path_by_id[candidate]))
             if len(seeds) >= self._max_seeds:
                 break
 
@@ -838,10 +933,15 @@ class NamespaceSeedExtractor:
                 break
         return keys
 
-    def _candidates(self, key: str, alias_by_id: dict[str, str]) -> list[str]:
-        """Candidate ids for one key: its alias binding, then namespaces."""
-        candidates = [i for i, k in alias_by_id.items() if k == key]
-        candidates.extend(f"{ns}:{key}" if ns else key for ns in self._namespaces)
+    def _candidates(
+        self, key: str, alias_by_id: dict[str, str]
+    ) -> list[tuple[str, str]]:
+        """``(id, path)`` candidates for one key: alias binding, then namespaces."""
+        candidates = [(i, SEED_PATH_ALIAS) for i, k in alias_by_id.items() if k == key]
+        candidates.extend(
+            (f"{ns}:{key}", ns) if ns else (key, SEED_PATH_BARE_ID)
+            for ns in self._namespaces
+        )
         return candidates
 
     def _alias_id(self, key: str) -> str | None:
@@ -2293,14 +2393,29 @@ class GraphSearch(SearchStrategy):
         )
         return rows
 
+    @property
+    def seed_namespaces(self) -> tuple[str, ...] | None:
+        """The namespaces the injected extractor probes, or ``None``.
+
+        ``None`` when there is no extractor, or one that is not a
+        :class:`NamespaceSeedExtractor` and so has no namespace roster.
+        """
+        extractor = self._seed_extractor
+        if isinstance(extractor, NamespaceSeedExtractor):
+            return extractor.namespaces
+        return None
+
     def _resolve_seeds(
         self, query: str, filters: dict[str, Any]
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[str], dict[str, str]]:
         """Decide which seeds this search expands, consuming ``filters``.
 
-        Returns ``(seeds, caller_seeds)``: the ids to expand, and the subset
-        of them the caller named through :data:`GRAPH_CALLER_SEED_IDS_KEY`
-        (always ``[]`` on the ``seed_ids`` path, which names no subset).
+        Returns ``(seeds, caller_seeds, seed_paths)``: the ids to expand, the
+        subset of them the caller named through
+        :data:`GRAPH_CALLER_SEED_IDS_KEY` (always ``[]`` on the ``seed_ids``
+        path, which names no subset), and how each seed was found (see
+        :data:`GRAPH_SEED_NAMESPACE_KEY`). A seed both named and derived is
+        the caller's.
 
         Mutates ``filters`` — it pops the ``seed_ids`` and caller-seed
         control keys and, on the derived paths only, defaults ``depth``. All
@@ -2334,9 +2449,22 @@ class GraphSearch(SearchStrategy):
             # same ``list[str]`` assertion the pre-#375 code made at this
             # same point. Nothing here starts trusting it more than before.
             named_seeds: list[str] = filters.pop("seed_ids")
-            return named_seeds, []
+            # Unvalidated, so only string members get a path; the rest reach
+            # the store exactly as they did before the path existed.
+            explicit_paths = (
+                {s: SEED_PATH_SEED_IDS for s in named_seeds if isinstance(s, str)}
+                if isinstance(named_seeds, list | tuple)
+                else {}
+            )
+            return named_seeds, [], explicit_paths
 
-        derived = self._seeds_from_extractor(query)
+        derived_paths = self._seeds_from_extractor(query)
+        derived = [seed for seed, _ in derived_paths]
+        seed_paths: dict[str, str] = {}
+        for seed in named:
+            seed_paths.setdefault(seed, SEED_PATH_CALLER)
+        for seed, path in derived_paths:
+            seed_paths.setdefault(seed, path)
         seed_ids = list(dict.fromkeys([*named, *derived]))
         if named and len(seed_ids) > DEFAULT_MAX_SEEDS:
             # ``named`` is already de-duplicated; ``derived`` is not, and a
@@ -2361,7 +2489,7 @@ class GraphSearch(SearchStrategy):
             # for that depth, and this path is about the *absence* of an
             # instruction.
             filters.setdefault("depth", EXTRACTED_SEED_DEPTH)
-        return seed_ids, caller_seeds
+        return seed_ids, caller_seeds, seed_paths
 
     @staticmethod
     def _caller_seeds(raw: Any) -> list[str]:
@@ -2377,18 +2505,28 @@ class GraphSearch(SearchStrategy):
             return []
         return list(dict.fromkeys(i for i in raw if isinstance(i, str) and i))
 
-    def _seeds_from_extractor(self, query: str) -> list[str]:
+    def _seeds_from_extractor(self, query: str) -> list[tuple[str, str]]:
         """Ask the injected extractor for seeds; never let it break a pack.
 
-        Returns ``[]`` when no extractor is configured, when the extractor
-        declines, or when it raises. The caller reads an empty list as
-        "unseeded" — the recency window if ``recency_fallback`` is on, nothing
-        otherwise (#961) — and the seeding path is additive by contract.
+        Returns ``(seed_id, path)`` pairs, ``[]`` when no extractor is
+        configured, when the extractor declines, or when it raises. The
+        caller reads an empty list as "unseeded" — the recency window if
+        ``recency_fallback`` is on, nothing otherwise (#961) — and the
+        seeding path is additive by contract. Only a
+        :class:`NamespaceSeedExtractor` reports paths; any other extractor's
+        seeds are :data:`SEED_PATH_UNATTRIBUTED`.
         """
-        if self._seed_extractor is None:
+        extractor = self._seed_extractor
+        if extractor is None:
             return []
+        seeds: list[tuple[str, str]]
         try:
-            seeds = list(self._seed_extractor.extract(query))
+            if isinstance(extractor, NamespaceSeedExtractor):
+                seeds = list(extractor.extract_with_paths(query))
+            else:
+                seeds = [
+                    (seed, SEED_PATH_UNATTRIBUTED) for seed in extractor.extract(query)
+                ]
         # GRACEFUL-DEGRADATION: an extractor typically embeds the intent
         # and queries the vector store. Neither is required for the graph
         # axis to return something, so a seeding failure degrades to the
@@ -2571,7 +2709,7 @@ class GraphSearch(SearchStrategy):
         rather than reading as a graph with nothing in it.
         """
         filters = dict(filters) if filters else {}
-        seed_ids, caller_seeds = self._resolve_seeds(query, filters)
+        seed_ids, caller_seeds, seed_paths = self._resolve_seeds(query, filters)
 
         include_structural = bool(filters.pop("include_structural", False))
         include_unconfirmed = bool(filters.pop("include_unconfirmed", False))
@@ -2584,6 +2722,16 @@ class GraphSearch(SearchStrategy):
         )
         if selection == GRAPH_AXIS_UNSEEDED_FALLBACK_OFF:
             return GraphAnswer(items=[], axis_state=selection)
+        # Read off the whole returned neighbourhood, before the filters below
+        # drop any node: a path through a structural node still reached the
+        # item on the far side of it.
+        seed_path_by_node = (
+            {}
+            if selection == GRAPH_SELECTION_RECENCY_WINDOW
+            else _seed_path_by_node(
+                nodes, edges=edges, seeds=resolved_seeds, seed_paths=seed_paths
+            )
+        )
 
         # Filter structural nodes client-side unless explicitly requested.
         #
@@ -2794,6 +2942,7 @@ class GraphSearch(SearchStrategy):
                                 "comment",
                                 GRAPH_SEED_IDS_KEY,
                                 GRAPH_SLICE_PRIORITISED_KEY,
+                                GRAPH_SEED_NAMESPACE_KEY,
                             )
                         },
                         # All five sit after the property spread,
@@ -2821,6 +2970,17 @@ class GraphSearch(SearchStrategy):
                         "node_type_canonical": canonical_type,
                         "node_role": node_role_val,
                         "graph_selection": selection,
+                        # Which seed path reached this item; withheld from
+                        # the spread for the same reason as the seed ids.
+                        **(
+                            {
+                                GRAPH_SEED_NAMESPACE_KEY: seed_path_by_node.get(
+                                    node["node_id"], SEED_PATH_UNATTRIBUTED
+                                )
+                            }
+                            if selection != GRAPH_SELECTION_RECENCY_WINDOW
+                            else {}
+                        ),
                         # Only a seeded search that resolved a seed carries
                         # it. The key is also withheld from the property
                         # spread above, so a stored property cannot forge a

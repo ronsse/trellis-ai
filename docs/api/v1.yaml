@@ -419,6 +419,13 @@ components:
           default: ran
           title: Graph
           type: string
+        graph_seed_namespaces:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Graph Seed Namespaces
         ran:
           items:
             type: string

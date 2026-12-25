@@ -125,7 +125,7 @@ evidence of unhelpfulness, never absence of evidence of helpfulness".
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -154,10 +154,17 @@ from trellis.learning.pack_observations import join_pack_events_with_coverage
 from trellis.retrieve.disclosure import POINTER_SELECTION_REASON, DisclosureMode
 from trellis.retrieve.lessons_pack import GET_LESSONS_SURFACE
 from trellis.retrieve.strategies import (
+    DEFAULT_SEED_NAMESPACES,
+    GRAPH_SEED_NAMESPACE_KEY,
     GRAPH_SELECTION_CALLER_SEEDED,
     GRAPH_SELECTION_RECENCY_WINDOW,
     GRAPH_SELECTION_SEEDED,
     GRAPH_STRATEGY_NAME,
+    SEED_PATH_ALIAS,
+    SEED_PATH_BARE_ID,
+    SEED_PATH_CALLER,
+    SEED_PATH_SEED_IDS,
+    SEED_PATH_UNATTRIBUTED,
 )
 from trellis.retrieve.token_pricing import estimate_dollars, resolve_pricing
 from trellis.stores.base.event_log import (
@@ -268,8 +275,56 @@ def graph_selection_bucket(row: Mapping[str, Any]) -> str:
     return GRAPH_SELECTION_NOT_GRAPH
 
 
+#: ``by_graph_seed_namespace`` bucket for a graph serving whose row records no
+#: seed path: a pack assembled before
+#: :data:`~trellis.retrieve.strategies.GRAPH_SEED_NAMESPACE_KEY` existed.
+#: Counted, never dropped, so the buckets still sum to the total.
+GRAPH_SEED_NAMESPACE_UNRECORDED = "unrecorded"
+
+#: ``by_graph_seed_namespace`` bucket for a recency-window serving: no seed
+#: reached it, so it has no seed path by design rather than by age.
+GRAPH_SEED_NAMESPACE_UNSEEDED = "(recency window)"
+
+#: Bucket order for ``by_graph_seed_namespace``, fixed for the reason
+#: :data:`_GRAPH_SELECTION_BUCKETS` is. The five namespaces are
+#: :data:`~trellis.retrieve.strategies.DEFAULT_SEED_NAMESPACES`; a recorded
+#: path outside this list gets its own bucket after them.
+_GRAPH_SEED_NAMESPACE_BUCKETS = (
+    *DEFAULT_SEED_NAMESPACES,
+    SEED_PATH_ALIAS,
+    SEED_PATH_CALLER,
+    SEED_PATH_SEED_IDS,
+    SEED_PATH_BARE_ID,
+    SEED_PATH_UNATTRIBUTED,
+    GRAPH_SEED_NAMESPACE_UNRECORDED,
+    GRAPH_SEED_NAMESPACE_UNSEEDED,
+    GRAPH_SELECTION_NOT_GRAPH,
+)
+
+
+def graph_seed_namespace_bucket(row: Mapping[str, Any]) -> str:
+    """The ``by_graph_seed_namespace`` bucket for one ``injected_items[]`` row.
+
+    The recorded seed path decides when there is one. Without it, a
+    recency-window stamp is :data:`GRAPH_SEED_NAMESPACE_UNSEEDED`, any other
+    graph row (by stamp or ``strategy_source``) is
+    :data:`GRAPH_SEED_NAMESPACE_UNRECORDED`, and the rest is
+    :data:`GRAPH_SELECTION_NOT_GRAPH`, as in :func:`graph_selection_bucket`.
+    """
+    recorded = row.get(GRAPH_SEED_NAMESPACE_KEY)
+    if isinstance(recorded, str) and recorded.strip():
+        return recorded.strip()
+    selection = graph_selection_bucket(row)
+    if selection == GRAPH_SELECTION_RECENCY_WINDOW:
+        return GRAPH_SEED_NAMESPACE_UNSEEDED
+    if selection == GRAPH_SELECTION_NOT_GRAPH:
+        return GRAPH_SELECTION_NOT_GRAPH
+    return GRAPH_SEED_NAMESPACE_UNRECORDED
+
+
 class GraphSelectionBreakdown(TrellisModel):
-    """Citations per serving for one ``graph_selection`` bucket (#961).
+    """Citations per serving for one ``graph_selection`` bucket (#961), or
+    one recorded seed-namespace bucket (``by_graph_seed_namespace``).
 
     Counted per ``(pack_id, item_id)`` **serving**, the unit
     :mod:`trellis.retrieve.pack_replay` counts in, not per token: the
@@ -637,6 +692,13 @@ class PackValueReport(TrellisModel):
     #: recency window can be read against its seeded alternatives. Counts
     #: servings, not tokens; see :class:`GraphSelectionBreakdown`.
     by_graph_selection: list[GraphSelectionBreakdown] = Field(default_factory=list)
+    #: The same servings split by ``injected_items[].graph_seed_namespace``,
+    #: the seed path that reached a seeded graph item, in the fixed order of
+    #: :data:`_GRAPH_SEED_NAMESPACE_BUCKETS`. A graph row with no recorded
+    #: path (packs from before it existed) is counted under
+    #: :data:`GRAPH_SEED_NAMESPACE_UNRECORDED`, never dropped, so the buckets
+    #: sum to :attr:`attributed_servings` as well.
+    by_graph_seed_namespace: list[GraphSelectionBreakdown] = Field(default_factory=list)
     #: ``(pack, item)`` servings in attributed packs — the total every
     #: :attr:`by_graph_selection` bucket sums to.
     attributed_servings: int = 0
@@ -873,6 +935,7 @@ def summarize_pack_value(
         by_item_namespace=_sorted_cells(by_namespace),
         by_intent_family=_sorted_cells(by_family),
         by_graph_selection=by_graph_selection,
+        by_graph_seed_namespace=tally["by_graph_seed_namespace"],
         attributed_servings=sum(cell.servings for cell in by_graph_selection),
         implicit=implicit,
         by_tier=_finalize_tiers(by_tier, thin=thin, unjudged=unjudged),
@@ -984,20 +1047,25 @@ class _Axis:
 
 
 class _GraphSelectionAxis:
-    """The ``graph_selection`` axis: one tally per bucket, per **serving**.
+    """A per-**serving** graph axis: one tally per bucket.
 
-    Kept apart from :class:`_Axis` because its unit is different — a
-    serving counts once whatever it weighs — and because every bucket in
-    :data:`_GRAPH_SELECTION_BUCKETS` exists from the start, so an empty one
-    is reported as zero servings instead of going missing.
+    ``graph_selection`` by default; ``by_graph_seed_namespace`` passes its own
+    bucket function and order. Kept apart from :class:`_Axis` because its
+    unit is different — a serving counts once whatever it weighs — and
+    because every bucket in ``buckets`` exists from the start, so an empty
+    one is reported as zero servings instead of going missing.
     """
 
-    __slots__ = ("_cells", "_packs", "_seen")
+    __slots__ = ("_bucket", "_buckets", "_cells", "_packs", "_seen")
 
-    def __init__(self) -> None:
-        self._cells = {
-            key: GraphSelectionBreakdown(key=key) for key in _GRAPH_SELECTION_BUCKETS
-        }
+    def __init__(
+        self,
+        bucket: Callable[[Mapping[str, Any]], str] = graph_selection_bucket,
+        buckets: tuple[str, ...] = _GRAPH_SELECTION_BUCKETS,
+    ) -> None:
+        self._bucket = bucket
+        self._buckets = buckets
+        self._cells = {key: GraphSelectionBreakdown(key=key) for key in buckets}
         self._packs: dict[str, set[str]] = defaultdict(set)
         self._seen: set[tuple[str, str]] = set()
 
@@ -1011,7 +1079,7 @@ class _GraphSelectionAxis:
         if (pack_id, item_id) in self._seen:
             return
         self._seen.add((pack_id, item_id))
-        key = graph_selection_bucket(row)
+        key = self._bucket(row)
         cell = self._cells.setdefault(key, GraphSelectionBreakdown(key=key))
         self._packs[key].add(pack_id)
         cell.servings += 1
@@ -1023,9 +1091,9 @@ class _GraphSelectionAxis:
             cell.unjudged_servings += 1
 
     def finalize(self) -> list[GraphSelectionBreakdown]:
-        known = [self._cells[key] for key in _GRAPH_SELECTION_BUCKETS]
+        known = [self._cells[key] for key in self._buckets]
         extra = sorted(
-            (c for k, c in self._cells.items() if k not in _GRAPH_SELECTION_BUCKETS),
+            (c for k, c in self._cells.items() if k not in self._buckets),
             key=lambda c: c.key,
         )
         for cell in (*known, *extra):
@@ -1068,6 +1136,9 @@ def _accumulate(
     totals = {"injected": 0, "helpful": 0, "unhelpful": 0}
     strategy_axis, type_axis, namespace_axis = _Axis(), _Axis(), _Axis()
     graph_axis = _GraphSelectionAxis()
+    seed_namespace_axis = _GraphSelectionAxis(
+        graph_seed_namespace_bucket, _GRAPH_SEED_NAMESPACE_BUCKETS
+    )
     tier_cells = {tier: TierBreakdown(tier=tier) for tier in _TIERS}
     by_family: dict[str, ValueBreakdown] = {}
     distinct_helpful: set[str] = set()
@@ -1113,6 +1184,7 @@ def _accumulate(
                 verdict,
             )
             graph_axis.charge(pack_id, item_id, raw, verdict)
+            seed_namespace_axis.charge(pack_id, item_id, raw, verdict)
             _charge_tier(
                 tier_cells[served_tier(raw, flat_packs[pack_id])], tokens, verdict
             )
@@ -1136,6 +1208,7 @@ def _accumulate(
         "by_item_type": type_axis.finalize(),
         "by_item_namespace": namespace_axis.finalize(),
         "by_graph_selection": graph_axis.finalize(),
+        "by_graph_seed_namespace": seed_namespace_axis.finalize(),
         "by_tier": [tier_cells[tier] for tier in _TIERS],
         "by_family": by_family,
         "distinct_helpful": distinct_helpful,
@@ -1669,6 +1742,8 @@ def _build_notes(
 
 __all__ = [
     "fetch_row",
+    "GRAPH_SEED_NAMESPACE_UNRECORDED",
+    "GRAPH_SEED_NAMESPACE_UNSEEDED",
     "GRAPH_SELECTION_NOT_GRAPH",
     "GRAPH_SELECTION_UNSTAMPED",
     "MIN_ATTRIBUTED_PACKS",
@@ -1688,6 +1763,7 @@ __all__ = [
     "PackValueReport",
     "TierBreakdown",
     "ValueBreakdown",
+    "graph_seed_namespace_bucket",
     "graph_selection_bucket",
     "item_namespace",
     "served_tier",
