@@ -1,0 +1,805 @@
+"""The project-record backfill for captures written before the record existed.
+
+Every capture here is made by the real sweep with the record switched off
+(the shape of a capture written before #1435), so the backfill runs against
+rows the sweep actually stores. Transcripts and names are synthetic.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from trellis.core.document_write import put_document
+from trellis.ingest_corpus.models import SyncRecord, chunk_doc_id
+from trellis.ingest_corpus.sync import sync_records
+from trellis.ops.domain_resolution import (
+    DOMAIN_RESOLUTION_KEY,
+    clear_domain_vocabulary_cache,
+)
+from trellis.retrieve.builder_factory import build_pack_builder
+from trellis.schemas.enums import TraceSource
+from trellis.schemas.trace import Trace, TraceContext
+from trellis.stores.registry import StoreRegistry
+from trellis_workers.session_capture import backfill, capture
+from trellis_workers.session_capture.backfill import (
+    ALREADY_RECORDED,
+    AMBIGUOUS,
+    BACKFILLED_KEY,
+    ERROR,
+    REDACTED,
+    STALE_VERSION,
+    TRANSCRIPT_MISSING,
+    VECTOR_CHUNKED,
+    WOULD_WRITE,
+    WRITTEN,
+    BackfillReport,
+    backfill_project_records,
+)
+from trellis_workers.session_capture.capture import run_capture
+from trellis_workers.session_capture.project import (
+    NONE_HOME,
+    PROJECT_FROM_CWD,
+    PROJECT_FROM_CWD_ABSENT,
+    RULE_VERSION,
+    encode_project_dir,
+    project_domain_record,
+    session_project,
+)
+
+from .conftest import (
+    FakeLLMClient,
+    assistant_turn,
+    candidates_json,
+    good_candidate,
+    tool_result_turn,
+    user_turn,
+    write_transcript,
+)
+
+SOURCE = "claude-code"
+PREFIX = f"capture:{SOURCE}:"
+
+
+@pytest.fixture
+def registry(tmp_path: Path) -> Any:
+    clear_domain_vocabulary_cache()
+    reg = StoreRegistry(
+        stores_dir=tmp_path / "stores",
+        classify_config={"domain_aliases": {"widgetz": "widget-app"}},
+    )
+    reg.operational.trace_store.append(
+        Trace(
+            source=TraceSource.AGENT,
+            intent="seed a known domain",
+            context=TraceContext(agent_id="a", domain="widget-app"),
+        )
+    )
+    yield reg
+    reg.close()
+    clear_domain_vocabulary_cache()
+
+
+@pytest.fixture(autouse=True)
+def _launch_dirs_are_not_ephemeral(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tmp_path`` is under ``/tmp`` on CI, which the sweep skips as throwaway."""
+    monkeypatch.setattr(
+        "trellis_workers.session_capture.capture.is_ephemeral_project",
+        lambda _path, _root: False,
+    )
+
+
+def _root(tmp_path: Path) -> Path:
+    return tmp_path / "projects"
+
+
+def _transcript(
+    root: Path,
+    cwd: str | None,
+    *,
+    session: str = "sess-fake-0001",
+    project_dir: str | None = None,
+    nested_under: str | None = None,
+) -> Path:
+    """An error session (capture-mandatory) whose records carry ``cwd``."""
+    directory = root / (project_dir or (encode_project_dir(cwd) if cwd else "-x"))
+    if nested_under is not None:
+        directory = directory / nested_under / "subagents"
+    path = directory / f"{session}.jsonl"
+    records = [
+        user_turn("run the deploy", session_id=session),
+        assistant_turn("running the migration", "Bash", session_id=session),
+        tool_result_turn(is_error=True),
+    ]
+    for record in records:
+        if cwd is not None:
+            record["cwd"] = cwd
+    write_transcript(path, records)
+    return path
+
+
+def _capture_without_record(
+    registry: StoreRegistry,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_cwd: str | None,
+    *,
+    memory_tag: str,
+    memory: str | None = None,
+    **transcript: Any,
+) -> str:
+    """Sweep one new session the way the sweep ran before #1435; its doc id."""
+    path = _transcript(_root(tmp_path), path_cwd, **transcript)
+    before = {d["doc_id"] for d in _captures(registry)}
+    memory = memory or good_candidate()["memory"] + f" Marker {memory_tag}."
+    with monkeypatch.context() as m:
+        m.setattr(capture, "_session_domain_record", lambda *_a: None)
+        report = run_capture(
+            registry,
+            transcripts_root=_root(tmp_path),
+            watermark_path=tmp_path / "wm.json",
+            llm_client=FakeLLMClient([candidates_json(good_candidate(memory=memory))]),
+        )
+    assert report.memories_written == 1, path
+    [doc_id] = {d["doc_id"] for d in _captures(registry)} - before
+    assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+    return doc_id
+
+
+def _captures(registry: StoreRegistry) -> list[dict[str, Any]]:
+    docs = registry.knowledge.document_store.list_documents(
+        limit=1000, include_chunks=False
+    )
+    return [d for d in docs if d["doc_id"].startswith(PREFIX)]
+
+
+def _doc(registry: StoreRegistry, doc_id: str) -> dict[str, Any]:
+    doc = registry.knowledge.document_store.get(doc_id)
+    assert doc is not None
+    return doc
+
+
+def _run(registry: StoreRegistry, tmp_path: Path, **kwargs: Any) -> BackfillReport:
+    return backfill_project_records(
+        registry, transcripts_root=_root(tmp_path), source_system=SOURCE, **kwargs
+    )
+
+
+def _launch(tmp_path: Path, name: str = "widget-app") -> Path:
+    launch = tmp_path / "code" / name
+    launch.mkdir(parents=True, exist_ok=True)
+    return launch
+
+
+def _sweep_record(registry: StoreRegistry, path: Path, root: Path) -> dict[str, Any]:
+    """What the sweep writes for ``path``: the same two functions it calls."""
+    record = project_domain_record(registry, session_project(path, root))
+    assert record is not None
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Dry run, apply, and what the write leaves unchanged
+# ---------------------------------------------------------------------------
+
+
+class TestDryRunAndApply:
+    def test_a_dry_run_counts_and_writes_nothing(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="a"
+        )
+        before = _doc(registry, doc_id)
+
+        report = _run(registry, tmp_path)
+
+        assert report.dry_run is True
+        assert report.outcomes[WOULD_WRITE] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert report.by_resolved == {"widget-app": 1}
+        assert report.vector_rows == {}
+        assert _doc(registry, doc_id) == before
+
+    def test_apply_writes_the_sweeps_record_marked_backfilled(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = _launch(tmp_path, "Widget_App")
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(launch), memory_tag="b"
+        )
+        path = (
+            _root(tmp_path) / encode_project_dir(str(launch)) / "sess-fake-0001.jsonl"
+        )
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert record == {
+            **_sweep_record(registry, path, _root(tmp_path)),
+            BACKFILLED_KEY: True,
+        }
+        assert record == {
+            "raw": "Widget_App",
+            "resolved": "widget-app",
+            "how": "normalised",
+            "project_from": PROJECT_FROM_CWD,
+            "v": RULE_VERSION,
+            BACKFILLED_KEY: True,
+        }
+        assert report.by_how == {"normalised": 1}
+        assert report.by_project_from == {PROJECT_FROM_CWD: 1}
+
+    def test_the_write_adds_one_key_and_moves_nothing_else(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="c"
+        )
+        before = _doc(registry, doc_id)
+
+        _run(registry, tmp_path, apply=True)
+
+        after = _doc(registry, doc_id)
+        assert after["doc_id"] == before["doc_id"] == doc_id
+        assert after["content"] == before["content"]
+        assert after["content_hash"] == before["content_hash"]
+        assert after["updated_at"] == before["updated_at"]
+        assert after["created_at"] == before["created_at"]
+        added = set(after["metadata"]) - set(before["metadata"])
+        assert added == {DOMAIN_RESOLUTION_KEY}
+        assert {
+            k: v for k, v in after["metadata"].items() if k != DOMAIN_RESOLUTION_KEY
+        } == before["metadata"]
+        assert "domain" not in after["metadata"]
+        assert "domain" not in (after["metadata"].get("content_tags") or {})
+
+    def test_a_second_apply_writes_nothing(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="d"
+        )
+        _run(registry, tmp_path, apply=True)
+        once = _doc(registry, doc_id)
+        calls: list[str] = []
+        monkeypatch.setattr(
+            backfill,
+            "put_document",
+            lambda *a, **k: calls.append(a[2]) or put_document(*a, **k),
+        )
+
+        again = _run(registry, tmp_path, apply=True)
+
+        assert again.outcomes[WRITTEN] == 0
+        assert again.outcomes[ALREADY_RECORDED] == 1
+        assert calls == []
+        assert _doc(registry, doc_id) == once
+
+    def test_a_capture_the_sweep_recorded_is_left_alone(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        _transcript(_root(tmp_path), str(_launch(tmp_path)))
+        run_capture(
+            registry,
+            transcripts_root=_root(tmp_path),
+            watermark_path=tmp_path / "wm.json",
+            llm_client=FakeLLMClient([candidates_json(good_candidate())]),
+        )
+        [doc] = _captures(registry)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[ALREADY_RECORDED] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert (
+            BACKFILLED_KEY
+            not in _doc(registry, doc["doc_id"])["metadata"][DOMAIN_RESOLUTION_KEY]
+        )
+
+    def test_limit_caps_the_writes(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = str(_launch(tmp_path))
+        for n in range(3):
+            _capture_without_record(
+                registry,
+                tmp_path,
+                monkeypatch,
+                launch,
+                memory_tag=f"lim{n}",
+                session=f"sess-fake-lim{n}",
+            )
+
+        report = _run(registry, tmp_path, apply=True, limit=2)
+
+        assert report.outcomes[WRITTEN] == 2
+        assert report.limit_reached is True
+        recorded = [
+            d for d in _captures(registry) if DOMAIN_RESOLUTION_KEY in d["metadata"]
+        ]
+        assert len(recorded) == 2
+
+    def test_a_limit_below_one_is_refused(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValueError, match="limit"):
+            _run(registry, tmp_path, limit=0)
+
+
+# ---------------------------------------------------------------------------
+# The join to the transcript
+# ---------------------------------------------------------------------------
+
+
+class TestTheJoin:
+    def test_a_missing_transcript_leaves_no_record(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = _launch(tmp_path)
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(launch), memory_tag="e"
+        )
+        (
+            _root(tmp_path) / encode_project_dir(str(launch)) / "sess-fake-0001.jsonl"
+        ).unlink()
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[TRANSCRIPT_MISSING] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+
+    def test_a_capture_with_no_session_id_is_missing(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="f"
+        )
+        doc = _doc(registry, doc_id)
+        metadata = {k: v for k, v in doc["metadata"].items() if k != "session_id"}
+        put_document(
+            registry.knowledge.document_store,
+            None,
+            doc_id,
+            doc["content"],
+            metadata,
+            preserve_updated_at=True,
+        )
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[TRANSCRIPT_MISSING] == 1
+        assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+
+    def test_a_subagent_transcript_reads_its_parent_sessions_project(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = _launch(tmp_path, "gadget-app")
+        doc_id = _capture_without_record(
+            registry,
+            tmp_path,
+            monkeypatch,
+            str(launch),
+            memory_tag="g",
+            session="agent-fake-0001",
+            nested_under="sess-fake-parent",
+        )
+        assert _doc(registry, doc_id)["metadata"]["session_id"] == "agent-fake-0001"
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert (record["raw"], record["project_from"]) == ("gadget-app", "cwd")
+
+    def test_a_removed_launch_directory_reads_cwd_absent(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = _launch(tmp_path)
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(launch), memory_tag="h"
+        )
+        launch.rmdir()
+
+        report = _run(registry, tmp_path, apply=True)
+
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert (record["raw"], record["project_from"]) == (
+            "widget-app",
+            PROJECT_FROM_CWD_ABSENT,
+        )
+        assert report.by_project_from == {PROJECT_FROM_CWD_ABSENT: 1}
+
+    def test_a_session_with_no_project_gets_the_sweeps_none_record(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, "/home/someone", memory_tag="i"
+        )
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == {
+            "raw": None,
+            "resolved": None,
+            "how": NONE_HOME,
+            "v": RULE_VERSION,
+            BACKFILLED_KEY: True,
+        }
+        assert report.by_resolved == {"(none)": 1}
+        assert report.by_project_from == {}
+
+    def test_two_transcripts_that_disagree_are_ambiguous(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="j"
+        )
+        # The same session id under a second project directory.
+        _transcript(_root(tmp_path), str(_launch(tmp_path, "gadget-app")))
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[AMBIGUOUS] == 1
+        assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+
+    def test_two_transcripts_that_agree_are_written(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = _launch(tmp_path)
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(launch), memory_tag="k"
+        )
+        # A copy of the session nested elsewhere in the same project.
+        _transcript(_root(tmp_path), str(launch), nested_under="sess-fake-elsewhere")
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]["raw"] == (
+            "widget-app"
+        )
+
+    def test_a_failing_rule_is_an_error_and_writes_nothing(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="l"
+        )
+
+        def boom(*_a: Any) -> Any:
+            msg = "rule exploded"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(capture, "session_project", boom)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[ERROR] == 1
+        assert report.errored == 1
+        assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+
+    def test_a_redaction_tombstone_is_not_written(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="m"
+        )
+        doc = _doc(registry, doc_id)
+        tombstone = {
+            "session_id": doc["metadata"]["session_id"],
+            "lifecycle": {"state": "archived", "deprecation_reason": "redacted"},
+        }
+        registry.knowledge.document_store.put(doc_id, "", tombstone)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[REDACTED] == 1
+        assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+
+
+# ---------------------------------------------------------------------------
+# Stale rule versions
+# ---------------------------------------------------------------------------
+
+
+def _stamp(registry: StoreRegistry, doc_id: str, record: dict[str, Any]) -> None:
+    doc = _doc(registry, doc_id)
+    put_document(
+        registry.knowledge.document_store,
+        None,
+        doc_id,
+        doc["content"],
+        {**doc["metadata"], DOMAIN_RESOLUTION_KEY: record},
+        preserve_updated_at=True,
+    )
+
+
+class TestStaleVersions:
+    @pytest.mark.parametrize(
+        "old",
+        [
+            {"raw": None, "resolved": None, "how": "none_cwd_mismatch", "v": 1},
+            {"raw": None, "resolved": None, "how": "none_cwd_mismatch"},
+        ],
+    )
+    def test_a_stale_record_is_reported_and_kept_without_the_flag(
+        self,
+        registry: StoreRegistry,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        old: dict[str, Any],
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="n"
+        )
+        _stamp(registry, doc_id, old)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[STALE_VERSION] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == old
+
+    def test_the_flag_rewrites_a_stale_record_once(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="o"
+        )
+        _stamp(
+            registry,
+            doc_id,
+            {"raw": None, "resolved": None, "how": "none_cwd_mismatch", "v": 1},
+        )
+
+        report = _run(registry, tmp_path, apply=True, stale_versions=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        assert report.stale_replaced == 1
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert (record["raw"], record["v"], record[BACKFILLED_KEY]) == (
+            "widget-app",
+            RULE_VERSION,
+            True,
+        )
+        again = _run(registry, tmp_path, apply=True, stale_versions=True)
+        assert again.outcomes[ALREADY_RECORDED] == 1
+        assert again.outcomes[WRITTEN] == 0
+
+    def test_a_current_record_is_not_rewritten_by_the_flag(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="p"
+        )
+        current = {"raw": None, "resolved": None, "how": "none_home", "v": RULE_VERSION}
+        _stamp(registry, doc_id, current)
+
+        report = _run(registry, tmp_path, apply=True, stale_versions=True)
+
+        assert report.outcomes[ALREADY_RECORDED] == 1
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == current
+
+
+# ---------------------------------------------------------------------------
+# A sweep writing between the read and the write
+# ---------------------------------------------------------------------------
+
+
+class TestConcurrentSweep:
+    def test_a_record_written_meanwhile_is_kept(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="q"
+        )
+        theirs = {"raw": "x", "resolved": "x", "how": "new", "v": RULE_VERSION}
+        computed = backfill._computed_record
+
+        def sweep_lands_meanwhile(*args: Any) -> Any:
+            result = computed(*args)
+            _stamp(registry, doc_id, theirs)
+            return result
+
+        monkeypatch.setattr(backfill, "_computed_record", sweep_lands_meanwhile)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[ALREADY_RECORDED] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == theirs
+
+    def test_a_metadata_write_meanwhile_survives_the_backfill(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The bag written is the one read just before the write, not the first."""
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="r"
+        )
+        computed = backfill._computed_record
+
+        def stamp_lands_meanwhile(*args: Any) -> Any:
+            result = computed(*args)
+            doc = _doc(registry, doc_id)
+            put_document(
+                registry.knowledge.document_store,
+                None,
+                doc_id,
+                doc["content"],
+                {**doc["metadata"], "lifecycle": {"state": "superseded"}},
+                preserve_updated_at=True,
+            )
+            return result
+
+        monkeypatch.setattr(backfill, "_computed_record", stamp_lands_meanwhile)
+
+        _run(registry, tmp_path, apply=True)
+
+        metadata = _doc(registry, doc_id)["metadata"]
+        assert metadata["lifecycle"] == {"state": "superseded"}
+        assert metadata[DOMAIN_RESOLUTION_KEY]["raw"] == "widget-app"
+
+
+# ---------------------------------------------------------------------------
+# Vector rows and chunks end where a new capture's do
+# ---------------------------------------------------------------------------
+
+
+def _fake_vector(text: str) -> list[float]:
+    digest = hashlib.sha256(text.encode()).digest()
+    return [b / 255 for b in digest[:8]]
+
+
+def _embed(registry: StoreRegistry, doc_id: str) -> None:
+    """A vector row as an embed would leave it: the document's bag, snapshotted."""
+    doc = _doc(registry, doc_id)
+    registry.knowledge.vector_store.upsert(
+        doc_id,
+        _fake_vector(doc["content"]),
+        {**doc["metadata"], "doc_id": doc_id, "content": doc["content"][:200]},
+    )
+
+
+class TestVectorRowsAndChunks:
+    def test_an_unchunked_captures_vector_row_gains_the_record_by_key(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="s"
+        )
+        _embed(registry, doc_id)
+        before = registry.knowledge.vector_store.get(doc_id)
+        assert before is not None
+
+        report = _run(registry, tmp_path, apply=True)
+
+        after = registry.knowledge.vector_store.get(doc_id)
+        assert after is not None
+        assert after["vector"] == pytest.approx(before["vector"])
+        assert (
+            after["metadata"][DOMAIN_RESOLUTION_KEY]
+            == (_doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY])
+        )
+        assert {
+            k: v for k, v in after["metadata"].items() if k != DOMAIN_RESOLUTION_KEY
+        } == before["metadata"]
+        assert report.vector_rows == {"synced": 1}
+
+    def test_an_unembedded_capture_reports_no_vector_row(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="t"
+        )
+        report = _run(registry, tmp_path, apply=True)
+        assert report.vector_rows == {"absent": 1}
+
+    def test_a_chunked_capture_records_on_the_parent_only(
+        self, registry: StoreRegistry, tmp_path: Path
+    ) -> None:
+        """A long capture written through the sweep's seam, as it stores one."""
+        _transcript(_root(tmp_path), str(_launch(tmp_path)))
+        text = "\n\n".join(f"Paragraph {n}. " + "word " * 300 for n in range(8))
+        doc_id = capture.capture_doc_id(SOURCE, text)
+        sync_records(
+            registry,
+            [
+                SyncRecord(
+                    doc_id=doc_id,
+                    source_key="session/sess-fake-0001#0",
+                    content=text,
+                    handler_metadata={"session_id": "sess-fake-0001"},
+                )
+            ],
+            source_system=SOURCE,
+            id_prefix=PREFIX,
+            root_label="test",
+            requested_by="test",
+            detect_moves=False,
+        )
+        parent = _doc(registry, doc_id)
+        assert parent["metadata"]["chunk_count"] > 1
+        chunk_ids = [
+            chunk_doc_id(doc_id, i) for i in range(parent["metadata"]["chunk_count"])
+        ]
+        chunks_before = [_doc(registry, c) for c in chunk_ids]
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        assert report.captures_scanned == 1
+        assert report.vector_rows == {VECTOR_CHUNKED: 1}
+        assert DOMAIN_RESOLUTION_KEY in _doc(registry, doc_id)["metadata"]
+        assert [_doc(registry, c) for c in chunk_ids] == chunks_before
+
+
+# ---------------------------------------------------------------------------
+# Nothing served changes
+# ---------------------------------------------------------------------------
+
+
+INTENT = "frobnicator schema migration before the web tier boots"
+
+_DISTINCT_MEMORIES = (
+    "The frobnicator schema migration must run before the web tier boots, or "
+    "the boot probe fails with a missing-table error in the deploy playbook.",
+    "Rotate the gizmo cache key whenever the frobnicator schema changes; a "
+    "stale key serves rows from the previous migration until it expires.",
+    "The web tier health check reads the migration ledger, so a skipped "
+    "frobnicator step shows up as a failed readiness probe, not a crash.",
+)
+
+
+def _pack_view(registry: StoreRegistry) -> list[tuple[Any, ...]]:
+    pack = build_pack_builder(registry, surface="test").build(
+        INTENT, clearance="internal", session_id=None
+    )
+    return [
+        (
+            item.item_id,
+            item.rank,
+            item.relevance_score,
+            item.excerpt,
+            item.strategy_source,
+            sorted(item.metadata.items(), key=lambda kv: kv[0]).__repr__(),
+        )
+        for item in pack.items
+    ]
+
+
+class TestNothingServedChanges:
+    def test_packs_are_identical_before_and_after_apply(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch = str(_launch(tmp_path))
+        doc_ids = [
+            _capture_without_record(
+                registry,
+                tmp_path,
+                monkeypatch,
+                launch,
+                memory_tag=f"pack{n}",
+                memory=memory,
+                session=f"sess-fake-pack{n}",
+            )
+            for n, memory in enumerate(_DISTINCT_MEMORIES)
+        ]
+        for doc_id in doc_ids:
+            _embed(registry, doc_id)
+        registry._embedding_fn_cache = _fake_vector  # type: ignore[attr-defined]
+        before = _pack_view(registry)
+        assert {row[0] for row in before} >= set(doc_ids)
+        # Both document axes serve: the semantic one reads the vector rows
+        # the backfill mirrors the record onto.
+        assert {row[4] for row in before} == {"keyword", "semantic"}
+
+        report = _run(registry, tmp_path, apply=True)
+        assert report.outcomes[WRITTEN] == 3
+
+        assert _pack_view(registry) == before
