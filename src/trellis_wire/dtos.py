@@ -187,6 +187,9 @@ class AxisReportResponse(WireModel):
     #: ``TRELLIS_GRAPH_SEED_NAMESPACES`` narrows them from the default;
     #: ``None`` means the default list (or an older server).
     graph_seed_namespaces: list[str] | None = None
+    #: ``"invalid_fallback_default"`` when the configured list was unusable
+    #: and the pack was built with the default list; ``None`` otherwise.
+    graph_seed_namespaces_state: str | None = None
 
 
 class NearbyGroupResponse(WireModel):

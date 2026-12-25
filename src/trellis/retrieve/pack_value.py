@@ -305,20 +305,23 @@ _GRAPH_SEED_NAMESPACE_BUCKETS = (
 def graph_seed_namespace_bucket(row: Mapping[str, Any]) -> str:
     """The ``by_graph_seed_namespace`` bucket for one ``injected_items[]`` row.
 
-    The recorded seed path decides when there is one. Without it, a
-    recency-window stamp is :data:`GRAPH_SEED_NAMESPACE_UNSEEDED`, any other
-    graph row (by stamp or ``strategy_source``) is
-    :data:`GRAPH_SEED_NAMESPACE_UNRECORDED`, and the rest is
-    :data:`GRAPH_SELECTION_NOT_GRAPH`, as in :func:`graph_selection_bucket`.
+    A row that is not from the graph axis is
+    :data:`GRAPH_SELECTION_NOT_GRAPH`, as in :func:`graph_selection_bucket`,
+    whatever it carries, and a recency-window row is
+    :data:`GRAPH_SEED_NAMESPACE_UNSEEDED`, since no seed reached it. For any
+    other graph row the recorded seed path decides when there is one, and a
+    row without one is :data:`GRAPH_SEED_NAMESPACE_UNRECORDED`.
     """
+    selection = graph_selection_bucket(row)
+    # A row not from the graph axis has no seed path, whatever it carries.
+    if selection == GRAPH_SELECTION_NOT_GRAPH:
+        return GRAPH_SELECTION_NOT_GRAPH
+    # No seed reached a recency-window item, so nothing it carries is a path.
+    if selection == GRAPH_SELECTION_RECENCY_WINDOW:
+        return GRAPH_SEED_NAMESPACE_UNSEEDED
     recorded = row.get(GRAPH_SEED_NAMESPACE_KEY)
     if isinstance(recorded, str) and recorded.strip():
         return recorded.strip()
-    selection = graph_selection_bucket(row)
-    if selection == GRAPH_SELECTION_RECENCY_WINDOW:
-        return GRAPH_SEED_NAMESPACE_UNSEEDED
-    if selection == GRAPH_SELECTION_NOT_GRAPH:
-        return GRAPH_SELECTION_NOT_GRAPH
     return GRAPH_SEED_NAMESPACE_UNRECORDED
 
 

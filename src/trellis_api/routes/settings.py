@@ -118,25 +118,27 @@ def _resolve_graph_seed_namespaces(
 ) -> None:
     """Fill ``graph_seed_namespaces`` from the pack builder's own reader.
 
-    The real resolver, not a generic read of the stored row: env beats
-    settings, and a bad value raises ``ConfigError`` there so a pack build
-    refuses it. This route must still answer for every other setting, so a
-    bad value degrades to the default here with a fixed, value-free reason,
-    the same posture as the auto-promote families.
+    The value a pack build actually uses, env > settings: an unusable value
+    makes the builder fall back to the default list (and mark the pack), so
+    the default is what is effective, and the reason says so without
+    echoing the value.
     """
     from trellis.retrieve.builder_factory import (  # noqa: PLC0415
         GRAPH_SEED_NAMESPACES_SETTING,
-        _graph_seed_namespaces,
+        _resolve_seed_namespaces,
     )
 
     spec = SETTINGS_REGISTRY[GRAPH_SEED_NAMESPACES_SETTING]
-    try:
-        namespaces = _graph_seed_namespaces(settings_values)
-    except ConfigError:
-        effective[spec.name] = spec.default
-        parse_errors[spec.name] = _family_parse_error_reason()
-        return
+    namespaces, state = _resolve_seed_namespaces(settings_values)
+    if state is not None:
+        parse_errors[spec.name] = _SEED_NAMESPACES_FALLBACK_REASON
     effective[spec.name] = spec.default if namespaces is None else ",".join(namespaces)
+
+
+#: The fixed, value-free reason for an unusable ``graph_seed_namespaces``.
+_SEED_NAMESPACES_FALLBACK_REASON = (
+    "unusable value; packs are built with the default roster"
+)
 
 
 def _effective_values(

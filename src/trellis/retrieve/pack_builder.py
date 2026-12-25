@@ -891,6 +891,7 @@ class PackBuilder:
         feedback_prior_config: FeedbackPriorConfig | None = None,
         feedback_evidence: FeedbackEvidenceProvider | None = None,
         nearby_mode: NearbyMode | None = None,
+        graph_seed_namespaces_state: str | None = None,
     ) -> None:
         if not 0.0 <= holdout_rate <= 1.0:
             msg = f"holdout_rate must be in [0.0, 1.0]; got {holdout_rate!r}"
@@ -955,6 +956,9 @@ class PackBuilder:
         #: Project stamped on every ``PACK_ASSEMBLED`` payload: per process,
         #: not per request, and ``None`` (never absent) when unknown.
         self._project = project
+        # ``builder_factory.GRAPH_SEED_NAMESPACES_INVALID`` when the configured
+        # seed namespace list was unusable and the default was used.
+        self._graph_seed_namespaces_state = graph_seed_namespaces_state
         #: Share of packs withheld for the pack-effect measurement
         #: (:mod:`trellis.core.pack_holdout`). ``0.0`` withholds nothing;
         #: the factory reads it from ``TRELLIS_PACK_HOLDOUT_RATE`` per build.
@@ -1205,10 +1209,28 @@ class PackBuilder:
                 return None
         return None
 
-    def _seed_namespaces_payload(self) -> dict[str, list[str]]:
-        """``{"graph_seed_namespaces": [...]}`` when non-default, else ``{}``."""
+    @property
+    def graph_seed_namespaces_state(self) -> str | None:
+        """The seed namespace list's marker, or ``None`` when it was usable.
+
+        Set by ``build_pack_builder`` when the configured list was unusable
+        and the extractor fell back to the default list, so every pack built
+        that way says so.
+        """
+        return self._graph_seed_namespaces_state
+
+    def _seed_namespaces_payload(self) -> dict[str, Any]:
+        """The namespace list when non-default, and the fallback marker if set.
+
+        ``{}`` on a default build, so a default event keeps its shape.
+        """
+        payload: dict[str, Any] = {}
         namespaces = self.graph_seed_namespaces
-        return {} if namespaces is None else {"graph_seed_namespaces": namespaces}
+        if namespaces is not None:
+            payload["graph_seed_namespaces"] = namespaces
+        if self._graph_seed_namespaces_state is not None:
+            payload["graph_seed_namespaces_state"] = self._graph_seed_namespaces_state
+        return payload
 
     def build(  # noqa: PLR0912, PLR0915
         self,
