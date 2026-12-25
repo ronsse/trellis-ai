@@ -150,6 +150,70 @@ class TestVocabulary:
         assert len(calls) == 3
 
 
+class TestCacheWindows:
+    """A success is reused for the long window, a failure only the short one."""
+
+    def test_the_failure_window_is_shorter_than_the_success_window(self) -> None:
+        assert 0 < stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS
+        assert (
+            stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS
+            < stamp_mod.VOCABULARY_TTL_SECONDS
+        )
+
+    def test_a_success_is_reused_until_the_success_window_ends(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[StoreRegistry] = []
+        real = stamp_mod.read_domain_vocabulary
+
+        def counting(reg: StoreRegistry) -> Any:
+            calls.append(reg)
+            return real(reg)
+
+        clock = [1000.0]
+        monkeypatch.setattr(stamp_mod, "read_domain_vocabulary", counting)
+        monkeypatch.setattr(stamp_mod.time, "monotonic", lambda: clock[0])
+        domain_vocabulary(registry)
+        clock[0] += stamp_mod.VOCABULARY_TTL_SECONDS - 1
+        domain_vocabulary(registry)
+        assert len(calls) == 1
+        clock[0] += 2
+        domain_vocabulary(registry)
+        assert len(calls) == 2
+
+    def test_a_failure_is_retried_after_the_failure_window(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        calls: list[StoreRegistry] = []
+
+        def boom(reg: StoreRegistry) -> Any:
+            calls.append(reg)
+            msg = "vocabulary exploded"
+            raise RuntimeError(msg)
+
+        clock = [1000.0]
+        monkeypatch.setattr(stamp_mod, "read_domain_vocabulary", boom)
+        monkeypatch.setattr(stamp_mod.time, "monotonic", lambda: clock[0])
+        with capture_logs() as logs:
+            for _ in range(3):
+                with pytest.raises(stamp_mod.VocabularyUnavailableError):
+                    domain_vocabulary(registry)
+            assert len(calls) == 1
+            clock[0] += stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS - 1
+            with pytest.raises(stamp_mod.VocabularyUnavailableError):
+                domain_vocabulary(registry)
+            assert len(calls) == 1
+            clock[0] += 2
+            for _ in range(3):
+                with pytest.raises(stamp_mod.VocabularyUnavailableError):
+                    domain_vocabulary(registry)
+        assert len(calls) == 2
+        warnings = [e["event"] for e in logs if e["log_level"] == "warning"]
+        assert warnings == ["domain_resolution.vocabulary_read_failed"] * 2
+
+
 class TestStamp:
     def test_records_resolution_and_leaves_context_domain_alone(
         self, registry: StoreRegistry
