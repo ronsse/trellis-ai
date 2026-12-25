@@ -149,8 +149,10 @@ from trellis.retrieve.sensitivity import (
 )
 from trellis.retrieve.servable import strip_non_servable
 from trellis.retrieve.strategies import (
+    DEFAULT_SEED_NAMESPACES,
     GRAPH_CALLER_SEED_IDS_KEY,
     GRAPH_SEED_IDS_KEY,
+    GRAPH_SEED_NAMESPACE_KEY,
     GRAPH_SLICE_PRIORITISED_KEY,
     GRAPH_STRATEGY_NAME,
     MALFORMED_METADATA_REJECTION_REASON,
@@ -640,6 +642,15 @@ def _item_attribution(item: PackItem) -> dict[str, Any]:
       goes wrong. It reveals nothing about content: three enum values
       describing the *mechanism*, next to a ``title`` that already names
       the thing.
+    * ``graph_seed_namespace`` — which seed path reached a seeded graph
+      item (:data:`~trellis.retrieve.strategies.GRAPH_SEED_NAMESPACE_KEY`):
+      a seed namespace such as ``"tool"``, or ``"alias"``, ``"caller"``,
+      ``"seed_ids"``, ``"bare_id"``, ``"unattributed"``. Here for the
+      ``graph_selection`` reason one level down: whether a seeded item was
+      cited helpful depends on which seed reached it, and without the field
+      that split is a hand analysis. A path name only, never the seed id or
+      the intent word. Absent on a recency-window item and on a row written
+      before the field existed.
     * ``recency_clock`` — which clock recency decay actually read for this
       item: ``"source"`` (the metadata bag's stamp, the content's own clock),
       ``"row"`` (the store row's write-clock column) or ``"none"`` (no usable
@@ -734,6 +745,7 @@ def _item_attribution(item: PackItem) -> dict[str, Any]:
         "domain_system": meta.get("source_system"),
         "signal_quality": tags.get("signal_quality"),
         "graph_selection": meta.get("graph_selection"),
+        GRAPH_SEED_NAMESPACE_KEY: meta.get(GRAPH_SEED_NAMESPACE_KEY),
         "document_form": document_form_of(meta),
         RECENCY_CLOCK_METADATA_KEY: meta.get(RECENCY_CLOCK_METADATA_KEY),
         "node_type": meta.get("node_type"),
@@ -879,6 +891,7 @@ class PackBuilder:
         feedback_prior_config: FeedbackPriorConfig | None = None,
         feedback_evidence: FeedbackEvidenceProvider | None = None,
         nearby_mode: NearbyMode | None = None,
+        graph_seed_namespaces_state: str | None = None,
     ) -> None:
         if not 0.0 <= holdout_rate <= 1.0:
             msg = f"holdout_rate must be in [0.0, 1.0]; got {holdout_rate!r}"
@@ -943,6 +956,9 @@ class PackBuilder:
         #: Project stamped on every ``PACK_ASSEMBLED`` payload: per process,
         #: not per request, and ``None`` (never absent) when unknown.
         self._project = project
+        # ``builder_factory.GRAPH_SEED_NAMESPACES_INVALID`` when the configured
+        # seed namespace list was unusable and the default was used.
+        self._graph_seed_namespaces_state = graph_seed_namespaces_state
         #: Share of packs withheld for the pack-effect measurement
         #: (:mod:`trellis.core.pack_holdout`). ``0.0`` withholds nothing;
         #: the factory reads it from ``TRELLIS_PACK_HOLDOUT_RATE`` per build.
@@ -1173,6 +1189,48 @@ class PackBuilder:
         alone says nothing about which happened (#410).
         """
         return [strategy.name for strategy in self._strategies]
+
+    @property
+    def graph_seed_namespaces(self) -> list[str] | None:
+        """The graph seed namespaces in force, when they are not the default.
+
+        ``None`` when the builder has no graph axis, when its extractor has no
+        namespace roster, or when the roster is
+        :data:`~trellis.retrieve.strategies.DEFAULT_SEED_NAMESPACES` — so a
+        pack built under ``TRELLIS_GRAPH_SEED_NAMESPACES`` is told apart from
+        a default one by the data alone, and a default pack's shape is
+        unchanged.
+        """
+        for strategy in self._strategies:
+            if isinstance(strategy, GraphSearch):
+                namespaces = strategy.seed_namespaces
+                if namespaces is not None and namespaces != DEFAULT_SEED_NAMESPACES:
+                    return list(namespaces)
+                return None
+        return None
+
+    @property
+    def graph_seed_namespaces_state(self) -> str | None:
+        """The seed namespace list's marker, or ``None`` when it was usable.
+
+        Set by ``build_pack_builder`` when the configured list was unusable
+        and the extractor fell back to the default list, so every pack built
+        that way says so.
+        """
+        return self._graph_seed_namespaces_state
+
+    def _seed_namespaces_payload(self) -> dict[str, Any]:
+        """The namespace list when non-default, and the fallback marker if set.
+
+        ``{}`` on a default build, so a default event keeps its shape.
+        """
+        payload: dict[str, Any] = {}
+        namespaces = self.graph_seed_namespaces
+        if namespaces is not None:
+            payload["graph_seed_namespaces"] = namespaces
+        if self._graph_seed_namespaces_state is not None:
+            payload["graph_seed_namespaces_state"] = self._graph_seed_namespaces_state
+        return payload
 
     def build(  # noqa: PLR0912, PLR0915
         self,
@@ -3003,6 +3061,7 @@ class PackBuilder:
                 "project": self._project,
                 "section_count": len(pack.sections),
                 "graph_axis_state": graph_axis_state,
+                **self._seed_namespaces_payload(),
                 "total_items": pack.total_items,
                 # All sections share one build, so one timing: see
                 # ``_emit_telemetry``'s ``duration_ms`` note for what it
@@ -3370,6 +3429,7 @@ class PackBuilder:
                 "injected_items": self._injected_item_rows(pack.items),
                 "seed_entity_ids": list(seed_entity_ids or []),
                 "graph_axis_state": graph_axis_state,
+                **self._seed_namespaces_payload(),
                 "strategies_used": report.strategies_used,
                 "candidates_found": report.candidates_found,
                 "duration_ms": report.duration_ms,
