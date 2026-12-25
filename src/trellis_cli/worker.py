@@ -2789,9 +2789,14 @@ def backfill_project_records_cmd(
     the record the capture sweep would write, computed by the sweep's own
     function and marked ``backfilled``. A capture whose transcript is not
     found is left with no record. The write is metadata-only: id, content,
-    hash and ``updated_at`` are unchanged, and nothing served changes. Run
-    ``--apply`` while no capture sweep is running. Exits non-zero when any
-    capture errored, whatever ``--format``.
+    hash and ``updated_at`` are unchanged, only ``domain_resolution`` changes
+    on the document and vector rows, and nothing served changes. There is no
+    compare-and-swap: a write to the same row between the re-read and the
+    write is lost, and the API and MCP processes write capture rows at any
+    time. Run ``--apply`` in a quiet period, never alongside a bulk writer
+    (capture sweep, apply-noise-tags, retention prune, resync-vector-metadata,
+    classify refresh). Exits non-zero when any capture errored, whatever
+    ``--format``.
     """
     from trellis_workers.session_capture.backfill import (  # noqa: PLC0415
         backfill_project_records,

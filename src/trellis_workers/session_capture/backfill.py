@@ -114,7 +114,10 @@ logger = structlog.get_logger(__name__)
 #: The key that tells a record computed later from one computed at capture.
 BACKFILLED_KEY = "backfilled"
 
-#: Outcomes. Each capture parent row scanned lands in exactly one.
+#: Outcomes, a closed set. Each capture parent row scanned lands in exactly one,
+#: and only ``written`` changes a row (``would_write`` is its dry-run twin).
+#: ``error`` alone sets a non-zero exit code; a row redacted or deleted before
+#: the write is ``redacted`` / ``vanished``, not ``error``.
 WOULD_WRITE = "would_write"
 WRITTEN = "written"
 ALREADY_RECORDED = "already_recorded"

@@ -1134,18 +1134,25 @@ from the transcripts that are still on disk.
 
    Read `outcomes`: `would_write` is what `--apply` will write; `transcript_missing`
    is captures whose transcript is gone (they stay unrecorded; nothing is guessed);
-   `ambiguous` is a session id two transcripts disagree on. Expect many records with
-   `project_from: cwd_absent` where launch directories have since been removed.
-3. **Apply, while no capture sweep runs.** The write is a read-then-write over the
-   row's metadata, so a sweep writing to the same row at that instant could lose its
-   write:
+   `ambiguous` is a session id two transcripts disagree on; `ephemeral` is a capture
+   whose session ran in a temp directory (the sweep would not have captured it, and
+   it gets no record). Expect many records with `project_from: cwd_absent` where
+   launch directories have since been removed; such a record is unverified (a removed
+   worktree resolves to its own directory name).
+3. **Apply in a quiet period.** There is no compare-and-swap: a write to the same row
+   between the backfill's re-read and its write (a few milliseconds per row) is lost.
+   The API and MCP processes write capture rows at any time (supersession stamps,
+   noise tags, labels, retention, redaction, corrections), so pick a quiet period and
+   never run it alongside a bulk writer: a capture sweep, `analyze apply-noise-tags`,
+   a retention prune, `admin resync-vector-metadata` or a classify refresh.
 
    ```bash
    trellis worker backfill-project-records --apply --format json
    ```
 
    Add `--limit N` to go in steps, and `--stale-versions` to also rewrite records made
-   under an older rule version.
+   under an older rule version (a capture-time record is never replaced by a
+   `cwd_absent` one: `stale_kept`).
 4. **Confirm.** A second `--apply` reports `written: 0`, and `trellis analyze domains`
    shows the `unrecorded` bucket shrunk by `written`.
 
