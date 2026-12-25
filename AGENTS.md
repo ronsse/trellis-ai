@@ -153,7 +153,7 @@ The **EventLog is the single authoritative path** for the feedback loop. `trelli
 | MCP `record_feedback` (#287), REST `POST /packs/{pack_id}/feedback`, `TrellisClient.record_feedback` (which posts to that route) | `PackFeedback.from_agent_signal` → `recording.record_feedback` | **yes** | Full `PackFeedback.to_event_payload()` — `feedback_id`, `rating`, `success`, `helpful_item_ids` / `unhelpful_item_ids` / `followed_advisory_ids`, `intent_family` |
 | CLI `trellis curate feedback --pack-id`, REST `POST /feedback` | `Command(FEEDBACK_RECORD)` → `MutationExecutor` → `FeedbackRecordHandler` | **no** | `{target_id, rating, comment, success}` plus `pack_id` when the caller named one — no `feedback_id`, no item attribution |
 
-- Both families derive `success` from `rating` with `SUCCESS_RATING_THRESHOLD`, so they cannot disagree about a rating.
+- `success` may contradict `rating`: `from_agent_signal` keeps a sent one and fails a derived 0.5, which governed passes.
 - `attribution_rate` keeps its original denominator (DoD-3 reads it), less feedback naming a held-out pack; `ServeAttributionReport` reports the pack-targeted rates beside it.
 - Promotion reads per-item fields from `PACK_ASSEMBLED.injected_items[]`; sectioned packs emit rows too (#958, `section` + section-local `rank`), so a flat-only reader skips them with `is_sectioned_payload`, never by missing rows.
 

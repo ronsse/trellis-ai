@@ -495,11 +495,18 @@ def _parse_completion_tokens(flag: str, raw: str) -> int | None:
     try:
         value = int(raw)
     except ValueError:
-        value = 0
-    if value <= 0 or value > MAX_COMPLETION_TOKENS:
-        logger.warning("completion_tokens_invalid", flag=flag, value=raw)
-        return None
-    return value
+        reason = "not_an_integer"
+    else:
+        if value <= 0:
+            reason = "not_positive"
+        elif value > MAX_COMPLETION_TOKENS:
+            reason = "above_maximum"
+        else:
+            return value
+    # The variable and why, never the value: the ConfigError, the event
+    # payload and the settings reason refuse to echo it too.
+    logger.warning("completion_tokens_invalid", flag=flag, reason=reason)
+    return None
 
 
 def _completion_tokens(env: Mapping[str, str], flag: str, default: int) -> int | None:
