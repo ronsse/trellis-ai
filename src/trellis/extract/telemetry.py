@@ -77,6 +77,11 @@ logger = structlog.get_logger(__name__)
 #: rare collector-level escapes for free; analyzers that care about
 #: pipeline-only failures can filter on
 #: ``payload.failure_kind != "batch_collector_error"``.
+#:
+#: ``entities_not_written`` is emitted after extraction succeeded, by
+#: :func:`trellis.extract.memory_ingest_hook.run_memory_extraction`, when
+#: drafts that survived the draft policy reached the governed write and no
+#: command in it succeeded (#1424).
 ExtractionFailureKind = Literal[
     "parse_error",
     "validation_error",
@@ -86,6 +91,7 @@ ExtractionFailureKind = Literal[
     "model_error",
     "model_identity_missing",
     "judged_op_correlation_failed",
+    "entities_not_written",
     "budget_exhausted",
     "batch_collector_error",
 ]
@@ -355,6 +361,11 @@ def emit_extraction_failure(
             source="extraction_failure_helper",
             payload=payload,
         )
+        # Inside the wrap (#1424): an event log whose ``emit`` answers
+        # something without an ``event_id`` would otherwise raise out of an
+        # extractor that has already built the entities it goes on to write.
+        if emit_full:
+            _SAMPLER.set_last_event_id(cluster_key, event.event_id)
     # GRACEFUL-DEGRADATION: a broken event log must not break the
     # extractor's emit-then-raise contract. The caller will still raise;
     # the log already captured the failure at WARN.
@@ -364,10 +375,6 @@ def emit_extraction_failure(
             extractor_id=extractor_id,
             failure_kind=failure_kind,
         )
-        return
-
-    if emit_full:
-        _SAMPLER.set_last_event_id(cluster_key, event.event_id)
 
 
 #: How a malformed response was rescued. ``brace_regex`` is the enrichment

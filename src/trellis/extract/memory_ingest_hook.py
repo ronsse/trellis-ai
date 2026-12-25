@@ -144,9 +144,19 @@ def run_memory_extraction(
 
     Best-effort — returns ``(0, 0)`` on any failure or when *extractor*
     is ``None``. Returns ``(entities_created, edges_created)``.
+
+    When drafts survive the draft policy and reach the governed write but no
+    command in it succeeds, or the write raises, the pass writes one
+    ``extraction.failed`` row of kind ``entities_not_written`` naming
+    ``doc_id`` (#1424): the memory is stored with nothing extracted from it,
+    and no other row says so. A pass with no drafts, or whose every draft the
+    policy dropped, writes nothing to the graph by design and emits nothing;
+    an extractor that raised has already written its own row.
     """
     if extractor is None:
         return (0, 0)
+    # The post-policy result once it has drafts to write, else ``None``.
+    drafted: Any = None
     try:
         import asyncio  # noqa: PLC0415
 
@@ -174,17 +184,26 @@ def run_memory_extraction(
         )
         if not result.entities and not result.edges:
             return (0, 0)
+        drafted = result
 
         batch = result_to_batch(result, requested_by=requested_by)
         results = build_curate_executor(
             registry,
             clearance="restricted",  # trusted: graph drafts, no document
         ).execute_batch(batch)
-    except Exception:
+    except Exception as exc:
         # GRACEFUL-DEGRADATION: ingest's success contract is "the document
         # is stored + MEMORY_STORED emitted". Extraction is a bonus pass;
         # its failure must never roll back a successful document write.
         logger.exception("memory_extraction_failed", doc_id=doc_id)
+        if drafted is not None:
+            _emit_entities_not_written(
+                registry,
+                doc_id=doc_id,
+                drafted=drafted,
+                outcome="it raised",
+                error_class=type(exc).__name__,
+            )
         return (0, 0)
     try:
         _emit_judged_extractions(
@@ -198,7 +217,79 @@ def run_memory_extraction(
         # GRACEFUL-DEGRADATION: graph writes already committed. Correlation
         # telemetry cannot alter the extraction result reported to the caller.
         logger.exception("judged_op_emission_failed", doc_id=doc_id)
+    _emit_if_nothing_written(registry, doc_id=doc_id, drafted=drafted, results=results)
     return _count_created(results)
+
+
+def _emit_if_nothing_written(
+    registry: StoreRegistry,
+    *,
+    doc_id: str,
+    drafted: Any,
+    results: list[Any],
+) -> None:
+    """Write ``entities_not_written`` when no command of the batch succeeded.
+
+    A FAILED or REJECTED result is what the executor makes of a store error
+    or a refusal, so the batch returns normally with nothing written. Counts
+    only: the row carries no draft name and no memory text.
+    """
+    from collections import Counter  # noqa: PLC0415
+
+    from trellis.mutate.commands import CommandStatus  # noqa: PLC0415
+
+    if drafted is None or any(r.status is CommandStatus.SUCCESS for r in results):
+        return
+    statuses = Counter(str(r.status) for r in results)
+    by_status = ", ".join(f"{name} {n}" for name, n in sorted(statuses.items()))
+    _emit_entities_not_written(
+        registry,
+        doc_id=doc_id,
+        drafted=drafted,
+        outcome=f"0 of {len(results)} command(s) succeeded ({by_status})",
+        error_class="EntitiesNotWritten",
+    )
+
+
+def _emit_entities_not_written(
+    registry: StoreRegistry,
+    *,
+    doc_id: str,
+    drafted: Any,
+    outcome: str,
+    error_class: str,
+) -> None:
+    """Emit the ``entities_not_written`` row; advisory, wrapped whole."""
+    try:
+        from trellis.extract.telemetry import (  # noqa: PLC0415
+            emit_extraction_failure,
+        )
+
+        entities, edges = len(drafted.entities), len(drafted.edges)
+        logger.error(
+            "memory_extraction_entities_not_written",
+            doc_id=doc_id,
+            entity_drafts=entities,
+            edge_drafts=edges,
+            error_class=error_class,
+        )
+        emit_extraction_failure(
+            event_log=registry.operational.event_log,
+            extractor_id=drafted.extractor_used,
+            extractor_tier=drafted.tier,
+            failure_kind="entities_not_written",
+            source_hint="save_memory",
+            document_id=doc_id,
+            error_class=error_class,
+            error_excerpt=(
+                f"{entities} entity and {edges} edge draft(s) reached the "
+                f"write; {outcome}"
+            ),
+        )
+    except Exception:
+        # GRACEFUL-DEGRADATION: telemetry about a lost write must not fail
+        # the save it describes.
+        logger.exception("entities_not_written_emit_failed", doc_id=doc_id)
 
 
 def _emit_judged_extractions(

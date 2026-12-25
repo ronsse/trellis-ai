@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from trellis.ops.memory_extraction_health import (
     emit_memory_extraction_state,
     summarize_memory_extraction,
@@ -157,26 +159,33 @@ class TestBackendHealth:
         assert report.status == "ok"
 
 
+#: Seeds a row with no ``failure_kind`` key at all.
+_MISSING_KIND: Any = object()
+
+
 def _failure(
     event_log: SQLiteEventLog,
-    kind: str,
+    kind: Any,
     *,
     hours_ago: float,
     document_id: str | None,
     source_hint: str | None = "save_memory",
 ) -> None:
+    payload: dict[str, Any] = {
+        "extractor_id": "LLMExtractor",
+        "extractor_tier": "llm",
+        "failure_kind": kind,
+        "source_hint": source_hint,
+        "document_id": document_id,
+    }
+    if kind is _MISSING_KIND:
+        del payload["failure_kind"]
     event_log.append(
         Event(
             event_type=EventType.EXTRACTION_FAILED,
             source="extraction_failure_helper",
             occurred_at=_now() - timedelta(hours=hours_ago),
-            payload={
-                "extractor_id": "LLMExtractor",
-                "extractor_tier": "llm",
-                "failure_kind": kind,
-                "source_hint": source_hint,
-                "document_id": document_id,
-            },
+            payload=payload,
         )
     )
 
@@ -299,6 +308,45 @@ class TestExtractionFailures:
         assert report.memory_extraction.lost_document_ids == ["doc-u"]
         assert report.status == "warn"
         assert any("kind_added_later 1" in r for r in report.reasons)
+
+    @pytest.mark.parametrize(
+        "kind",
+        [7, None, ["parse_error"], "", "   ", _MISSING_KIND],
+        ids=["int", "none", "list", "empty", "blank", "missing"],
+    )
+    def test_a_malformed_kind_counts_as_lost_under_one_bucket(
+        self, tmp_path: Path, kind: Any
+    ) -> None:
+        """A row whose kind cannot be read is a loss, never a skipped row."""
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, kind, hours_ago=1, document_id="doc-m")
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.failures_by_kind == {"(malformed)": 1}
+        assert report.memory_extraction.lost_extractions == 1
+        assert report.memory_extraction.lost_document_ids == ["doc-m"]
+        assert report.status == "warn"
+        assert any("((malformed) 1)" in r for r in report.reasons)
+
+    def test_entities_not_written_counts_as_lost_beside_an_exempt_kind(
+        self, tmp_path: Path
+    ) -> None:
+        """The exempt kinds stay exempt; the write's loss is its own row."""
+        log = SQLiteEventLog(tmp_path / "e.db")
+        _failure(log, "judged_op_correlation_failed", hours_ago=1, document_id="doc-w")
+        _failure(log, "entities_not_written", hours_ago=1, document_id="doc-w")
+
+        report = summarize_backend_health(log, days=7)
+
+        assert report.memory_extraction.failures_by_kind == {
+            "judged_op_correlation_failed": 1,
+            "entities_not_written": 1,
+        }
+        assert report.memory_extraction.lost_extractions == 1
+        assert report.memory_extraction.lost_document_ids == ["doc-w"]
+        assert report.status == "warn"
+        assert any("(entities_not_written 1)" in r for r in report.reasons)
 
     def test_lost_ids_are_newest_first_and_capped_at_twenty(
         self, tmp_path: Path

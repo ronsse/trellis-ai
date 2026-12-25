@@ -217,6 +217,11 @@ _FAILURE_KIND_ACTIONS: dict[str, str] = {
         "Confirm whether to raise the budget or tighten the input set fed "
         "into the LLM-backed extractor."
     ),
+    "entities_not_written": (
+        "Extraction produced drafts but the governed graph write landed none "
+        "of them. Read the matching `mutation.rejected` events and the store "
+        "logs for the batch: the extractor worked and the write path did not."
+    ),
 }
 
 

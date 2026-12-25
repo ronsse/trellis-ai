@@ -43,8 +43,10 @@ second half of the report reads the ``EXTRACTION_FAILED`` rows the extractor
 writes per failed call with ``source_hint="save_memory"`` (#1424), so a
 deployment whose every reply is truncated or malformed no longer reads as
 healthy. A row counts as a memory that lost its entities unless its kind is
-one of the few in :data:`WROTE_ENTITIES_KINDS`, telemetry from a pass that
-still wrote them; the rows carry the ``document_id`` that lost its entities. There
+one of the few in :data:`NOT_A_LOSS_ALONE_KINDS`, which do not by themselves
+mean a loss (a loss on such a pass is reported by its own
+``entities_not_written`` row); a row whose kind cannot be read counts as lost
+under ``(malformed)``. The rows carry the ``document_id`` that lost its entities. There
 is no per-call success event on this path, so the count has no denominator:
 it says how many memories lost their entities, not what share of the window
 that is.
@@ -73,7 +75,8 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 __all__ = [
-    "WROTE_ENTITIES_KINDS",
+    "MALFORMED_KIND",
+    "NOT_A_LOSS_ALONE_KINDS",
     "REASON_BUILD_FAILED",
     "REASON_NO_LLM_CLIENT",
     "STATE_AVAILABLE",
@@ -103,17 +106,26 @@ UNAVAILABLE_REASONS: Final = frozenset({REASON_NO_LLM_CLIENT, REASON_BUILD_FAILE
 #: ``EXTRACTION_FAILED`` rows (MCP ``save_memory`` and the ingest hook).
 SAVE_MEMORY_SOURCE_HINT: Final = "save_memory"
 
-#: Failure kinds on this path that are telemetry about a pass which still
-#: wrote its entities: a missing model identity, a judged-op correlation miss.
-#: They are counted by kind and never as lost. Every other kind counts as a
-#: memory that lost its entities, including a kind added after this reader
-#: (a new raising kind such as a token-cap truncation): the set is a short
-#: list of exemptions rather than an allowlist of losses, so a reader that
-#: has not heard of a kind fails toward "lost" and warns, never toward a
-#: healthy report over memories stored with nothing extracted.
-WROTE_ENTITIES_KINDS: Final = frozenset(
+#: Failure kinds on this path that do not by themselves mean a loss: a
+#: missing model identity, a judged-op correlation miss. Both are written on
+#: a pass whose drafts go on to the graph write, and that write may still
+#: succeed, so they are counted by kind and never as lost. When the write
+#: does not succeed, the same pass also writes an ``entities_not_written``
+#: row (:func:`trellis.extract.memory_ingest_hook.run_memory_extraction`),
+#: and that row is the loss. Every other kind counts as a memory that lost
+#: its entities, including a kind added after this reader (a new raising
+#: kind such as a token-cap truncation): the set is a short list of
+#: exemptions rather than an allowlist of losses, so a reader that has not
+#: heard of a kind fails toward "lost" and warns, never toward a healthy
+#: report over memories stored with nothing extracted.
+NOT_A_LOSS_ALONE_KINDS: Final = frozenset(
     {"model_identity_missing", "judged_op_correlation_failed"}
 )
+
+#: The bucket for a row whose ``failure_kind`` is missing, not a string, or
+#: blank. It counts as lost: a row the reader cannot classify is still a
+#: failure the save_memory path wrote.
+MALFORMED_KIND: Final = "(malformed)"
 
 #: Most document ids the report lists, newest first. The count is exact.
 _FAILED_DOCUMENT_IDS_SHOWN = 20
@@ -172,7 +184,7 @@ class MemoryExtractionHealthReport(TrellisModel):
     #: ``failure_kind`` (#1424). Every kind the path wrote, lost or not.
     failures_by_kind: dict[str, int] = Field(default_factory=dict)
     #: Calls that left a memory with no extracted entity: the rows whose kind
-    #: is not in :data:`WROTE_ENTITIES_KINDS`. A count of calls, not documents.
+    #: is not in :data:`NOT_A_LOSS_ALONE_KINDS`. A count of calls, not documents.
     lost_extractions: int = 0
     #: Distinct documents among those rows that named one.
     lost_documents: int = 0
@@ -241,11 +253,14 @@ def _summarize_failures(
         payload: dict[str, Any] = event.payload or {}
         if payload.get("source_hint") != SAVE_MEMORY_SOURCE_HINT:
             continue
-        kind = payload.get("failure_kind")
-        if not isinstance(kind, str):
-            continue
+        raw_kind = payload.get("failure_kind")
+        kind = (
+            raw_kind
+            if isinstance(raw_kind, str) and raw_kind.strip()
+            else MALFORMED_KIND
+        )
         by_kind[kind] = by_kind.get(kind, 0) + 1
-        if kind in WROTE_ENTITIES_KINDS:
+        if kind in NOT_A_LOSS_ALONE_KINDS:
             continue
         lost += 1
         doc_id = payload.get("document_id")
@@ -274,7 +289,7 @@ def memory_extraction_failure_reasons(
     kinds = ", ".join(
         f"{kind} {count}"
         for kind, count in sorted(report.failures_by_kind.items())
-        if kind not in WROTE_ENTITIES_KINDS
+        if kind not in NOT_A_LOSS_ALONE_KINDS
     )
     reason = (
         f"memory extraction: {report.lost_extractions} memory extraction "

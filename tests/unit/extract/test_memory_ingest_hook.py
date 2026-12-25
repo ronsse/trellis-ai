@@ -546,3 +546,235 @@ class TestExtractionFailureIsRecorded:
             "Replaced the filter in the attic unit.",
             requested_by="test",
         ) == (0, 0)
+
+
+class _MintingLLM:
+    """LLM double whose valid reply mints one fresh entity."""
+
+    def __init__(self, model: str = "fake-model") -> None:
+        self._model = model
+
+    async def generate(self, **kwargs: Any) -> LLMResponse:
+        return LLMResponse(
+            content=(
+                '{"entities": [{"entity_id": null, "entity_type": "concept", '
+                '"name": "Quillon Gasket", "confidence": 0.9}], "edges": []}'
+            ),
+            model=self._model,
+            usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+
+
+def _break_graph_writes(registry: StoreRegistry, monkeypatch) -> None:
+    """Every node write the entity handler can reach raises a store error."""
+    from trellis.errors import StoreError
+
+    graph = registry.knowledge.graph_store
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        msg = "graph unavailable"
+        raise StoreError(msg)
+
+    for name in ("upsert_node", "upsert_nodes_bulk", "create_node_if_absent"):
+        monkeypatch.setattr(graph, name, _boom)
+
+
+def _failures(registry: StoreRegistry) -> list[Any]:
+    return registry.operational.event_log.get_events(
+        event_type=EventType.EXTRACTION_FAILED
+    )
+
+
+class TestNothingWrittenIsRecorded:
+    """#1424: drafts that reached the write but left nothing are a loss.
+
+    The executor turns a store error into a per-command FAILED result, so the
+    pass returns ``(0, 0)`` without raising. The only other row such a pass
+    can leave is ``judged_op_correlation_failed`` or ``model_identity_missing``,
+    which do not by themselves mean a loss, so ``entities_not_written`` is
+    what names it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _unsampled(self, monkeypatch):
+        from trellis.extract.telemetry import reset_extraction_failure_state
+
+        monkeypatch.setenv("EXTRACTION_FAILURE_NO_SAMPLE", "1")
+        reset_extraction_failure_state()
+        yield
+        reset_extraction_failure_state()
+
+    def test_drafts_whose_every_write_failed_emit_one_row(
+        self, registry, monkeypatch
+    ) -> None:
+        _break_graph_writes(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        assert run_memory_extraction(
+            registry,
+            extractor,
+            "doc-nw",
+            "Swapped the Quillon Gasket for a Brisket Valve.",
+            requested_by="test",
+        ) == (0, 0)
+
+        (event,) = _failures(registry)
+        payload = event.payload
+        assert payload["failure_kind"] == "entities_not_written"
+        assert payload["source_hint"] == "save_memory"
+        assert payload["document_id"] == "doc-nw"
+        assert payload["error_class"] == "EntitiesNotWritten"
+        assert payload["error_excerpt"] == (
+            "2 entity and 0 edge draft(s) reached the write; "
+            "0 of 2 command(s) succeeded (failed 2)"
+        )
+        # Counts only: nothing from the memory's text.
+        assert "Quillon" not in repr(payload)
+        assert "Brisket" not in repr(payload)
+
+    def test_a_write_that_raises_emits_the_row_with_its_class(
+        self, registry, monkeypatch
+    ) -> None:
+        from trellis import mutate
+
+        class _RaisingExecutor:
+            def execute_batch(self, batch: Any) -> Any:
+                msg = "policy file unreadable"
+                raise RuntimeError(msg)
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _RaisingExecutor()
+        )
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-raise", "text", requested_by="test"
+        ) == (0, 0)
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_not_written"
+        assert event.payload["document_id"] == "doc-raise"
+        assert event.payload["error_class"] == "RuntimeError"
+        assert event.payload["error_excerpt"] == (
+            "1 entity and 0 edge draft(s) reached the write; it raised"
+        )
+
+    def test_a_successful_write_emits_nothing(self, registry) -> None:
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-ok", "text", requested_by="test"
+        ) == (1, 0)
+        assert _failures(registry) == []
+
+    def test_no_drafts_emit_nothing(self, registry, monkeypatch) -> None:
+        _break_graph_writes(registry, monkeypatch)
+        extractor = _FakeExtractor(_result_with([]))
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-empty", "text", requested_by="test"
+        ) == (0, 0)
+        assert _failures(registry) == []
+
+    def test_drafts_all_dropped_by_the_draft_policy_emit_nothing(
+        self, registry, monkeypatch
+    ) -> None:
+        _break_graph_writes(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Person", name="You"),
+                    EntityDraft(entity_type="Person", name="Wendel"),
+                ]
+            )
+        )
+
+        assert run_memory_extraction(
+            registry,
+            extractor,
+            "doc-speakers",
+            "**You:** hi",
+            requested_by="test",
+            participant_names=["Wendel"],
+        ) == (0, 0)
+        assert _failures(registry) == []
+
+    def test_an_extractor_that_raised_leaves_only_its_own_row(
+        self, registry, monkeypatch
+    ) -> None:
+        """No drafts reached the write, so the parse failure is the only row."""
+        monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+        llm = _TruncatingLLM()
+        monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
+        extractor = build_memory_extractor(registry, opt_in=True)
+
+        run_memory_extraction(
+            registry, extractor, "doc-trunc", "a short note", requested_by="test"
+        )
+
+        assert [e.payload["failure_kind"] for e in _failures(registry)] == [
+            "parse_error"
+        ]
+
+    @pytest.mark.parametrize(
+        ("model", "exempt_kind"),
+        [
+            ("fake-model", "judged_op_correlation_failed"),
+            ("", "model_identity_missing"),
+        ],
+    )
+    def test_an_exempt_kind_on_a_failed_write_is_reported_lost(
+        self, registry, monkeypatch, model: str, exempt_kind: str
+    ) -> None:
+        """End to end through the real extractor and the health report."""
+        from trellis.ops.write_health import summarize_backend_health
+
+        monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+        llm = _MintingLLM(model=model)
+        monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
+        extractor = build_memory_extractor(registry, opt_in=True)
+        _break_graph_writes(registry, monkeypatch)
+
+        assert run_memory_extraction(
+            registry,
+            extractor,
+            "doc-exempt",
+            "The Quillon Gasket arrived.",
+            requested_by="test",
+        ) == (0, 0)
+
+        kinds = sorted(e.payload["failure_kind"] for e in _failures(registry))
+        assert kinds == sorted([exempt_kind, "entities_not_written"])
+        report = summarize_backend_health(registry.operational.event_log, days=7)
+        assert report.memory_extraction.lost_extractions == 1
+        assert report.memory_extraction.lost_document_ids == ["doc-exempt"]
+        assert report.status == "warn"
+
+    def test_an_exempt_kind_on_a_good_write_stays_not_lost(
+        self, registry, monkeypatch
+    ) -> None:
+        from trellis.ops.memory_extraction_health import summarize_memory_extraction
+
+        monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+        llm = _MintingLLM(model="")
+        monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
+        extractor = build_memory_extractor(registry, opt_in=True)
+
+        assert run_memory_extraction(
+            registry, extractor, "doc-fine", "The Quillon Gasket.", requested_by="test"
+        ) == (1, 0)
+
+        report = summarize_memory_extraction(registry.operational.event_log, days=7)
+        assert report.failures_by_kind == {"model_identity_missing": 1}
+        assert report.lost_extractions == 0
