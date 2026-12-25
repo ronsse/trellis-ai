@@ -210,6 +210,21 @@ class TestDomainResolutionCounts:
             "by_version": {"1": 2, "unrecorded": 1, "unversioned": 1},
         }
 
+    def test_a_boolean_version_is_unversioned(self, stores) -> None:
+        """``True`` is an ``int`` to Python, but it is not a rule version."""
+        trace_store, document_store, event_log = stores
+        record = {"raw": "widget-app", "resolved": "widget-app", "how": "exact"}
+        _capture(document_store, "a", {**record, "v": True})
+        _capture(document_store, "b", {**record, "v": False})
+        _capture(document_store, "c", {**record, "v": 2})
+
+        payload = analyze_domains(trace_store, document_store, event_log).to_payload()
+
+        assert payload["capture_domain_resolution"]["by_version"] == {
+            "2": 1,
+            "unversioned": 2,
+        }
+
     def test_packs_by_how_split_no_domain_from_unrecorded(self, stores) -> None:
         trace_store, document_store, event_log = stores
         record = {"raw": "Widget", "resolved": "widget", "how": "normalised"}

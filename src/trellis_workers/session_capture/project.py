@@ -41,7 +41,8 @@ branch, not its project. A path under ``<repo>/.claude/worktrees/`` and a
 directory whose ``.git`` file points into ``<repo>/.git/worktrees/`` both
 read as ``<repo>``'s name (:data:`PROJECT_FROM_WORKTREE`); a relative
 ``gitdir:`` is resolved against the worktree. The ``.git`` file is read only
-when it is a regular file, so a FIFO or device there cannot block the sweep.
+when it is a regular file or a symlink to one, so a FIFO or device there
+cannot block the sweep.
 A launch directory
 that no longer exists cannot be checked and is marked
 :data:`PROJECT_FROM_CWD_ABSENT`, so a report can discount it.
@@ -67,7 +68,8 @@ if TYPE_CHECKING:
 #: Bump it whenever a ``NONE_*``, worktree or launch-directory rule changes:
 #: the first record wins on a re-put, so a report must be able to tell "the
 #: session had no project" from "an older rule could not tell".
-RULE_VERSION = 1
+#: 2: a ``.git`` that is a symlink to a regular gitdir file is followed.
+RULE_VERSION = 2
 
 #: ``project_from`` when the launch directory itself names the project.
 PROJECT_FROM_CWD = "cwd"
@@ -187,23 +189,34 @@ def _no_project_reason(directory: PurePosixPath) -> str | None:
     return None
 
 
+def _read_git_file(git_file: Path) -> str | None:
+    """The start of a ``.git`` file, or ``None`` when it is not a readable file.
+
+    Only a regular file is read, a symlink to one included. A FIFO or device
+    would block a plain ``open`` where no wrapper can catch it, so the open is
+    non-blocking and the descriptor itself is checked again, closing the gap
+    between the ``stat`` and the ``open``.
+    """
+    try:
+        if not stat.S_ISREG(git_file.stat().st_mode):
+            return None  # a plain repository's directory, or anything odd
+        fd = os.open(git_file, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None  # replaced by something else since the stat
+            return handle.read(_GIT_FILE_MAX_BYTES)
+    except (OSError, UnicodeDecodeError):
+        return None  # no repository, or unreadable
+
+
 def _worktree_repository(directory: PurePosixPath) -> PurePosixPath | None:
     """The repository a worktree belongs to, from its path or its ``.git`` file."""
     parts = directory.parts
     for index in range(1, len(parts) - 1):
         if parts[index] == ".claude" and parts[index + 1] == "worktrees":
             return PurePosixPath(*parts[:index])
-    git_file = Path(directory, ".git")
-    try:
-        # Only a regular file is opened: lstat follows no link, and a FIFO or
-        # device would block ``open`` where no wrapper can catch it.
-        if not stat.S_ISREG(os.lstat(git_file).st_mode):
-            return None  # a plain repository's directory, or anything odd
-        with git_file.open(encoding="utf-8") as handle:
-            text = handle.read(_GIT_FILE_MAX_BYTES)
-    except (OSError, UnicodeDecodeError):
-        return None  # no repository, or unreadable
-    if not text.startswith("gitdir:"):
+    text = _read_git_file(Path(directory, ".git"))
+    if text is None or not text.startswith("gitdir:"):
         return None
     target = text.removeprefix("gitdir:").strip()
     # git 2.48+ may write a relative gitdir, relative to the worktree.

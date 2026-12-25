@@ -764,6 +764,8 @@ _SPECS: tuple[SettingSpec, ...] = (
         type="str",
         default="domain,team,artifact,agent,tool",
         description=(
+            "This has no effect while graph_seeding is off: the list is "
+            "then not read at all. "
             "Comma-separated id namespaces the graph retrieval axis may "
             "seed from when it reads entity names out of a pack's intent. "
             "Allowed names: domain, team, artifact, agent, tool; the "

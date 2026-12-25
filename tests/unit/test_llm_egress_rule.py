@@ -115,6 +115,9 @@ _SERVER_EXTRACTION = Entry(
     "trellis/mcp/tools/memory.py", "_emit_memory_stored_and_enrich"
 )
 _SYNC_EXTRACTION = Entry("trellis/ingest_corpus/sync.py", "_apply_record")
+# ``trellis admin reextract-memories`` asks the predicate itself, right above
+# its one ``run_memory_extraction`` call, as the save paths do.
+_REEXTRACT = Entry("trellis/extract/memory_reextract.py", "_reextract_one")
 _ENRICH_BATCH = Entry("trellis_cli/worker.py", "_run_batch_enrichment")
 _SHADOW_ITEM = Entry("trellis/classify/shadow.py", "shadow_classify_item")
 _SERVER_RECONCILE = Entry(
@@ -199,6 +202,7 @@ _GATED: dict[tuple[str, str], tuple[Entry, ...]] = {
     ("trellis/extract/llm.py", "extract"): (
         _SERVER_EXTRACTION,
         _SYNC_EXTRACTION,
+        _REEXTRACT,
         _EVAL_EXTRACTION,
     ),
     ("trellis_workers/enrichment/service.py", "enrich"): (
@@ -284,22 +288,22 @@ _CONSTRUCT_ONLY: dict[tuple[str, str], str] = {
 #: guards (9 in the tree; the floor sits below the count, as it did before the
 #: tag eval).
 _SENDER_FLOOR = 7
-#: Hand-read: two extraction sites, enrich batch, shadow item, three reconcile
+#: Hand-read: three extraction sites, enrich batch, shadow item, three reconcile
 #: (the write path, the capture pass, the re-judge sweep), the miner's plan, the
 #: capture distillation, the offline judge eval, the pack judge, the local
 #: precedent distil and merge, the offline tag eval, the offline extraction eval,
 #: the offline reconcile eval, the offline pack-judge eval, the offline precedent
-#: eval (18 in the roster).
+#: eval (19 in the roster).
 _ENTRY_FLOOR = 12
 #: Hand-read: judge_reconcile x4 (the offline reconcile eval is the fourth),
-#: run_memory_extraction x2,
+#: run_memory_extraction x3 (the admin re-extract is the third),
 #: EnrichmentService x3 (the CLI builder, batch enrichment, the tag eval's
 #: ``RecordingEnrichmentService`` subclass), build_llm_facet_classifier x1,
 #: LLMExtractor x1, LLMFacetClassifier x2 (the CLI builder, the offline tag
 #: eval), distill_session x2 (the sweep, the offline judge eval),
 #: ``_ask_llm`` x1 (in ``PrecedentMiner.mine``), ``_ask_judge`` x2 (in
 #: ``judge_window`` and the offline pack-judge eval), ``_ask_local`` x2 (distil
-#: and merge): 20 in the tree.
+#: and merge): 21 in the tree.
 _SINK_CALL_FLOOR = 15
 #: Hand-read: ``trellis worker mine-precedents`` builds the only ``PrecedentMiner``.
 _MINER_CONSTRUCTION_FLOOR = 1

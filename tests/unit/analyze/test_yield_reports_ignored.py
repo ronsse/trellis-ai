@@ -64,8 +64,11 @@ NEW_UNANSWERED_KEYS = frozenset(
         "feedback_with_ignored_field",
     }
 )
+#: Value-report keys added after the goldens were captured, by later changes
+#: that are not about the ignored verdict; stripped beside it.
+LATER_VALUE_KEYS = frozenset({"graph_seed_namespaces_fallback_packs"})
 _NEW_BY_REPORT = {
-    "value": NEW_VALUE_KEYS,
+    "value": NEW_VALUE_KEYS | LATER_VALUE_KEYS,
     "memory_yield": NEW_YIELD_KEYS,
     "unanswered_intent": NEW_UNANSWERED_KEYS,
     "unanswered_domain": NEW_UNANSWERED_KEYS,
@@ -202,6 +205,60 @@ def test_value_legacy_rows_read_as_zero_ignored_and_are_kept(
     assert report.useful_token_fraction_judged_with_ignored == 1.0
 
 
+def _graph_cell_packs(registry: StoreRegistry) -> None:
+    """Five attributed packs; rank 2 of each is an unstamped graph serving.
+
+    Two of the five graph servings are named ignored, so the graph cell is
+    not thin (five attributed packs) and its ``ignored_per_serving`` is 0.4.
+    """
+    for index in range(5):
+        pack = f"g{index}"
+        items = [f"{pack}_a", f"{pack}_b", f"{pack}_c"]
+        seed_set._pack(registry, pack, items, intent="i")
+        ignored = (f"{pack}_c",) if index < 2 else ()
+        seed_set._feedback(
+            registry, pack, rating=1.0, helpful=(f"{pack}_a",), ignored=ignored
+        )
+
+
+def test_value_non_thin_graph_cell_reports_ignored_per_serving(
+    registry: StoreRegistry,
+) -> None:
+    from trellis.retrieve.pack_value import GRAPH_SELECTION_UNSTAMPED
+
+    _graph_cell_packs(registry)
+    report = _value_report(registry)
+    cell = next(
+        c for c in report.by_graph_selection if c.key == GRAPH_SELECTION_UNSTAMPED
+    )
+    assert not cell.suppressed
+    assert (cell.attributed_packs, cell.servings) == (5, 5)
+    assert (cell.unjudged_servings, cell.ignored_servings) == (5, 2)
+    assert cell.ignored_per_serving == pytest.approx(0.4)
+
+
+def test_text_graph_table_prints_the_ignored_count(
+    registry: StoreRegistry, cli_runner: IsolatedCliRunner
+) -> None:
+    from trellis.retrieve.pack_value import GRAPH_SELECTION_UNSTAMPED
+
+    _graph_cell_packs(registry)
+    # Wide enough that no header or bucket name wraps or is ellipsised.
+    result = cli_runner.invoke(
+        app, ["analyze", "value", "--no-meta-trace"], env={"COLUMNS": "250"}
+    )
+    assert result.exit_code == 0, result.output
+    lines = plain(result.output).splitlines()
+    header = next(line for line in lines if "of which ignored" in line)
+    columns = [c.strip() for c in header.split("\u2503")]
+    row = next(line for line in lines if GRAPH_SELECTION_UNSTAMPED in line)
+    cells = [c.strip() for c in row.split("\u2502")]
+    assert len(cells) == len(columns), (header, row)
+    named = dict(zip(columns, cells, strict=True))
+    assert named["no verdict"] == "5"
+    assert named["of which ignored"] == "2"
+
+
 # ---------------------------------------------------------------------------
 # analyze memory-yield: each claim counts on its own, as helpful/unhelpful do
 # ---------------------------------------------------------------------------
@@ -316,6 +373,25 @@ def test_unanswered_ignored_is_unioned_across_rows(registry: StoreRegistry) -> N
     assert group.unanswered == 1
     assert group.unanswered_named_ignored == 1
     assert group.unanswered_named_unhelpful == 0
+
+
+def test_unanswered_counts_ignored_ids_from_a_verdictless_row(
+    registry: StoreRegistry,
+) -> None:
+    """A row with neither ``success`` nor ``rating`` still names ignored ids."""
+    from trellis.analyze.unanswered_intents import summarize_unanswered_intents
+
+    seed_set._pack(registry, "v", ["v_a"], intent="i")
+    seed_set._feedback(registry, "v", rating=0.1)
+    seed_set._feedback(registry, "v", ignored=("v_a",))  # no verdict
+    report = summarize_unanswered_intents(
+        registry.operational.event_log, days=30, min_unanswered=0
+    )
+    (group,) = report.groups
+    assert report.limits.feedback_without_verdict == 1
+    assert group.unanswered == 1
+    assert group.unanswered_named_ignored == 1
+    assert group.unanswered_not_named_ignored == 0
 
 
 # ---------------------------------------------------------------------------

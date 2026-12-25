@@ -2389,6 +2389,35 @@ class TestAnalyzeDomains:
         data = json.loads(result.stdout.strip())
         assert len(data["capture_domain_resolution"]["by_resolved"]) == 13
 
+    @pytest.mark.parametrize(("buckets", "hidden"), [(10, 0), (11, 1)])
+    def test_text_cap_boundary(
+        self, temp_stores: StoreRegistry, buckets: int, hidden: int
+    ) -> None:
+        store = temp_stores.knowledge.document_store
+        for i in range(buckets):
+            store.put(
+                f"capture:claude-code:b{i}",
+                f"memory {i}",
+                {
+                    "domain_resolution": {
+                        "raw": f"proj-{i:02d}",
+                        "resolved": f"proj-{i:02d}",
+                        "how": "new",
+                        "v": 1,
+                    }
+                },
+            )
+        text = plain(runner.invoke(app, ["analyze", "domains"]).stdout)
+        shown = [i for i in range(buckets) if f"proj-{i:02d} 1" in text]
+        assert shown == list(range(10))
+        if hidden:
+            assert f"and {hidden} more" in text
+        else:
+            assert " more (" not in text
+        result = runner.invoke(app, ["analyze", "domains", "--format", "json"])
+        data = json.loads(result.stdout.strip())
+        assert len(data["capture_domain_resolution"]["by_resolved"]) == buckets
+
 
 class TestAnalyzeHelp:
     def test_help(self) -> None:

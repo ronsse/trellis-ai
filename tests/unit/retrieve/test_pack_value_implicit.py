@@ -46,8 +46,14 @@ _SINCE = _T0 - timedelta(days=1)
 _GOLDEN = Path(__file__).parent / "pack_value_pre_implicit.json"
 #: Added to the report since the golden was captured; every other key is
 #: pinned byte for byte. ``by_graph_seed_namespace`` is the per-seed-namespace
-#: split added beside ``by_graph_selection``.
-_NEW_KEYS = ("implicit", "by_tier", "by_graph_seed_namespace")
+#: split added beside ``by_graph_selection``; ``graph_seed_namespaces_fallback_packs``
+#: counts packs built with the default seed namespaces.
+_NEW_KEYS = (
+    "implicit",
+    "by_tier",
+    "by_graph_seed_namespace",
+    "graph_seed_namespaces_fallback_packs",
+)
 #: Added later by the ignored-verdict count, at any depth; stripped so this pin
 #: keeps its pre-implicit golden. Its own differential lives in
 #: ``tests/unit/analyze/test_yield_reports_ignored.py``.

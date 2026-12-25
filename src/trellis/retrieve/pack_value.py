@@ -274,6 +274,13 @@ _DEFAULT_EVENT_LIMIT = DEFAULT_SCAN_LIMIT
 #: nothing about which way the axis chose.
 GRAPH_SELECTION_UNSTAMPED = "(graph, no stamp)"
 
+#: ``PACK_ASSEMBLED.graph_seed_namespaces_state`` on a pack built with the
+#: default namespace list because the configured one was unusable. Spelled
+#: here, not imported, because ``trellis.retrieve.builder_factory`` imports
+#: this module through ``feedback_prior``; a test pins it to
+#: ``builder_factory.GRAPH_SEED_NAMESPACES_INVALID``.
+GRAPH_SEED_NAMESPACES_FALLBACK_STATE = "invalid_fallback_default"
+
 #: ``by_graph_selection`` bucket for every serving that did not come from the
 #: graph axis. Its only job is to make the buckets sum to the total, so a
 #: reader can see the graph axis's share rather than assume it.
@@ -784,6 +791,13 @@ class PackValueReport(TrellisModel):
     #: attributed and so are in no token count above.
     pack_targeted_ignored_only: int = 0
 
+    #: Packs in the window whose ``PACK_ASSEMBLED`` carries
+    #: ``graph_seed_namespaces_state`` = ``invalid_fallback_default``: the
+    #: configured ``TRELLIS_GRAPH_SEED_NAMESPACES`` was unusable, so the pack
+    #: was built with the default list. Every pack in the window counts, held
+    #: out ones excepted, attributed or not. Report-only.
+    graph_seed_namespaces_fallback_packs: int = 0
+
 
 def _fraction(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
@@ -1017,6 +1031,12 @@ def summarize_pack_value(
         ),
         feedback_rows_with_ignored_field=ignored.rows_with_field,
         pack_targeted_ignored_only=ignored.targeted_only,
+        graph_seed_namespaces_fallback_packs=sum(
+            1
+            for payload in pack_payloads.values()
+            if payload.get("graph_seed_namespaces_state")
+            == GRAPH_SEED_NAMESPACES_FALLBACK_STATE
+        ),
         notes=_build_notes(
             attributed_packs=attributed_packs,
             sectioned=sectioned,

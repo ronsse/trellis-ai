@@ -20,7 +20,10 @@ The vocabulary a domain resolves against is the union of
 
 minus the approved alias keys, which are by definition not destinations. It
 is cached per registry for :data:`VOCABULARY_TTL_SECONDS`, so a burst of
-writes reads the stores once.
+writes reads the stores once. A failed read is remembered only for the
+shorter :data:`VOCABULARY_FAILURE_TTL_SECONDS`, because every trace, capture
+and pack written inside that window carries no resolution record, and traces
+and captures are immutable.
 
 Advisory throughout: the whole step is wrapped, registry reads included,
 because an escaped exception would fail a write the resolver has no stake
@@ -54,6 +57,11 @@ DOMAIN_RESOLUTION_KEY = "domain_resolution"
 
 #: How long one registry's vocabulary is reused before it is read again.
 VOCABULARY_TTL_SECONDS = 60.0
+
+#: How long a failed vocabulary read is remembered before it is retried.
+#: Shorter than :data:`VOCABULARY_TTL_SECONDS`: one transient failure costs
+#: the records written in this window, not a whole minute of them.
+VOCABULARY_FAILURE_TTL_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -111,8 +119,9 @@ def read_domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
 def domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
     """The vocabulary for ``registry``, read at most once per TTL.
 
-    A failed read is cached for the same TTL as a success: it is logged once,
-    with its traceback, and every call in the window raises
+    A failed read is cached for :data:`VOCABULARY_FAILURE_TTL_SECONDS`, not
+    the success TTL: it is logged once, with its traceback, and every call in
+    that shorter window raises
     :class:`VocabularyUnavailableError` without reading again.
     """
     now = time.monotonic()
@@ -128,7 +137,7 @@ def domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
     except Exception as exc:
         logger.warning("domain_resolution.vocabulary_read_failed", exc_info=True)
         with _cache_lock:
-            _cache[registry] = (now + VOCABULARY_TTL_SECONDS, None)
+            _cache[registry] = (now + VOCABULARY_FAILURE_TTL_SECONDS, None)
         msg = "domain vocabulary read failed"
         raise VocabularyUnavailableError(msg) from exc
     with _cache_lock:

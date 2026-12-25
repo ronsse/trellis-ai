@@ -164,7 +164,11 @@ def _tally_capture(tally: ResolutionTally, metadata: Mapping[str, Any]) -> None:
     tally.add(
         how,
         resolved if named else NO_DOMAIN_KEY,
-        str(version) if isinstance(version, int) else UNVERSIONED_KEY,
+        (
+            str(version)
+            if isinstance(version, int) and not isinstance(version, bool)
+            else UNVERSIONED_KEY
+        ),
     )
 
 
