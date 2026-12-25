@@ -10,6 +10,15 @@ three places a domain value surfaces:
 
 The output is the empirical substrate a human needs to decide domain slices.
 
+Two recording-only tallies ride beside the per-domain rows. Session captures
+are counted by their ``metadata["domain_resolution"]`` record (the project the
+session ran in, by ``how`` and by ``resolved``), and packs by the
+``domain_resolution`` on ``PACK_ASSEMBLED`` (by ``how``). A capture written
+before the record existed counts as ``unrecorded``, as does a pack that named
+a domain and carries no record; a pack that named none counts as
+``no_domain``. Nothing reads either record to serve; these counts are what a
+later decision on stamping ``domain`` onto captures would be priced from.
+
 **Out of scope (deliberately not built here):** automatic domain
 discovery / clustering and a domain *promotion* analyzer. Those follow the
 column-leaf pattern — contract first, implementation gated on production
@@ -27,7 +36,9 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from trellis.ingest_corpus.models import is_chunk_doc_id
 from trellis.learning.pack_observations import join_pack_feedback
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 
 if TYPE_CHECKING:
     from trellis.stores.base.document import DocumentStore
@@ -39,6 +50,15 @@ logger = structlog.get_logger(__name__)
 #: Sentinel key for items / traces / packs that carry no domain. Surfaced as a
 #: row so coverage gaps are visible rather than silently dropped.
 NO_DOMAIN_KEY = "(none)"
+
+#: Bucket for a capture, or a pack that named a domain, with no record.
+UNRECORDED_KEY = "unrecorded"
+
+#: Bucket for a pack whose request named no domain.
+NO_PACK_DOMAIN_KEY = "no_domain"
+
+#: Doc-id prefix of a session capture's parent row.
+_CAPTURE_PREFIX = "capture:"
 
 #: Default scan limit for trace + document listing and event windows.
 _DEFAULT_SCAN_LIMIT = 1000
@@ -75,18 +95,79 @@ class DomainUsage:
 
 
 @dataclass
+class ResolutionTally:
+    """Counts of recorded ``domain_resolution`` values (recording only)."""
+
+    total: int = 0
+    by_how: dict[str, int] = field(default_factory=dict)
+    by_resolved: dict[str, int] = field(default_factory=dict)
+
+    def add(self, how: str, resolved: str | None = None) -> None:
+        self.total += 1
+        self.by_how[how] = self.by_how.get(how, 0) + 1
+        if resolved is not None:
+            self.by_resolved[resolved] = self.by_resolved.get(resolved, 0) + 1
+
+
+@dataclass
 class DomainReport:
     """Aggregate domain usage report."""
 
     days: int
     domains: list[DomainUsage] = field(default_factory=list)
+    captures: ResolutionTally = field(default_factory=ResolutionTally)
+    packs: ResolutionTally = field(default_factory=ResolutionTally)
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "status": "ok",
             "days": self.days,
             "domains": [d.to_dict() for d in self.domains],
+            "capture_domain_resolution": {
+                "captures": self.captures.total,
+                "by_how": _sorted_counts(self.captures.by_how),
+                "by_resolved": _sorted_counts(self.captures.by_resolved),
+            },
+            "pack_domain_resolution": {
+                "packs": self.packs.total,
+                "by_how": _sorted_counts(self.packs.by_how),
+            },
         }
+
+
+def _sorted_counts(counts: Mapping[str, int]) -> dict[str, int]:
+    """``counts`` largest first, ties by name, so the payload is stable."""
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _tally_capture(tally: ResolutionTally, metadata: Mapping[str, Any]) -> None:
+    """Count one capture by its record; a missing or malformed one is unrecorded."""
+    record = metadata.get(DOMAIN_RESOLUTION_KEY)
+    how = record.get("how") if isinstance(record, Mapping) else None
+    if not isinstance(how, str) or not how:
+        tally.add(UNRECORDED_KEY, UNRECORDED_KEY)
+        return
+    resolved = record.get("resolved") if isinstance(record, Mapping) else None
+    tally.add(
+        how, resolved if isinstance(resolved, str) and resolved else NO_DOMAIN_KEY
+    )
+
+
+def _tally_if_capture(tally: ResolutionTally, doc: Mapping[str, Any]) -> None:
+    """Count ``doc`` when it is a session capture's parent row (not a chunk)."""
+    doc_id = str(doc.get("doc_id") or "")
+    if doc_id.startswith(_CAPTURE_PREFIX) and not is_chunk_doc_id(doc_id):
+        _tally_capture(tally, doc.get("metadata") or {})
+
+
+def _tally_pack(tally: ResolutionTally, payload: Mapping[str, Any]) -> None:
+    """Count one pack by its record, or by why it has none."""
+    if payload.get("domain") is None:
+        tally.add(NO_PACK_DOMAIN_KEY)
+        return
+    record = payload.get(DOMAIN_RESOLUTION_KEY)
+    how = record.get("how") if isinstance(record, Mapping) else None
+    tally.add(how if isinstance(how, str) and how else UNRECORDED_KEY)
 
 
 def _document_domains(metadata: Mapping[str, Any]) -> list[str]:
@@ -136,6 +217,7 @@ def analyze_domains(
         so coverage gaps stay visible.
     """
     usage: dict[str, DomainUsage] = {}
+    captures, packs = ResolutionTally(), ResolutionTally()
 
     def _row(domain: str) -> DomainUsage:
         if domain not in usage:
@@ -156,6 +238,7 @@ def analyze_domains(
         if not batch:
             break
         for doc in batch:
+            _tally_if_capture(captures, doc)
             domains = _document_domains(doc.get("metadata") or {})
             if not domains:
                 _row(NO_DOMAIN_KEY).document_count += 1
@@ -176,6 +259,7 @@ def analyze_domains(
     for payload in pack_payloads.values():
         domain = str(payload.get("domain") or "").strip() or NO_DOMAIN_KEY
         _row(domain).packs_served += 1
+        _tally_pack(packs, payload)
 
     for event in feedback_events:
         payload = event.payload or {}
@@ -198,6 +282,8 @@ def analyze_domains(
             usage.values(),
             key=lambda u: (-u.document_count, -u.trace_count, u.domain),
         ),
+        captures=captures,
+        packs=packs,
     )
     logger.debug(
         "domain_report_built",
@@ -209,7 +295,10 @@ def analyze_domains(
 
 __all__ = [
     "NO_DOMAIN_KEY",
+    "NO_PACK_DOMAIN_KEY",
+    "UNRECORDED_KEY",
     "DomainReport",
     "DomainUsage",
+    "ResolutionTally",
     "analyze_domains",
 ]

@@ -33,7 +33,7 @@ import threading
 import time
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -112,6 +112,32 @@ def domain_vocabulary(registry: StoreRegistry) -> DomainVocabulary:
     return vocabulary
 
 
+def resolve_with_registry(registry: StoreRegistry, raw: str) -> DomainResolution:
+    """Resolve ``raw`` against ``registry``'s cached vocabulary. Not wrapped."""
+    vocabulary = domain_vocabulary(registry)
+    return resolve_domain(raw, aliases=vocabulary.aliases, known=vocabulary.known)
+
+
+def domain_resolution_record(
+    registry: StoreRegistry, raw: str | None
+) -> dict[str, Any] | None:
+    """The ``{"raw", "resolved", "how"}`` record for ``raw``, or ``None``.
+
+    ``None`` when ``raw`` is ``None`` or when anything in resolving fails:
+    the record is advisory, so it never fails the write or the pack it rides
+    on. Used for the record on a session capture
+    (:mod:`trellis_workers.session_capture.project`) and on a
+    ``PACK_ASSEMBLED`` payload (:mod:`trellis.retrieve.builder_factory`).
+    """
+    if raw is None:
+        return None
+    try:
+        return resolve_with_registry(registry, raw).to_record()
+    except Exception:  # advisory; never fail a write or a pack
+        logger.warning("domain_resolution.record_failed", exc_info=True)
+        return None
+
+
 def stamp_domain_resolution(
     registry: StoreRegistry, trace: Trace
 ) -> tuple[Trace, DomainResolution | None]:
@@ -126,10 +152,7 @@ def stamp_domain_resolution(
         domain = trace.context.domain
         if domain is None or DOMAIN_RESOLUTION_KEY in trace.metadata:
             return trace, None
-        vocabulary = domain_vocabulary(registry)
-        resolution = resolve_domain(
-            domain, aliases=vocabulary.aliases, known=vocabulary.known
-        )
+        resolution = resolve_with_registry(registry, domain)
         metadata = {**trace.metadata, DOMAIN_RESOLUTION_KEY: resolution.to_record()}
         return trace.model_copy(update={"metadata": metadata}), resolution
     except Exception:  # advisory; never fail a write

@@ -49,6 +49,7 @@ from trellis.core.precedent_document import is_promoted_precedent_document
 from trellis.core.variants import VARIANTS_KEY, active_variants
 from trellis.learning.scoring import normalize_intent_family
 from trellis.meta.agents import META_AGENT_PREFIX
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.authority_rank import (
     AuthorityRankConfig,
     apply_authority_rank,
@@ -879,6 +880,7 @@ class PackBuilder:
         feedback_prior_config: FeedbackPriorConfig | None = None,
         feedback_evidence: FeedbackEvidenceProvider | None = None,
         nearby_mode: NearbyMode | None = None,
+        domain_resolver: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         if not 0.0 <= holdout_rate <= 1.0:
             msg = f"holdout_rate must be in [0.0, 1.0]; got {holdout_rate!r}"
@@ -943,6 +945,12 @@ class PackBuilder:
         #: Project stamped on every ``PACK_ASSEMBLED`` payload: per process,
         #: not per request, and ``None`` (never absent) when unknown.
         self._project = project
+        #: Records how a request's ``domain`` resolves on ``PACK_ASSEMBLED``
+        #: (``domain_resolution``), recording only: nothing reads the record
+        #: and ``domain`` is used exactly as sent. ``None`` records ``None``;
+        #: :func:`~trellis.retrieve.builder_factory.build_pack_builder` wires
+        #: the shared resolver.
+        self._domain_resolver = domain_resolver
         #: Share of packs withheld for the pack-effect measurement
         #: (:mod:`trellis.core.pack_holdout`). ``0.0`` withholds nothing;
         #: the factory reads it from ``TRELLIS_PACK_HOLDOUT_RATE`` per build.
@@ -2995,6 +3003,8 @@ class PackBuilder:
             payload={
                 "intent": pack.intent,
                 "domain": pack.domain,
+                # How ``domain`` resolves, beside it and never instead of it.
+                DOMAIN_RESOLUTION_KEY: self._domain_resolution_record(pack.domain),
                 "agent_id": pack.agent_id,
                 "session_id": pack.session_id,
                 # Symmetric with the flat payload (see _emit_telemetry).
@@ -3077,6 +3087,20 @@ class PackBuilder:
                 **token_budget_fields,
             },
         )
+
+    def _domain_resolution_record(self, domain: str | None) -> dict[str, Any] | None:
+        """The ``domain_resolution`` record for ``domain``, or ``None``.
+
+        ``None`` when the request named no domain, no resolver was wired, or
+        the resolver raised: it is telemetry and must never fail the pack.
+        """
+        if domain is None or self._domain_resolver is None:
+            return None
+        try:
+            return self._domain_resolver(domain)
+        except Exception:  # advisory; never fail a pack
+            logger.warning("pack_domain_resolution_failed", exc_info=True)
+            return None
 
     @staticmethod
     def _section_rows(sections: Iterable[PackSection]) -> list[dict[str, Any]]:
@@ -3349,6 +3373,8 @@ class PackBuilder:
             payload={
                 "intent": pack.intent,
                 "domain": pack.domain,
+                # How ``domain`` resolves, beside it and never instead of it.
+                DOMAIN_RESOLUTION_KEY: self._domain_resolution_record(pack.domain),
                 "agent_id": pack.agent_id,
                 "session_id": pack.session_id,
                 # Request-scoped attribution for the learning join. Both

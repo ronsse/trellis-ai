@@ -7,7 +7,7 @@ which keys a consumer will find useful, and an allowlist would silently drop
 every key added later. But it means *any* key written onto a document is
 served, and some keys exist precisely because they must not be.
 
-Today that is exactly one key. Shadow tags (#321) record what an LLM said about
+Today that is two keys. Shadow tags (#321) record what an LLM said about
 a document so a deterministic vocabulary can later be mined from the evidence;
 the whole guarantee of shadow mode is that the corpus accrues **without
 changing what any pack contains**. Keeping them out of tag *filters* is
@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.schemas.classification import SHADOW_TAGS_KEY
 
 if TYPE_CHECKING:
@@ -51,7 +52,14 @@ if TYPE_CHECKING:
 #: * :data:`~trellis.schemas.classification.SHADOW_TAGS_KEY` — LLM tags
 #:   recorded for measurement only. Serving them would defeat the point of
 #:   shadow mode, whose corpus is supposed to accrue with retrieval held still.
-NON_SERVABLE_METADATA_KEYS: frozenset[str] = frozenset({SHADOW_TAGS_KEY})
+#: * :data:`~trellis.ops.domain_resolution.DOMAIN_RESOLUTION_KEY` — the project
+#:   a session capture came from and how it resolves, recorded so a later
+#:   decision about stamping ``domain`` can be measured. Recording only: an
+#:   agent that read it in a pack would be acting on a value no reader has
+#:   been allowed to use.
+NON_SERVABLE_METADATA_KEYS: frozenset[str] = frozenset(
+    {SHADOW_TAGS_KEY, DOMAIN_RESOLUTION_KEY}
+)
 
 
 def strip_non_servable(items: Iterable[PackItem]) -> list[PackItem]:
