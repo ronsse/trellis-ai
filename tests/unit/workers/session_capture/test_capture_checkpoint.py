@@ -1514,3 +1514,432 @@ class TestAnUnlandedRecordKeepsItsVerdict:
 
         assert _superseded_by(registry, self._NEIGHBOUR) == parent["doc_id"]
         assert report.supersessions_failed == 0
+
+
+# ---------------------------------------------------------------------------
+# A capture the sweep only put again is not one it created (#1417)
+# ---------------------------------------------------------------------------
+
+
+def _family_memory(letters: str, seed: int, *, respell_every: int = 0) -> str:
+    """A chunked memory spelled only from *letters*, for near-duplicates by family.
+
+    Character shingles of two memories over disjoint alphabets never meet, so
+    a memory is a near-duplicate of its own family and of nothing else.
+    ``respell_every`` replaces every n-th word, which keeps it below the
+    identity ceiling.
+    """
+    rng = random.Random(seed)  # noqa: S311 - a fixture, not a secret
+    respell = random.Random(seed + 1000)  # noqa: S311 - a fixture, not a secret
+    words = ["".join(rng.choice(letters) for _ in range(6)) for _ in range(1900)]
+    if respell_every:
+        for i in range(0, len(words), respell_every):
+            words[i] = "".join(respell.choice(letters) for _ in range(6))
+    return "\n\n".join(" ".join(words[i : i + 150]) for i in range(0, len(words), 150))
+
+
+class _Judged:
+    """Wraps ``judge_reconcile``; records which stored capture each call shows."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.shown: list[str] = []
+        real = reconcile_pass.judge_reconcile
+
+        def spy(client, *, candidate, **kwargs):  # type: ignore[no-untyped-def]
+            self.shown.append(candidate.doc_id)
+            return real(client, candidate=candidate, **kwargs)
+
+        monkeypatch.setattr(reconcile_pass, "judge_reconcile", spy)
+
+
+def _leave_unlanded(registry: MagicMock, arm: Path, reply: str) -> dict:
+    """An earlier sweep stored session 0's parent row and died before its chunks."""
+    with pytest.MonkeyPatch.context() as patch:
+        _fail_chunks(patch)
+        first = run_capture(
+            registry,
+            transcripts_root=arm / "earlier",
+            watermark_path=arm / "earlier-wm.json",
+            llm_client=FakeLLMClient([reply]),
+        )
+    assert first.sessions_errored == 1
+    (parent,) = _stored(registry)
+    assert _chunk_rows(registry) == []
+    return parent
+
+
+def test_a_capture_the_sweep_re_put_is_judged_at_any_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session a re-puts R, stored before the sweep; session b is a near-duplicate.
+
+    A single pass shows session b's memory to the judge against R, which was
+    current when the sweep began. A checkpoint after session a must not hide R
+    from session b: R is a capture the sweep put again, not one it created.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    reply_a = candidates_json(good_candidate(memory=_family_memory("abcdefgh", 1)))
+    reply_b = candidates_json(
+        good_candidate(memory=_family_memory("abcdefgh", 1, respell_every=3))
+    )
+    arms = {}
+    for name, every in (("once", 100), ("each", 1)):
+        arm = tmp_path / name
+        arm.mkdir()
+        registry = _registry(arm)
+        _session(arm / "earlier", _SESSIONS[0])
+        parent = _leave_unlanded(registry, arm, reply_a)
+        root = arm / "projects"
+        _sessions(root, 2)
+        client = FakeLLMClient([reply_a, reply_b, _NOOP])
+        with monkeypatch.context() as patch:
+            judged, spy = _Judged(patch), _SyncSpy(patch)
+            report = run_capture(
+                registry,
+                transcripts_root=root,
+                watermark_path=arm / "wm.json",
+                llm_client=client,
+                checkpoint_every=every,
+            )
+        payload = report.to_payload()
+        payload.pop("transcripts_root")
+        arms[name] = (
+            judged.shown,
+            len(client.calls),
+            [record[0] for record in spy.records],
+            payload,
+            _documents(registry),
+        )
+
+    # The single pass: b is judged against R and dropped as a no-op.
+    assert arms["once"][0] == [parent["doc_id"]]
+    assert arms["once"][1] == 3
+    assert arms["once"][2] == [parent["doc_id"]]
+    assert arms["once"][3]["candidates_reconciled_noop"] == 1
+    assert arms["each"] == arms["once"]
+
+
+class _RoutedClient(FakeLLMClient):
+    """Answers by what a prompt is about, so a skipped call cannot shift the rest.
+
+    A distillation is answered by the transcript's key, a reconcile verdict by
+    the family of the NEW memory it shows.
+    """
+
+    def __init__(self, replies: dict[str, str], verdicts: dict[str, str]) -> None:
+        super().__init__([])
+        self._replies, self._verdicts = replies, verdicts
+
+    async def generate(self, *, messages, **_kwargs):  # type: ignore[no-untyped-def]
+        from trellis.llm.types import LLMResponse
+
+        self.calls.append(messages)
+        text = "\n".join(str(getattr(m, "content", m)) for m in messages)
+        if "EXISTING memory" in text:
+            new = text.split("NEW memory:", 1)[1].split("EXISTING memory", 1)[0]
+            (verdict,) = [v for tag, v in self._verdicts.items() if tag in new]
+            return LLMResponse(content=verdict, model="fake-local")
+        (reply,) = [r for key, r in self._replies.items() if key in text]
+        return LLMResponse(content=reply, model="fake-local")
+
+
+#: Session id and reply of each transcript. ``a2`` is ``a`` under another
+#: project: one session id and one reply, so one document id (``R``); ``e2``
+#: is ``e`` the same way (``X``, a capture this sweep creates).
+_FAMILY_R, _FAMILY_T, _FAMILY_X = "abcdefgh", "nopqrstu", "ijklmvwx"
+_PROPERTY_SESSIONS = {
+    "a": ("sess-pr-a", "rfam", _family_memory(_FAMILY_R, 1)),
+    "a2": ("sess-pr-a", "rfam", _family_memory(_FAMILY_R, 1)),
+    "b": ("sess-pr-b", "rfam", _family_memory(_FAMILY_R, 1, respell_every=3)),
+    "c": ("sess-pr-c", "tfam", _family_memory(_FAMILY_T, 3, respell_every=3)),
+    "d": ("sess-pr-d", "tfam", _family_memory(_FAMILY_T, 3, respell_every=2)),
+    "e": ("sess-pr-e", "xfam", _family_memory(_FAMILY_X, 7)),
+    "e2": ("sess-pr-e", "xfam", _family_memory(_FAMILY_X, 7)),
+    "f": ("sess-pr-f", "xfam", _family_memory(_FAMILY_X, 7, respell_every=3)),
+}
+_PROPERTY_VERDICTS = {"rfam": _NOOP, "tfam": _SUPERSEDE, "xfam": _NOOP}
+
+
+def _property_reply(key: str) -> str:
+    _session_id, tag, memory = _PROPERTY_SESSIONS[key]
+    return candidates_json(
+        good_candidate(title=f"Widget deploy needs the {tag} step", memory=memory)
+    )
+
+
+def _keyed_session(path: Path, session_id: str, key: str) -> None:
+    write_transcript(
+        path,
+        [
+            user_turn(f"run the deploy for [transcript {key}]", session_id),
+            assistant_turn("running the migration", "Bash", session_id),
+            tool_result_turn(is_error=True, session_id=session_id),
+        ],
+    )
+
+
+def _sweep_property_sessions(
+    registry: MagicMock,
+    arm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: tuple[str, ...],
+    every: int,
+) -> dict[str, Any]:
+    """Sweep the sessions *order* names at *every*; record what it did."""
+    replies = {
+        f"[transcript {key}]": _property_reply(key) for key in _PROPERTY_SESSIONS
+    }
+    root = arm / "projects"
+    for rank, key in enumerate(order):
+        session_id = _PROPERTY_SESSIONS[key][0]
+        _keyed_session(root / f"p{rank}-{key}" / f"{session_id}.jsonl", session_id, key)
+    client = _RoutedClient(replies, _PROPERTY_VERDICTS)
+    with monkeypatch.context() as patch:
+        judged, spy = _Judged(patch), _SyncSpy(patch)
+        report = run_capture(
+            registry,
+            transcripts_root=root,
+            watermark_path=arm / "wm.json",
+            llm_client=client,
+            checkpoint_every=every,
+        )
+    payload = report.to_payload()
+    payload.pop("transcripts_root")
+    payload["warnings"] = _split_refusals(payload["warnings"])
+    docs = registry.knowledge.document_store
+    return {
+        "shown": judged.shown,
+        "calls": len(client.calls),
+        # Each written record with the supersession it claims.
+        "written": [
+            (record[0], record[3].get("supersedes_doc_id")) for record in spy.records
+        ],
+        "stamps": {
+            d["doc_id"]: (
+                d["metadata"].get("lifecycle"),
+                declared_successor(d["metadata"]),
+            )
+            for d in docs.list_documents(limit=1000)
+        },
+        "report": payload,
+        "documents": _documents(registry),
+    }
+
+
+def _assert_same_at_every_cadence(arms: dict[int, dict[str, Any]]) -> None:
+    once = arms[100]
+    for every, got in arms.items():
+        for key in once:
+            assert got[key] == once[key], (every, key)
+
+
+def _property_arm(
+    arm: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], every: int
+) -> dict[str, Any]:
+    """Store R (unlanded) and T, then sweep *order* at *every*.
+
+    R is a capture an earlier sweep left without its chunks; session ``a``
+    (and its twin ``a2``) re-put it, and ``b`` is a near-duplicate of it that
+    the judge calls a no-op. T is a current capture; ``c`` and ``d`` are each
+    a near-duplicate of it that the judge calls a supersession, so whichever
+    comes second is judged against a capture this sweep superseded (#1414)
+    and refused. ``e`` (and its twin ``e2``) create X, and ``f`` is a
+    near-duplicate of X that a single pass never judges against it.
+    """
+    arm.mkdir()
+    registry = _registry(arm)
+    session_a = _PROPERTY_SESSIONS["a"][0]
+    _keyed_session(arm / "earlier" / "proj" / f"{session_a}.jsonl", session_a, "a")
+    r_row = _leave_unlanded(registry, arm, _property_reply("a"))
+    t_id = "capture:claude-code:old-t"
+    _seed(registry, t_id, _family_memory(_FAMILY_T, 3))
+    got = _sweep_property_sessions(registry, arm, monkeypatch, order, every)
+    return {"r_id": r_row["doc_id"], "t_id": t_id, **got}
+
+
+_PROPERTY_ORDERS = (
+    ("a", "b", "c", "d", "a2"),
+    ("b", "a", "d", "c", "a2"),
+    ("a2", "c", "a", "b", "d"),
+    ("c", "a", "a2", "d", "b"),
+)
+
+
+@pytest.mark.parametrize(
+    "order", _PROPERTY_ORDERS, ids=["-".join(o) for o in _PROPERTY_ORDERS]
+)
+def test_the_judged_set_is_the_same_at_every_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]
+) -> None:
+    """Written ids, supersession stamps and judge calls do not depend on the cadence.
+
+    Both carve-outs are pinned together: a pre-sweep capture the sweep re-put
+    stays judged (#1417), and so does a capture this sweep superseded (#1414),
+    while a capture the sweep created stays hidden.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    arms = {
+        every: _property_arm(tmp_path / f"every{every}", monkeypatch, order, every)
+        for every in (100, 2, 1)
+    }
+    once = arms[100]
+    r_id, t_id = once["r_id"], once["t_id"]
+
+    # The single pass this property is measured against: b is judged against R
+    # and dropped; c and d are both judged against T, and the second claim is
+    # refused, so T keeps the first successor.
+    assert sorted(once["shown"]) == sorted([r_id, t_id, t_id])
+    assert once["calls"] == len(order) + 3
+    assert once["report"]["candidates_reconciled_noop"] == 1
+    assert once["report"]["candidates_reconciled_supersede"] == 2
+    assert once["report"]["supersessions_refused"] == 1
+    written_ids = [doc_id for doc_id, _claim in once["written"]]
+    assert written_ids.count(r_id) == 2  # a and its twin, never dropped
+    assert len(written_ids) == 4  # R twice, c and d
+    successor = once["stamps"][t_id][1]
+    assert (successor, t_id) in once["written"]
+    _assert_same_at_every_cadence(arms)
+
+
+_CREATED_ORDERS = (("e", "e2", "f"), ("e", "a", "e2", "b", "f"))
+
+
+@pytest.mark.parametrize(
+    "order", _CREATED_ORDERS, ids=["-".join(o) for o in _CREATED_ORDERS]
+)
+def test_a_capture_the_sweep_created_stays_hidden_when_put_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]
+) -> None:
+    """An id is filed the first time it is handed over, not each time.
+
+    ``e`` creates X; its twin ``e2`` hands X over again at a later checkpoint,
+    when X is stored. X is still this sweep's own, so ``f``, its
+    near-duplicate, is never judged against it, as in a single pass.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    arms = {
+        every: _property_arm(tmp_path / f"every{every}", monkeypatch, order, every)
+        for every in (100, 2, 1)
+    }
+    x_id = arms[100]["written"][0][0]
+    for every, got in arms.items():
+        assert x_id not in got["shown"], every
+        assert [doc_id for doc_id, _ in got["written"]].count(x_id) == 2, every
+    _assert_same_at_every_cadence(arms)
+
+
+def test_a_written_id_is_filed_once_by_its_first_read() -> None:
+    """The store is read once per id; a later hand-over does not re-file it.
+
+    X is absent when first handed over (created) and stored when handed over
+    again: it stays created only, never both. R is stored at its first
+    hand-over (re-put) and stays re-put only.
+    """
+    stored: set[str] = {"capture:claude-code:r"}
+    reads: list[str] = []
+
+    class _Store:
+        def get(self, doc_id: str) -> dict | None:
+            reads.append(doc_id)
+            return {"doc_id": doc_id} if doc_id in stored else None
+
+    registry = MagicMock()
+    registry.knowledge.document_store = _Store()
+    writes = capture._SweepWrites()
+
+    def handed_over(*doc_ids: str) -> list[MagicMock]:
+        return [MagicMock(doc_id=doc_id) for doc_id in doc_ids]
+
+    capture._sort_written_ids(
+        registry, handed_over("capture:claude-code:x", "capture:claude-code:r"), writes
+    )
+    stored.add("capture:claude-code:x")  # the first checkpoint wrote it
+    capture._sort_written_ids(
+        registry, handed_over("capture:claude-code:x", "capture:claude-code:r"), writes
+    )
+    assert writes.created_doc_ids == {"capture:claude-code:x"}
+    assert writes.reput_doc_ids == {"capture:claude-code:r"}
+    assert sorted(reads) == ["capture:claude-code:r", "capture:claude-code:x"]
+
+
+def test_an_unreadable_written_id_is_filed_as_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that raises while filing an id hides it, as every id was before.
+
+    Filing it as re-put instead would show ``f`` the capture ``e`` created.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+
+    class _Unreadable:
+        def get(self, doc_id: str) -> None:
+            msg = f"store read failed for {doc_id}"
+            raise RuntimeError(msg)
+
+    real_sort = capture._sort_written_ids
+
+    def sort_without_reads(registry, records, writes):  # type: ignore[no-untyped-def]
+        blind = MagicMock()
+        blind.knowledge.document_store = _Unreadable()
+        real_sort(blind, records, writes)
+
+    monkeypatch.setattr(capture, "_sort_written_ids", sort_without_reads)
+    got = _property_arm(tmp_path / "every1", monkeypatch, ("e", "f"), 1)
+    assert got["shown"] == []
+    assert len(got["written"]) == 2  # X and f, both stored
+
+
+def _leave_unlanded_with_supersede(
+    registry: MagicMock, arm: Path, target_id: str
+) -> dict:
+    """Store R unlanded, its stored verdict a supersession of *target_id*.
+
+    The earlier sweep wrote R's parent and died before its chunks and before
+    stamping the target, which is still current.
+    """
+    session_a = _PROPERTY_SESSIONS["a"][0]
+    _keyed_session(arm / "earlier" / "proj" / f"{session_a}.jsonl", session_a, "a")
+    with pytest.MonkeyPatch.context() as patch:
+        _fail_chunks(patch)
+        first = run_capture(
+            registry,
+            transcripts_root=arm / "earlier",
+            watermark_path=arm / "earlier-wm.json",
+            llm_client=FakeLLMClient([_property_reply("a"), _SUPERSEDE]),
+        )
+    assert first.sessions_errored == 1
+    (parent,) = [d for d in _stored(registry) if d["doc_id"] != target_id]
+    assert parent["metadata"]["supersedes_doc_id"] == target_id
+    target = registry.knowledge.document_store.get(target_id)
+    assert declared_successor(target["metadata"]) is None
+    return parent
+
+
+_TWIN_ORDERS = (("a", "a2"), ("a", "b", "a2"), ("a", "a2", "b"))
+
+
+@pytest.mark.parametrize("order", _TWIN_ORDERS, ids=["-".join(o) for o in _TWIN_ORDERS])
+def test_a_twin_of_a_re_put_capture_keeps_its_stored_supersession(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]
+) -> None:
+    """Both twins carry R's stored claim on its target at every cadence.
+
+    Once a checkpoint has stamped the target with R as its successor, the
+    target is no longer current, but it names R: the twin keeps the claim, and
+    applying it again is the same link, as in a single pass.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    target_id = "capture:claude-code:old-r-target"
+    arms = {}
+    for every in (100, 2, 1):
+        arm = tmp_path / f"every{every}"
+        arm.mkdir()
+        registry = _registry(arm)
+        # In R's family, so the earlier judge was shown it beside R.
+        _seed(registry, target_id, _family_memory(_FAMILY_R, 1, respell_every=2))
+        r_id = _leave_unlanded_with_supersede(registry, arm, target_id)["doc_id"]
+        arms[every] = _sweep_property_sessions(registry, arm, monkeypatch, order, every)
+    once = arms[100]
+    assert [w for w in once["written"] if w[0] == r_id] == [(r_id, target_id)] * 2
+    assert once["stamps"][target_id][1] == r_id
+    _assert_same_at_every_cadence(arms)

@@ -955,9 +955,9 @@ class TestApplySupersessionsNeverRepoints:
 class TestTheSweepStartCarveOut:
     """Only a stamp this sweep applied keeps a superseded capture judged.
 
-    ``hidden_doc_ids`` holds every id the sweep handed to the write seam,
-    including a pre-sweep capture it re-put, so it cannot say who superseded
-    a row; a non-empty one must not let any non-current row back in.
+    ``hidden_doc_ids`` holds the ids this sweep created (#1417), which says
+    nothing about who superseded a row; a non-empty one must not let any
+    non-current row back in.
     """
 
     _OTHER_ID = f"{_PREFIX}0000000000000f06"
