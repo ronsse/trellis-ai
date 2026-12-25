@@ -1103,3 +1103,44 @@ one actually read in this environment — check for an env var shadowing
 expected. `trellis admin reindex-vectors` itself exits loudly (not silently
 indexing nothing) when the embedder or vector store is still unconfigured.
 
+---
+
+## Playbook 16: Backfilling the project record on older session captures
+
+Session captures written before the sweep recorded which project a session ran in
+carry no `domain_resolution` record, and the sweep never revisits them. Backfill it
+from the transcripts that are still on disk.
+
+### Steps
+
+1. **Check the gap.** `trellis analyze domains --format json` counts captures by their
+   record; `capture_domain_resolution.by_how.unrecorded` is the number without one.
+2. **Dry run.** The default writes nothing:
+
+   ```bash
+   trellis worker backfill-project-records --format json
+   ```
+
+   Read `outcomes`: `would_write` is what `--apply` will write; `transcript_missing`
+   is captures whose transcript is gone (they stay unrecorded; nothing is guessed);
+   `ambiguous` is a session id two transcripts disagree on. Expect many records with
+   `project_from: cwd_absent` where launch directories have since been removed.
+3. **Apply, while no capture sweep runs.** The write is a read-then-write over the
+   row's metadata, so a sweep writing to the same row at that instant could lose its
+   write:
+
+   ```bash
+   trellis worker backfill-project-records --apply --format json
+   ```
+
+   Add `--limit N` to go in steps, and `--stale-versions` to also rewrite records made
+   under an older rule version.
+4. **Confirm.** A second `--apply` reports `written: 0`, and `trellis analyze domains`
+   shows the `unrecorded` bucket shrunk by `written`.
+
+### If It Fails
+
+A non-zero exit means some captures are `error`: their record could not be computed
+(see `capture_record_backfill_failed` in the log). They are left without a record and
+the rest are written; rerun after fixing the cause. Nothing served changes either way.
+See [operations.md → `trellis worker backfill-project-records`](operations.md#trellis-worker-backfill-project-records).
