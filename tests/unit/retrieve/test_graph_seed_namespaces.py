@@ -330,8 +330,11 @@ class TestRejection:
         value: str,
     ) -> None:
         monkeypatch.setenv(GRAPH_SEED_NAMESPACES_ENV, value)
-        with pytest.raises(ConfigError):
+        with pytest.raises(ConfigError) as info:
             build_pack_builder(registry, surface="test")
+        # The message names the allowed list, never the operator's value.
+        assert "bogus" not in str(info.value)
+        assert "tools" not in str(info.value)
 
     @pytest.mark.parametrize("value", ["bogus", ",", 3, True])
     def test_a_bad_settings_value_is_a_config_error(

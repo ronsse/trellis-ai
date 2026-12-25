@@ -381,7 +381,13 @@ def _graph_seed_namespaces(
     try:
         return parse_member_list(source, raw, DEFAULT_SEED_NAMESPACES)
     except ValueError as exc:
-        raise ConfigError(str(exc), setting=source) from exc
+        # A fixed message, not ``str(exc)``: the parse error echoes the
+        # operator's value, and a ConfigError message reaches REST and MCP.
+        msg = (
+            f"{source} must be a non-empty comma-separated subset of "
+            f"{list(DEFAULT_SEED_NAMESPACES)!r}"
+        )
+        raise ConfigError(msg, setting=source) from exc
 
 
 def _graph_seeding_enabled(settings: dict[str, Any] | None = None) -> bool:
