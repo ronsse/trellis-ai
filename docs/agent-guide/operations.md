@@ -6806,11 +6806,14 @@ joined on its stored `metadata["session_id"]` to every transcript under the root
 file stem equals it, which is how the sweep derives a session id, sub-agent
 transcripts nested under their parent session included. Nothing else is read: never
 the capture's text, title or tags. No transcript, or no `session_id`:
-`transcript_missing`, and no record is written. A transcript under a temp-directory
-project (`is_ephemeral_project`, the sweep's own skip rule) drops out of the join; a
-capture whose only matching transcripts are such is `ephemeral` and nothing is
-written. Two or more remaining transcripts with that stem: the record is written only
-if every one yields the same record, otherwise `ambiguous`. The record is computed by
+`transcript_missing`, and no record is written. A capture whose only matching
+transcripts sit under a temp-directory project (`is_ephemeral_project`, the sweep's
+own skip rule) is `ephemeral` and nothing is written; one with both a temp-directory
+transcript and another is `ambiguous`, because the capture may have come from either.
+Two or more transcripts with that stem: the record is written only if every one
+yields the same record, otherwise `ambiguous`. An existing record that is not usable
+(not a mapping, or with no `how`: what `analyze domains` already counts as
+unrecorded) is replaced like a missing one. The record is computed by
 the sweep's own function, so a session that names no project gets the same `none_*`
 record the sweep would write, and a launch directory that no longer exists reads
 `project_from: cwd_absent`. Every backfilled record also carries `"backfilled": true`.
@@ -6828,8 +6831,10 @@ is merged onto its current metadata, and it is written by `put_document` with th
 row's own content and `preserve_updated_at=True`, so the id, content, `content_hash`
 and `updated_at` are unchanged. Then `domain_resolution`, and only it, is mirrored
 onto the vector row by `sync_vector_metadata_outcome(keys=("domain_resolution",))`
-(the embedding is kept; `vector_rows: synced`, or `absent` when the capture was never
-embedded). `put_document`'s own mirror is deliberately not used: it copies every
+(the embedding is kept; `vector_rows` counts `synced`, `unchanged`, `absent` when the
+capture was never embedded, `chunked` for a chunked parent, `no_store`, or `failed`;
+a `failed` mirror leaves the document row `written` and the exit code unchanged, and
+`trellis admin resync-vector-metadata` repairs it). `put_document`'s own mirror is deliberately not used: it copies every
 mirrored key (`content_tags`, `auto_importance`, `lifecycle`, `data_classification`),
 so a vector row that had diverged from its document (an archive or noise tag that
 reached only the document) would be repaired and the semantic axis would serve
@@ -6844,7 +6849,8 @@ first read and again on the re-read just before the write, so a record a sweep w
 meanwhile is kept. But the re-read and the write are two statements with no
 transaction between them (about 4 ms per row on SQLite), and any write to the same row
 inside that gap is lost, on the document row and, for `domain_resolution`, on the
-vector row. Not only a capture sweep writes capture rows: the API and MCP processes
+vector row; a redaction landing inside the store's own write is undone (the content
+comes back), not merely lost. Not only a capture sweep writes capture rows: the API and MCP processes
 read-then-put them at any time (supersession stamps, `apply_noise_tags`, label writes,
 retention archive, redaction, corrections). This is the same race class the repo
 already accepts for its metadata writers. Run `--apply` in a quiet period, and never
@@ -6869,7 +6875,7 @@ skip one; a second run picks up a skipped row.
 | `stale_kept` | `--stale-versions`, but the capture-time record would become `cwd_absent` | no |
 | `ephemeral` | Only temp-directory transcripts match | no |
 | `transcript_missing` | No transcript matches, or no `session_id` | no |
-| `ambiguous` | Matching transcripts disagree | no |
+| `ambiguous` | Matching transcripts disagree, or mix temp-directory and other | no |
 | `redacted` | A redaction tombstone, read or landing before the write | no |
 | `vanished` | Deleted while the run went | no |
 | `error` | The record could not be computed, or the write raised | no |

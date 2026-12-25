@@ -1013,10 +1013,10 @@ class TestEphemeral:
         assert report.by_how == {}
         assert _doc(registry, doc_id) == before
 
-    def test_a_durable_copy_of_the_session_is_still_joined(
+    def test_a_session_with_durable_and_temp_transcripts_is_refused(
         self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Only the temp-directory transcript drops out of the join."""
+        """The id cannot say which transcript the capture came from."""
         launch = _launch(tmp_path)
         doc_id = _capture_without_record(
             registry, tmp_path, monkeypatch, str(launch), memory_tag="dur"
@@ -1027,13 +1027,13 @@ class TestEphemeral:
             "is_ephemeral_project",
             lambda path, root: path.relative_to(root).parts[0].startswith("-tmp-tmp"),
         )
+        before = _doc(registry, doc_id)
 
         report = _run(registry, tmp_path, apply=True)
 
-        assert report.outcomes[WRITTEN] == 1
-        assert report.outcomes[AMBIGUOUS] == 0
-        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
-        assert record["raw"] == "widget-app"
+        assert report.outcomes[WRITTEN] == 0
+        assert report.outcomes[AMBIGUOUS] == 1
+        assert _doc(registry, doc_id) == before
 
 
 class TestStaleKept:
@@ -1077,6 +1077,25 @@ class TestStaleKept:
         assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == (
             self._CAPTURE_TIME
         )
+
+    @pytest.mark.parametrize("marker", ["true", 1, False, None])
+    def test_only_a_literal_true_marks_a_record_backfilled(
+        self,
+        registry: StoreRegistry,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        marker: object,
+    ) -> None:
+        existing = {**self._CAPTURE_TIME, BACKFILLED_KEY: marker}
+        doc_id = self._stale_capture_with_removed_launch(
+            registry, tmp_path, monkeypatch, existing
+        )
+
+        report = _run(registry, tmp_path, apply=True, stale_versions=True)
+
+        assert report.outcomes[STALE_KEPT] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == existing
 
     def test_a_backfilled_stale_record_is_rewritten_even_to_cwd_absent(
         self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1127,16 +1146,19 @@ def _rows(db: Path, table: str, key: str) -> dict[str, dict[str, Any]]:
 
 
 def _row_changes(
-    before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
+    before: dict[str, dict[str, Any]],
+    after: dict[str, dict[str, Any]],
+    *,
+    ignore: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[list[str], list[str]]]:
     """Per changed row: ``(changed columns, changed metadata keys)``."""
     assert set(before) == set(after)
     changes = {}
     for row_id, old in before.items():
         new = after[row_id]
-        if old == new:
+        columns = sorted(c for c in old if old[c] != new[c] and c not in ignore)
+        if not columns:
             continue
-        columns = sorted(c for c in old if old[c] != new[c])
         keys = _changed_keys(
             json.loads(old["metadata_json"]), json.loads(new["metadata_json"])
         )
@@ -1265,9 +1287,12 @@ class TestWholeStoreRowDiff:
         written = {ids[n] for n in names if n != "tombstone"} | {parent}
         one_key = (["metadata_json"], [DOMAIN_RESOLUTION_KEY])
         assert _row_changes(docs_before, docs_after) == dict.fromkeys(written, one_key)
-        assert _row_changes(vectors_before, vectors_after) == dict.fromkeys(
-            embedded, one_key
-        )
+        # The SQLite vector upsert is INSERT OR REPLACE over a row whose
+        # ``created_at`` defaults to the current second, so that column moves
+        # whenever the clock ticks between embed and apply. Nothing reads it.
+        assert _row_changes(
+            vectors_before, vectors_after, ignore=frozenset({"created_at"})
+        ) == dict.fromkeys(embedded, one_key)
         assert report.outcomes[WRITTEN] == len(written)
         assert report.outcomes[REDACTED] == 1
         assert report.captures_scanned == len(written) + 1

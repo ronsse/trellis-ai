@@ -1134,7 +1134,8 @@ from the transcripts that are still on disk.
 
    Read `outcomes`: `would_write` is what `--apply` will write; `transcript_missing`
    is captures whose transcript is gone (they stay unrecorded; nothing is guessed);
-   `ambiguous` is a session id two transcripts disagree on; `ephemeral` is a capture
+   `ambiguous` is a session id whose transcripts disagree (or mix a temp directory
+   with another); `ephemeral` is a capture
    whose session ran in a temp directory (the sweep would not have captured it, and
    it gets no record). Expect many records with `project_from: cwd_absent` where
    launch directories have since been removed; such a record is unverified (a removed

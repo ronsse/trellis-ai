@@ -21,8 +21,9 @@ otherwise :data:`AMBIGUOUS` and nothing is written.
 **Temp-directory sessions.** The sweep never captures a session launched in a
 temp directory (:func:`~.transcripts.is_ephemeral_project`), so a capture whose
 only matching transcripts sit under such a project directory predates that
-rule; it is counted :data:`EPHEMERAL` and nothing is written. Such transcripts
-are dropped from the join before the record is computed.
+rule; it is counted :data:`EPHEMERAL` and nothing is written. A session with
+both a temp-directory transcript and another is :data:`AMBIGUOUS`: the capture
+may have come from either, and the id cannot say which.
 
 **A stale record is never made worse.** With ``stale_versions``, a capture-time
 record (no ``"backfilled": True``) is kept when the newly computed record reads
@@ -386,10 +387,12 @@ def _planned_record(
     paths = list(index.get(session_id, ())) if isinstance(session_id, str) else []
     if not paths:
         return TRANSCRIPT_MISSING, None
-    # The sweep never reads a temp-directory transcript, so none joins.
+    # The sweep never reads a temp-directory transcript, so none joins. A
+    # session with both kinds is refused: the capture may predate that skip
+    # and come from the temp-directory one, and the id cannot say which.
     durable = [path for path in paths if not is_ephemeral_project(path, root)]
-    if not durable:
-        return EPHEMERAL, None
+    if len(durable) != len(paths):
+        return (AMBIGUOUS if durable else EPHEMERAL), None
     failed, record = _computed_record(registry, durable, root)
     if failed is not None:
         return failed, None
