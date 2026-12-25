@@ -747,12 +747,18 @@ class TestVectorRowsAndChunks:
 INTENT = "frobnicator schema migration before the web tier boots"
 
 _DISTINCT_MEMORIES = (
-    "The frobnicator schema migration must run before the web tier boots, or "
-    "the boot probe fails with a missing-table error in the deploy playbook.",
-    "Rotate the gizmo cache key whenever the frobnicator schema changes; a "
-    "stale key serves rows from the previous migration until it expires.",
-    "The web tier health check reads the migration ledger, so a skipped "
-    "frobnicator step shows up as a failed readiness probe, not a crash.",
+    (
+        "The frobnicator schema migration must run before the web tier boots, or "
+        "the boot probe fails with a missing-table error in the deploy playbook."
+    ),
+    (
+        "Rotate the gizmo cache key whenever the frobnicator schema changes; a "
+        "stale key serves rows from the previous migration until it expires."
+    ),
+    (
+        "The web tier health check reads the migration ledger, so a skipped "
+        "frobnicator step shows up as a failed readiness probe, not a crash."
+    ),
 )
 
 
