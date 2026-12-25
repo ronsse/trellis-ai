@@ -30,6 +30,7 @@ from trellis.classify.demotion_gate import (
     resolve_demotion_thresholds,
     screen_noise_candidates,
 )
+from trellis.classify.domain_resolution import normalise_domain
 from trellis.core.base import TrellisModel
 from trellis.core.pack_holdout import drop_holdout
 from trellis.feedback.attribution import event_pack_id
@@ -241,15 +242,32 @@ def _score_items(
     return item_scores, noise_candidates
 
 
-def _resolved_project(record: Any) -> str | None:
-    """``record["resolved"]`` when it is a non-empty name, else ``None``."""
+def _project_keys(record: Any) -> frozenset[str] | None:
+    """The spellings a record's project answers to, or ``None`` if unknown.
+
+    A record names a project only when ``resolved`` is a non-empty name. The
+    resolver does not give a project one fixed spelling over time (a name
+    resolves to its normalised form while new and to itself once known), so
+    two records are compared on the normalised forms of ``resolved`` and of
+    ``raw``: sharing any one makes them the same project. A drift this
+    cannot see (an alias approved between the two records, with different
+    raw names) reads as foreign.
+    """
     if not isinstance(record, Mapping):
         return None
     resolved = record.get("resolved")
-    return resolved if isinstance(resolved, str) and resolved else None
+    if not isinstance(resolved, str) or not normalise_domain(resolved):
+        return None
+    keys = {normalise_domain(resolved)}
+    raw = record.get("raw")
+    if isinstance(raw, str) and normalise_domain(raw):
+        keys.add(normalise_domain(raw))
+    return frozenset(keys)
 
 
-def _item_project(document_store: DocumentStore | None, item_id: str) -> str | None:
+def _item_project(
+    document_store: DocumentStore | None, item_id: str
+) -> frozenset[str] | None:
     """The project an item's own ``domain_resolution`` record names, if any.
 
     Reads the item's own document row only: a chunk id is not resolved to
@@ -270,7 +288,7 @@ def _item_project(document_store: DocumentStore | None, item_id: str) -> str | N
     metadata = doc.get("metadata")
     if not isinstance(metadata, Mapping):
         return None
-    return _resolved_project(metadata.get(DOMAIN_RESOLUTION_KEY))
+    return _project_keys(metadata.get(DOMAIN_RESOLUTION_KEY))
 
 
 def _split_unhelpful_by_project(
@@ -287,10 +305,11 @@ def _split_unhelpful_by_project(
     ``unhelpful_count`` (same packs, same per-item iteration), so for every
     item ``foreign + unknown <= unhelpful_count`` and the remainder is
     same-project. A citation is *foreign* only when the citing pack's
-    ``domain_resolution.resolved`` and the item's own record both name a
-    project and the two differ; either side missing is *unknown*.
+    ``domain_resolution`` and the item's own record both name a project and
+    share no spelling (:func:`_project_keys`); either side missing is
+    *unknown*.
     """
-    item_projects: dict[str, str | None] = {}
+    item_projects: dict[str, frozenset[str] | None] = {}
     split: dict[str, list[int]] = {}
     for pack_id, items in pack_items.items():
         if pack_id not in pack_feedback:
@@ -298,7 +317,7 @@ def _split_unhelpful_by_project(
         unhelpful = pack_unhelpful.get(pack_id)
         if not unhelpful:
             continue
-        pack_project = _resolved_project(
+        pack_project = _project_keys(
             (pack_payloads.get(pack_id) or {}).get(DOMAIN_RESOLUTION_KEY)
         )
         for item_id in items:
@@ -313,7 +332,7 @@ def _split_unhelpful_by_project(
             item_project = item_projects[item_id]
             if item_project is None:
                 row[1] += 1
-            elif item_project != pack_project:
+            elif item_project.isdisjoint(pack_project):
                 row[0] += 1
     return {item_id: (row[0], row[1]) for item_id, row in split.items()}
 

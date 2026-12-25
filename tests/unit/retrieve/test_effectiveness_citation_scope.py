@@ -184,6 +184,78 @@ def test_every_cell_of_the_side_table(
     )
 
 
+@pytest.mark.parametrize(
+    ("item_record", "pack_record", "expected_foreign"),
+    [
+        # The resolver's own drift: new (normalised) then exact (as sent).
+        (
+            {"raw": "Gadget_Svc", "resolved": "gadget-svc", "how": "new"},
+            {"raw": "Gadget_Svc", "resolved": "Gadget_Svc", "how": "exact"},
+            0,
+        ),
+        # Two known spellings of one name.
+        (
+            {"raw": "Widget-App", "resolved": "Widget-App", "how": "exact"},
+            {"raw": "widget-app", "resolved": "widget-app", "how": "exact"},
+            0,
+        ),
+        # An alias approved later: same raw name, different resolved.
+        (
+            {"raw": "widget", "resolved": "widget", "how": "new"},
+            {"raw": "widget", "resolved": "widget-app", "how": "alias"},
+            0,
+        ),
+        # No raw on one side: resolved alone, normalised.
+        (
+            {"resolved": "Gadget Svc", "how": "exact"},
+            {"raw": "gadget_svc", "resolved": "gadget_svc", "how": "exact"},
+            0,
+        ),
+        # Different raw and different resolved stay foreign.
+        (
+            {"raw": "widget", "resolved": "widget", "how": "new"},
+            {"raw": "widget-app", "resolved": "widget-app", "how": "exact"},
+            3,
+        ),
+        # A resolved name that normalises to nothing names no project.
+        (
+            {"raw": "widget", "resolved": "--", "how": "exact"},
+            {"raw": "gadget", "resolved": "gadget", "how": "exact"},
+            0,
+        ),
+    ],
+)
+def test_one_project_under_two_spellings_is_not_foreign(
+    event_log: SQLiteEventLog,
+    doc_store: SQLiteDocumentStore,
+    monkeypatch: pytest.MonkeyPatch,
+    item_record: dict[str, Any],
+    pack_record: dict[str, Any],
+    expected_foreign: int,
+) -> None:
+    monkeypatch.setenv(CITATION_SCOPE_ENV, "own_project")
+    item_id = "capture:spelling"
+    doc_store.put(item_id, "synthetic body", {"domain_resolution": item_record})
+    for _ in range(3):
+        _cite_unhelpful(
+            event_log,
+            item_id,
+            "nodomain",
+            extra={"domain": "x", "domain_resolution": pack_record},
+        )
+    _filler(event_log)
+
+    report = analyze_effectiveness(
+        event_log, days=30, min_appearances=2, document_store=doc_store
+    )
+
+    assert report.demotion_screen is not None
+    row = next(d for d in report.demotion_screen.decisions if d.item_id == item_id)
+    assert row.unhelpful_count == 3
+    assert row.unhelpful_foreign_project == expected_foreign
+    assert row.admitted is (expected_foreign == 0)
+
+
 def test_mixed_citations_split_and_sum(
     event_log: SQLiteEventLog, doc_store: SQLiteDocumentStore
 ) -> None:
