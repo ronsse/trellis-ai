@@ -1741,8 +1741,7 @@ _SPECS: tuple[SettingSpec, ...] = (
         restart_required=False,
         risk="caution",
         risk_note=(
-            "'own_project' noise-tags fewer items, so more items are served "
-            "in packs."
+            "'own_project' noise-tags fewer items, so more items are served in packs."
         ),
         group="feedback_attribution",
         settings_live=True,

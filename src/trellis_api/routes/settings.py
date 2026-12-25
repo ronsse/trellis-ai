@@ -276,9 +276,7 @@ def _effective_values(
         effective["noise_demotion_min_attributed_packs"],
         effective["noise_demotion_min_unhelpful_citations"],
     ) = resolve_demotion_thresholds(settings_values)
-    effective["noise_demotion_citation_scope"] = resolve_citation_scope(
-        settings_values
-    )
+    effective["noise_demotion_citation_scope"] = resolve_citation_scope(settings_values)
     (
         effective["advisory_min_sample_size"],
         effective["advisory_min_effect_size"],
