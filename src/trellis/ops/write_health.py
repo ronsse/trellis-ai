@@ -72,6 +72,7 @@ from trellis.ops.embed_egress_health import (
 )
 from trellis.ops.memory_extraction_health import (
     MemoryExtractionHealthReport,
+    memory_extraction_failure_reasons,
     summarize_memory_extraction,
 )
 from trellis.ops.precedent_sync_health import (
@@ -2187,6 +2188,7 @@ def summarize_backend_health(
         serve.scan,
         capture.scan,
         extraction.scan,
+        extraction.failure_scan,
         precedent_sync.scan,
         embed_egress.scan,
         retrieval.scan,
@@ -2296,6 +2298,7 @@ def summarize_backend_health(
             f"{since}; saves on that process are stored without entity/edge "
             "extraction"
         )
+    reasons.extend(memory_extraction_failure_reasons(extraction, days=days))
 
     reasons.extend(precedent_sync_reasons(precedent_sync))
     reasons.extend(embed_egress_reasons(embed_egress))
