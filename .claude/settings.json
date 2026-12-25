@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/claude_postedit_lint.py"
+            "command": "PY=$(command -v python3 || command -v python) && exec \"$PY\" \"${CLAUDE_PROJECT_DIR:-.}/scripts/claude_postedit_lint.py\""
           }
         ]
       }
