@@ -52,7 +52,7 @@
    "When several feedback rows grade one pack, the latest row with a verdict decides; conflicting rows are counted, not resolved.",
    "unanswered_not_named_unhelpful means no grader named a served item unhelpful; feedback without item ids (the CLI and POST /feedback family) names none, so it is not evidence the items were fine.",
    "A pack from a build that wrote no injected_items rows reads as having served nothing (unanswered_empty).",
-   "unanswered_none_helpful and answered_without_helpful mean no grader named a served item helpful; the CLI and POST /feedback family names no items, so a pack graded only that way lands there."
+   "unanswered_none_helpful and answered_without_helpful mean no grader named a served item helpful; the CLI and POST /feedback family names no items, so an answered pack graded only that way lands in answered_without_helpful, and an unanswered one in unanswered_none_helpful, or in unanswered_empty if it served nothing."
   ],
   "ungraded_packs": 1
  },
