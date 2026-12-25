@@ -31,6 +31,15 @@ SESSION = "sess-fake-cli-0001"
 DOC_ID = "capture:claude-code:fakecli0001"
 
 
+@pytest.fixture(autouse=True)
+def _launch_dirs_are_not_ephemeral(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tmp_path`` is under ``/tmp`` on CI, which the backfill skips as throwaway."""
+    monkeypatch.setattr(
+        "trellis_workers.session_capture.backfill.is_ephemeral_project",
+        lambda _path, _root: False,
+    )
+
+
 @pytest.fixture
 def temp_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> StoreRegistry:
     data_dir = tmp_path / "data"

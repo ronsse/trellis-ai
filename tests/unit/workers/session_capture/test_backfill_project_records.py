@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
+from trellis.core import derived_metadata
 from trellis.core.document_write import put_document
 from trellis.ingest_corpus.models import SyncRecord, chunk_doc_id
 from trellis.ingest_corpus.sync import sync_records
@@ -31,10 +32,13 @@ from trellis_workers.session_capture.backfill import (
     ALREADY_RECORDED,
     AMBIGUOUS,
     BACKFILLED_KEY,
+    EPHEMERAL,
     ERROR,
     REDACTED,
+    STALE_KEPT,
     STALE_VERSION,
     TRANSCRIPT_MISSING,
+    VANISHED,
     VECTOR_CHUNKED,
     WOULD_WRITE,
     WRITTEN,
@@ -87,11 +91,19 @@ def registry(tmp_path: Path) -> Any:
 
 @pytest.fixture(autouse=True)
 def _launch_dirs_are_not_ephemeral(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``tmp_path`` is under ``/tmp`` on CI, which the sweep skips as throwaway."""
+    """``tmp_path`` is under ``/tmp`` on CI, which the sweep skips as throwaway.
+
+    The backfill skips the same transcripts, so its name is patched too; a test
+    of that skip restores the real function (``_REAL_IS_EPHEMERAL``).
+    """
     monkeypatch.setattr(
         "trellis_workers.session_capture.capture.is_ephemeral_project",
         lambda _path, _root: False,
     )
+    monkeypatch.setattr(backfill, "is_ephemeral_project", lambda _path, _root: False)
+
+
+_REAL_IS_EPHEMERAL = backfill.is_ephemeral_project
 
 
 def _root(tmp_path: Path) -> Path:
@@ -269,10 +281,11 @@ class TestDryRunAndApply:
         _run(registry, tmp_path, apply=True)
         once = _doc(registry, doc_id)
         calls: list[str] = []
+        real_apply = backfill.apply_derived_metadata
         monkeypatch.setattr(
             backfill,
-            "put_document",
-            lambda *a, **k: calls.append(a[2]) or put_document(*a, **k),
+            "apply_derived_metadata",
+            lambda *a, **k: calls.append(a[1]) or real_apply(*a, **k),
         )
 
         again = _run(registry, tmp_path, apply=True)
@@ -669,13 +682,25 @@ def _fake_vector(text: str) -> list[float]:
     return [b / 255 for b in digest[:8]]
 
 
+#: A mirrored key's value no document here carries: every vector row this
+#: file embeds has diverged from its document in it, so a backfill that
+#: mirrored every key (``put_document``'s mirror) would be seen repairing it.
+_DIVERGENT_IMPORTANCE = 0.123
+
+
 def _embed(registry: StoreRegistry, doc_id: str) -> None:
-    """A vector row as an embed would leave it: the document's bag, snapshotted."""
+    """A vector row as an embed would leave it, then one mirrored key diverged."""
     doc = _doc(registry, doc_id)
+    assert doc["metadata"].get("auto_importance") != _DIVERGENT_IMPORTANCE
     registry.knowledge.vector_store.upsert(
         doc_id,
         _fake_vector(doc["content"]),
-        {**doc["metadata"], "doc_id": doc_id, "content": doc["content"][:200]},
+        {
+            **doc["metadata"],
+            "doc_id": doc_id,
+            "content": doc["content"][:200],
+            "auto_importance": _DIVERGENT_IMPORTANCE,
+        },
     )
 
 
@@ -833,3 +858,252 @@ class TestNothingServedChanges:
         assert report.outcomes[WRITTEN] == 3
 
         assert _pack_view(registry) == before
+
+
+# ---------------------------------------------------------------------------
+# --apply changes one key on each row, and says what it refused
+# ---------------------------------------------------------------------------
+
+
+def _changed_keys(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+
+class TestOneKeyOnly:
+    def test_a_divergent_vector_row_keeps_its_divergence(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An archive that reached only the document row stays unmirrored."""
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="dv"
+        )
+        _embed(registry, doc_id)
+        doc = _doc(registry, doc_id)
+        registry.knowledge.document_store.put(
+            doc_id,
+            doc["content"],
+            {**doc["metadata"], "lifecycle": {"state": "archived"}},
+            preserve_updated_at=True,
+        )
+        vector_store = registry.knowledge.vector_store
+        before = vector_store.get(doc_id)
+        doc_before = _doc(registry, doc_id)
+        assert before is not None
+        assert "lifecycle" not in before["metadata"]
+
+        report = _run(registry, tmp_path, apply=True)
+
+        after = vector_store.get(doc_id)
+        assert after is not None
+        assert _changed_keys(before["metadata"], after["metadata"]) == [
+            DOMAIN_RESOLUTION_KEY
+        ]
+        assert after["metadata"]["auto_importance"] == _DIVERGENT_IMPORTANCE
+        assert _changed_keys(
+            doc_before["metadata"], _doc(registry, doc_id)["metadata"]
+        ) == [DOMAIN_RESOLUTION_KEY]
+        assert report.outcomes[WRITTEN] == 1
+        assert report.vector_rows == {"synced": 1}
+
+    def test_a_redaction_landing_before_the_write_is_redacted_not_error(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inside the gap the tombstone guard refuses the write: ``redacted``."""
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="rb"
+        )
+        _embed(registry, doc_id)
+        vector_before = registry.knowledge.vector_store.get(doc_id)
+        real_put = derived_metadata.put_document
+
+        def redaction_lands_first(store: Any, *args: Any, **kwargs: Any) -> Any:
+            session_id = store.get(doc_id)["metadata"]["session_id"]
+            store.put(doc_id, "", {"session_id": session_id, **_TOMBSTONE})
+            return real_put(store, *args, **kwargs)
+
+        monkeypatch.setattr(derived_metadata, "put_document", redaction_lands_first)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[REDACTED] == 1
+        assert report.outcomes[ERROR] == 0
+        assert report.errored == 0
+        after = _doc(registry, doc_id)
+        assert after["content"] == ""
+        assert DOMAIN_RESOLUTION_KEY not in after["metadata"]
+        assert registry.knowledge.vector_store.get(doc_id) == vector_before
+        assert report.vector_rows == {}
+
+    def test_a_redaction_before_the_re_read_is_redacted(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="rr"
+        )
+        computed = backfill._computed_record
+
+        def redaction_lands_meanwhile(*args: Any) -> Any:
+            result = computed(*args)
+            session_id = _doc(registry, doc_id)["metadata"]["session_id"]
+            registry.knowledge.document_store.put(
+                doc_id, "", {"session_id": session_id, **_TOMBSTONE}
+            )
+            return result
+
+        monkeypatch.setattr(backfill, "_computed_record", redaction_lands_meanwhile)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[REDACTED] == 1
+        assert report.errored == 0
+        assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+
+    def test_a_row_deleted_before_the_re_read_is_vanished(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="vn"
+        )
+        computed = backfill._computed_record
+
+        def row_deleted_meanwhile(*args: Any) -> Any:
+            result = computed(*args)
+            registry.knowledge.document_store.delete(doc_id)
+            return result
+
+        monkeypatch.setattr(backfill, "_computed_record", row_deleted_meanwhile)
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[VANISHED] == 1
+        assert registry.knowledge.document_store.get(doc_id) is None
+
+
+_TOMBSTONE = {"lifecycle": {"state": "archived", "deprecation_reason": "redacted"}}
+
+
+# ---------------------------------------------------------------------------
+# Temp-directory sessions and records that would get worse
+# ---------------------------------------------------------------------------
+
+
+class TestEphemeral:
+    def test_a_temp_dir_session_gets_no_record(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry,
+            tmp_path,
+            monkeypatch,
+            "/tmp/tmpab12cd34",  # noqa: S108 - a synthetic path, never opened
+            memory_tag="tmp",
+            session="sess-fake-tmp1",
+        )
+        monkeypatch.setattr(backfill, "is_ephemeral_project", _REAL_IS_EPHEMERAL)
+        before = _doc(registry, doc_id)
+
+        dry = _run(registry, tmp_path)
+        report = _run(registry, tmp_path, apply=True)
+
+        assert dry.outcomes[EPHEMERAL] == 1
+        assert report.outcomes[EPHEMERAL] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert report.by_how == {}
+        assert _doc(registry, doc_id) == before
+
+    def test_a_durable_copy_of_the_session_is_still_joined(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the temp-directory transcript drops out of the join."""
+        launch = _launch(tmp_path)
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(launch), memory_tag="dur"
+        )
+        _transcript(_root(tmp_path), str(launch), project_dir="-tmp-tmpab12cd34")
+        monkeypatch.setattr(
+            backfill,
+            "is_ephemeral_project",
+            lambda path, root: path.relative_to(root).parts[0].startswith("-tmp-tmp"),
+        )
+
+        report = _run(registry, tmp_path, apply=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        assert report.outcomes[AMBIGUOUS] == 0
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert record["raw"] == "widget-app"
+
+
+class TestStaleKept:
+    _CAPTURE_TIME: ClassVar[dict[str, Any]] = {
+        "raw": "widget-app",
+        "resolved": "widget-app",
+        "how": "alias",
+        "project_from": PROJECT_FROM_CWD,
+        "v": 1,
+    }
+
+    def _stale_capture_with_removed_launch(
+        self,
+        registry: StoreRegistry,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        existing: dict[str, Any],
+    ) -> str:
+        launch = _launch(tmp_path)
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(launch), memory_tag="sk"
+        )
+        _stamp(registry, doc_id, existing)
+        launch.rmdir()
+        return doc_id
+
+    def test_a_capture_time_record_is_kept_over_cwd_absent(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = self._stale_capture_with_removed_launch(
+            registry, tmp_path, monkeypatch, dict(self._CAPTURE_TIME)
+        )
+
+        dry = _run(registry, tmp_path, stale_versions=True)
+        report = _run(registry, tmp_path, apply=True, stale_versions=True)
+
+        assert dry.outcomes[STALE_KEPT] == 1
+        assert report.outcomes[STALE_KEPT] == 1
+        assert report.outcomes[WRITTEN] == 0
+        assert report.stale_replaced == 0
+        assert _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY] == (
+            self._CAPTURE_TIME
+        )
+
+    def test_a_backfilled_stale_record_is_rewritten_even_to_cwd_absent(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        existing = {**self._CAPTURE_TIME, BACKFILLED_KEY: True}
+        doc_id = self._stale_capture_with_removed_launch(
+            registry, tmp_path, monkeypatch, existing
+        )
+
+        report = _run(registry, tmp_path, apply=True, stale_versions=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        assert report.stale_replaced == 1
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert (record["project_from"], record["v"]) == (
+            PROJECT_FROM_CWD_ABSENT,
+            RULE_VERSION,
+        )
+
+    def test_a_capture_time_record_is_rewritten_when_the_launch_dir_exists(
+        self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        doc_id = _capture_without_record(
+            registry, tmp_path, monkeypatch, str(_launch(tmp_path)), memory_tag="ske"
+        )
+        _stamp(registry, doc_id, dict(self._CAPTURE_TIME))
+
+        report = _run(registry, tmp_path, apply=True, stale_versions=True)
+
+        assert report.outcomes[WRITTEN] == 1
+        record = _doc(registry, doc_id)["metadata"][DOMAIN_RESOLUTION_KEY]
+        assert record["project_from"] == PROJECT_FROM_CWD

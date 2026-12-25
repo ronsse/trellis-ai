@@ -18,24 +18,56 @@ None found: :data:`TRANSCRIPT_MISSING`, and no record is written. More than
 one: the record is written only when every one of them yields the same record;
 otherwise :data:`AMBIGUOUS` and nothing is written.
 
-**The write** is metadata-only: :func:`~trellis.core.document_write.put_document`
-with the row's own content and ``preserve_updated_at=True``, so the id, the
-content, its hash and ``updated_at`` stay as they were and one key is added.
-The record goes where the sweep puts it: on the parent row only (chunk rows
-never carry handler metadata). The record carries ``"backfilled": True``. A
-new unchunked capture's vector row is embedded from a bag that holds the
-record, so a backfilled unchunked capture's vector row gains it too, by key,
-through :func:`~trellis.core.vector_metadata.sync_vector_metadata_outcome`
-(the embedding is untouched). A chunked capture's parent has no vector row and
-its chunk rows never carry the record, so nothing is mirrored for it.
+**Temp-directory sessions.** The sweep never captures a session launched in a
+temp directory (:func:`~.transcripts.is_ephemeral_project`), so a capture whose
+only matching transcripts sit under such a project directory predates that
+rule; it is counted :data:`EPHEMERAL` and nothing is written. Such transcripts
+are dropped from the join before the record is computed.
 
-**Concurrency.** Each row is read again immediately before it is written and
-its state checked again, so a record the sweep wrote in the meantime is kept
-(:data:`ALREADY_RECORDED`). The write itself is a read-then-write over the
-whole metadata bag, not a compare-and-swap: a writer that lands between that
-second read and the write (a supersession stamp from a sweep running at that
-moment) is overwritten by the bag read before it. Run ``--apply`` while no
-sweep runs.
+**A stale record is never made worse.** With ``stale_versions``, a capture-time
+record (no ``"backfilled": True``) is kept when the newly computed record reads
+``project_from: cwd_absent`` (:data:`STALE_KEPT`): the launch directory was gone
+at backfill time, so that record is unverified (a removed worktree resolves to
+its own directory name), and a record computed while the directory existed is
+the better evidence.
+
+**The write changes exactly one key, on both rows.** It goes through
+:func:`~trellis.core.derived_metadata.apply_derived_metadata` with no vector
+store, which re-reads the row, merges ``domain_resolution`` onto its current
+metadata and writes it with ``put_document(..., preserve_updated_at=True)``:
+the id, the content, its hash and ``updated_at`` stay as they were. The vector
+row is then given that one key, by key, through
+:func:`~trellis.core.vector_metadata.sync_vector_metadata_outcome` (the
+embedding is untouched). ``put_document``'s own mirror is deliberately not
+used: it copies every key in ``MIRRORED_METADATA_KEYS``, so a vector row that
+had diverged from its document (an archive or noise tag that reached only the
+document) would be repaired as a side effect and the semantic axis would start
+serving differently. A divergent vector row keeps its divergence in every key
+but ``domain_resolution``. The record goes where the sweep puts it: on the
+parent row only (chunk rows never carry handler metadata). A chunked capture's
+parent has no vector row and its chunk rows never carry the record, so nothing
+is mirrored for it.
+
+**Concurrency: there is no compare-and-swap.** The record's state is checked
+on the first read and again on the re-read inside ``apply_derived_metadata``,
+so a record the sweep wrote meanwhile is kept (:data:`ALREADY_RECORDED`). But
+the re-read and the write are two statements with no transaction (about 4 ms
+per row on SQLite): any write to the same row inside that gap is lost, on the
+document row and, for the one key mirrored, on the vector row. That is not only
+the capture sweep: the API and MCP processes read-then-put capture rows at any
+time (supersession stamps, ``apply_noise_tags``, label writes, retention
+archive, redaction, corrections). It is the same race class the repo already
+accepts for its metadata writers. Run ``--apply`` in a quiet period and never
+alongside a bulk writer (a capture sweep, ``analyze apply-noise-tags``, a
+retention prune, ``admin resync-vector-metadata``, a classify refresh). A
+redaction that lands before the write is refused by the tombstone guard and
+reported :data:`REDACTED`, not :data:`ERROR`.
+
+**Side effects every metadata writer shares.** A metadata-only put re-inserts
+the row's keyword-index entry, so two documents with tied scores can swap order
+in a raw store search. The capture scan pages by offset while other writers
+run, so a concurrent run can count a row twice (as :data:`ALREADY_RECORDED` the
+second time) or skip one; a second run picks up a skipped row.
 
 Nothing served changes: the record is stripped at the serving boundary
 (:mod:`trellis.retrieve.servable`) and domain scoping reads ``domain`` alone.
@@ -51,7 +83,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from trellis.core.document_write import is_redaction_tombstone, put_document
+from trellis.core.derived_metadata import apply_derived_metadata
+from trellis.core.document_write import is_redaction_tombstone
 from trellis.core.vector_metadata import (
     resolve_vector_store,
     sync_vector_metadata_outcome,
@@ -62,8 +95,14 @@ from trellis_workers.session_capture.capture import (
     _session_domain_record,
     capture_id_prefix,
 )
-from trellis_workers.session_capture.project import RULE_VERSION
-from trellis_workers.session_capture.transcripts import discover_sessions
+from trellis_workers.session_capture.project import (
+    PROJECT_FROM_CWD_ABSENT,
+    RULE_VERSION,
+)
+from trellis_workers.session_capture.transcripts import (
+    discover_sessions,
+    is_ephemeral_project,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -80,6 +119,8 @@ WOULD_WRITE = "would_write"
 WRITTEN = "written"
 ALREADY_RECORDED = "already_recorded"
 STALE_VERSION = "stale_version"
+STALE_KEPT = "stale_kept"
+EPHEMERAL = "ephemeral"
 TRANSCRIPT_MISSING = "transcript_missing"
 AMBIGUOUS = "ambiguous"
 REDACTED = "redacted"
@@ -91,6 +132,8 @@ OUTCOMES = (
     WRITTEN,
     ALREADY_RECORDED,
     STALE_VERSION,
+    STALE_KEPT,
+    EPHEMERAL,
     TRANSCRIPT_MISSING,
     AMBIGUOUS,
     REDACTED,
@@ -217,20 +260,39 @@ def _capture_ids(registry: StoreRegistry, prefix: str) -> list[str]:
         offset += _PAGE
 
 
-def _skip_outcome(
-    doc: Mapping[str, Any] | None, *, stale_versions: bool
-) -> tuple[str | None, bool]:
-    """``(outcome, stale)``: the outcome that leaves this row alone, if any."""
-    if doc is None:
-        return VANISHED, False
-    if is_redaction_tombstone(dict(doc)):
-        return REDACTED, False
-    state = _record_state(_metadata(doc))
+def _left_alone(
+    metadata: Mapping[str, Any],
+    *,
+    stale_versions: bool,
+    record: Mapping[str, Any] | None = None,
+) -> str | None:
+    """The outcome that leaves a row's record as it is, if any.
+
+    ``record`` is the newly computed one, when known: a capture-time stale
+    record is kept over a ``cwd_absent`` one (:data:`STALE_KEPT`).
+    """
+    state = _record_state(metadata)
     if state == "current":
-        return ALREADY_RECORDED, False
-    if state == "stale" and not stale_versions:
-        return STALE_VERSION, False
-    return None, state == "stale"
+        return ALREADY_RECORDED
+    if state == "stale":
+        if not stale_versions:
+            return STALE_VERSION
+        existing = metadata[DOMAIN_RESOLUTION_KEY]
+        if (
+            record is not None
+            and record.get("project_from") == PROJECT_FROM_CWD_ABSENT
+            and existing.get(BACKFILLED_KEY) is not True
+        ):
+            return STALE_KEPT
+    return None
+
+
+class _LeftAlone(Exception):  # noqa: N818 - a control-flow signal, not an error
+    """Raised from inside the re-read: the row's record is to be kept."""
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__(outcome)
+        self.outcome = outcome
 
 
 def _computed_record(
@@ -302,6 +364,82 @@ def backfill_project_records(
     return report
 
 
+def _planned_record(
+    registry: StoreRegistry,
+    doc: Mapping[str, Any] | None,
+    *,
+    index: Mapping[str, list[Path]],
+    root: Path,
+    stale_versions: bool,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """``(outcome, record)`` from the first read: an outcome leaves it alone."""
+    if doc is None or is_redaction_tombstone(dict(doc)):
+        return (VANISHED if doc is None else REDACTED), None
+    metadata = _metadata(doc)
+    skip = _left_alone(metadata, stale_versions=stale_versions)
+    if skip is not None:
+        return skip, None
+    session_id = metadata.get("session_id")
+    paths = list(index.get(session_id, ())) if isinstance(session_id, str) else []
+    if not paths:
+        return TRANSCRIPT_MISSING, None
+    # The sweep never reads a temp-directory transcript, so none joins.
+    durable = [path for path in paths if not is_ephemeral_project(path, root)]
+    if not durable:
+        return EPHEMERAL, None
+    failed, record = _computed_record(registry, durable, root)
+    if failed is not None:
+        return failed, None
+    assert record is not None  # no outcome means a record
+    skip = _left_alone(metadata, stale_versions=stale_versions, record=record)
+    return skip, (None if skip is not None else record)
+
+
+def _write_record(
+    doc_store: Any,
+    vector_store: Any,
+    doc_id: str,
+    record: dict[str, Any],
+    *,
+    stale_versions: bool,
+    report: BackfillReport,
+) -> tuple[str | None, bool]:
+    """Write ``record`` onto the row and its vector row: ``(outcome, stale)``.
+
+    ``outcome`` is ``None`` when written; ``stale`` says it replaced a stale
+    record, as the re-read found it.
+    """
+    seen: dict[str, bool] = {}
+
+    def updates(current: dict[str, Any]) -> dict[str, Any]:
+        # The re-read: a record written since the first read is kept.
+        kept = _left_alone(current, stale_versions=stale_versions, record=record)
+        if kept is not None:
+            raise _LeftAlone(kept)
+        seen["stale"] = _record_state(current) == "stale"
+        return {DOMAIN_RESOLUTION_KEY: record}
+
+    try:
+        # No vector store: put_document's mirror would copy every mirrored
+        # key and so repair a divergent vector row.
+        write = apply_derived_metadata(doc_store, doc_id, updates, vector_store=None)
+    except _LeftAlone as left:
+        return left.outcome, False
+    if write.vanished:
+        return VANISHED, False
+    if write.redacted:
+        return REDACTED, False
+    assert write.metadata is not None  # written
+    if "chunk_count" in write.metadata:
+        vector = VECTOR_CHUNKED
+    else:
+        vector = sync_vector_metadata_outcome(
+            vector_store, doc_id, write.metadata, keys=(DOMAIN_RESOLUTION_KEY,)
+        )
+    _bump(report.vector_rows, vector)
+    return None, seen["stale"]
+
+
 def _backfill_one(
     registry: StoreRegistry,
     doc_id: str,
@@ -316,42 +454,25 @@ def _backfill_one(
 ) -> str:
     """Backfill one capture parent row; return its outcome."""
     doc = doc_store.get(doc_id)
-    skip, stale = _skip_outcome(doc, stale_versions=stale_versions)
+    skip, record = _planned_record(
+        registry, doc, index=index, root=root, stale_versions=stale_versions
+    )
     if skip is not None:
         return skip
-    assert doc is not None  # _skip_outcome returns VANISHED for None
-    session_id = _metadata(doc).get("session_id")
-    if not isinstance(session_id, str) or not session_id:
-        return TRANSCRIPT_MISSING
-    failed, record = _computed_record(registry, list(index.get(session_id, ())), root)
-    if failed is not None:
-        return failed
-    assert record is not None  # no outcome means a record
+    assert doc is not None  # no outcome means a row
+    assert record is not None  # and a record
+    stale = _record_state(_metadata(doc)) == "stale"
     if apply:
-        # Read again right before the write: a record the sweep wrote while
-        # this one read the transcripts is kept, and the bag written is the
-        # row's current one with one key added.
-        fresh = doc_store.get(doc_id)
-        skip, stale = _skip_outcome(fresh, stale_versions=stale_versions)
-        if skip is not None:
-            return skip
-        assert fresh is not None
-        metadata = {**_metadata(fresh), DOMAIN_RESOLUTION_KEY: record}
-        put_document(
+        skip, stale = _write_record(
             doc_store,
             vector_store,
             doc_id,
-            fresh["content"],
-            metadata,
-            preserve_updated_at=True,
+            record,
+            stale_versions=stale_versions,
+            report=report,
         )
-        if "chunk_count" in metadata:
-            vector = VECTOR_CHUNKED
-        else:
-            vector = sync_vector_metadata_outcome(
-                vector_store, doc_id, metadata, keys=(DOMAIN_RESOLUTION_KEY,)
-            )
-        _bump(report.vector_rows, vector)
+        if skip is not None:
+            return skip
     report.tally(record)
     if stale:
         report.stale_replaced += 1
@@ -362,9 +483,11 @@ __all__ = [
     "ALREADY_RECORDED",
     "AMBIGUOUS",
     "BACKFILLED_KEY",
+    "EPHEMERAL",
     "ERROR",
     "OUTCOMES",
     "REDACTED",
+    "STALE_KEPT",
     "STALE_VERSION",
     "TRANSCRIPT_MISSING",
     "VANISHED",
