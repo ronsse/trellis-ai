@@ -25,6 +25,36 @@ scan order) decides, because a later grade is the grader's revised view and
 taking one row keeps each pack counted once. Packs with more than one verdict
 row, and those whose rows disagree, are counted in ``limits``.
 
+**What was helpful.** An unanswered pack is split three ways, the three
+summing to ``unanswered``: *helpful cited* when at least one item the pack
+served is named helpful by feedback on that pack, *none helpful* when it
+served items and none of them is, *empty* when it served nothing. Helpful
+cited is an upper bound on partly answered packs, not a count of them: a
+grader can name one tangential item helpful in a pack it rates off-topic.
+``unanswered_helpful_cited_single`` counts the helpful-cited packs whose
+served items include exactly one named helpful, the weakest such evidence.
+The helpful ids
+are the union over every row naming the pack, as the unhelpful ids are, not
+the deciding row's alone. A helpful id is a claim about one item, not about
+the pack, and a later row does not withdraw it: the governed family
+(``trellis curate feedback``, ``POST /feedback``) carries no item ids at
+all, so a deciding governed row would otherwise erase what an earlier row
+said. An id named helpful that the pack did not serve never puts a pack in
+helpful cited, since only the pack's own items can be what it answered with. The
+same union counts ``limits.answered_without_helpful``: answered packs where
+no served item is named helpful, which includes every answered pack graded
+only through the governed family.
+
+**Contradicting rows.** ``limits.decided_success_contradicts_rating`` counts
+deciding rows carrying both fields where ``success`` is not what ``rating``
+gives at the threshold. :meth:`~trellis.feedback.models.PackFeedback.from_agent_signal`
+(MCP ``record_feedback``, ``POST /packs/{pack_id}/feedback``, the SDK) keeps
+an explicit ``success`` as sent beside an explicit ``rating``, and a rating
+derived from an even split of cited ids is ``0.5`` with ``success=False``;
+the governed handler always derives ``success`` from ``rating`` and cannot
+contradict it. The verdict still reads ``success`` first; only the count is
+new.
+
 **Grouping key.** Chosen by ``group_by``; no embedding or model is consulted
 in any mode.
 
@@ -164,6 +194,11 @@ _LIMIT_STATEMENTS: tuple[str, ...] = (
         "A pack from a build that wrote no injected_items rows reads as "
         "having served nothing (unanswered_empty)."
     ),
+    (
+        "unanswered_none_helpful and answered_without_helpful mean no "
+        "grader named a served item helpful; the CLI and POST /feedback "
+        "family names no items, so a pack graded only that way lands there."
+    ),
 )
 
 
@@ -178,6 +213,13 @@ class IntentGroup(TrellisModel):
     answered: int = 0
     ungraded: int = 0
     unanswered_empty: int = 0
+    #: With ``unanswered_empty``, a partition of ``unanswered`` by whether a
+    #: served item was named helpful. Helpful cited is an upper bound on
+    #: partly answered packs, not a count of them.
+    unanswered_helpful_cited: int = 0
+    #: The helpful-cited packs with exactly one served item named helpful.
+    unanswered_helpful_cited_single: int = 0
+    unanswered_none_helpful: int = 0
     unanswered_named_unhelpful: int = 0
     unanswered_not_named_unhelpful: int = 0
     mean_rating: float | None = None
@@ -208,6 +250,10 @@ class UnansweredTotals(TrellisModel):
     unanswered: int = 0
     answered: int = 0
     ungraded: int = 0
+    unanswered_helpful_cited: int = 0
+    unanswered_helpful_cited_single: int = 0
+    unanswered_none_helpful: int = 0
+    unanswered_empty: int = 0
 
 
 class UnansweredLimits(TrellisModel):
@@ -224,6 +270,8 @@ class UnansweredLimits(TrellisModel):
     feedback_without_verdict: int = 0
     packs_with_multiple_verdicts: int = 0
     packs_with_conflicting_verdicts: int = 0
+    answered_without_helpful: int = 0
+    decided_success_contradicts_rating: int = 0
     groups_hidden_below_min: int = 0
     groups_beyond_top: int = 0
     statements: list[str] = Field(default_factory=lambda: list(_LIMIT_STATEMENTS))
@@ -319,6 +367,9 @@ class _Pack:
     served: frozenset[str]
     verdicts: list[Verdict] = field(default_factory=list)
     unhelpful: set[str] = field(default_factory=set)
+    helpful: set[str] = field(default_factory=set)
+    #: Scan indices of verdict rows whose ``success`` contradicts ``rating``.
+    contradicting: set[int] = field(default_factory=set)
 
 
 def summarize_unanswered_intents(
@@ -404,6 +455,10 @@ def summarize_unanswered_intents(
         totals.unanswered += group.unanswered
         totals.answered += group.answered
         totals.ungraded += group.ungraded
+        totals.unanswered_helpful_cited += group.unanswered_helpful_cited
+        totals.unanswered_helpful_cited_single += group.unanswered_helpful_cited_single
+        totals.unanswered_none_helpful += group.unanswered_none_helpful
+        totals.unanswered_empty += group.unanswered_empty
 
     groups.sort(key=lambda g: g.key)
     groups.sort(key=lambda g: g.last_seen or "", reverse=True)
@@ -498,10 +553,13 @@ def _attach_feedback(
             limits.feedback_outside_scan += 1
             continue
         pack.unhelpful.update(row.unhelpful_item_ids)
+        pack.helpful.update(row.helpful_item_ids)
         verdict = row_verdict(row)
         if verdict is None:
             limits.feedback_without_verdict += 1
             continue
+        if _contradicts(row):
+            pack.contradicting.add(index)
         pack.verdicts.append((_as_utc(event.occurred_at), index, verdict, row.rating))
 
 
@@ -558,24 +616,49 @@ def _count_verdict(
         limits.packs_with_multiple_verdicts += 1
         if len({verdict for _, _, verdict, _ in pack.verdicts}) > 1:
             limits.packs_with_conflicting_verdicts += 1
-    _, _, answered, rating = decided
+    _, index, answered, rating = decided
+    if index in pack.contradicting:
+        limits.decided_success_contradicts_rating += 1
     group.graded += 1
     if rating is not None:
         group.rated_packs += 1
         rating_sums[pack.key] = rating_sums.get(pack.key, 0.0) + rating
+    served_helpful = pack.served & pack.helpful
     if answered:
         group.answered += 1
+        if not served_helpful:
+            limits.answered_without_helpful += 1
         return
     group.unanswered += 1
     if examples > 0:
         # Packs arrive oldest first: keep the most recent ``examples``.
         group.example_pack_ids = [*group.example_pack_ids, pack.pack_id][-examples:]
+    _split_unanswered(group, pack, served_helpful=len(served_helpful))
+
+
+def _split_unanswered(group: IntentGroup, pack: _Pack, *, served_helpful: int) -> None:
+    """Count one unanswered pack in both splits of ``unanswered``."""
     if not pack.served:
         group.unanswered_empty += 1
-    elif pack.served & pack.unhelpful:
+        return
+    # Two independent splits of the served unanswered packs.
+    if served_helpful:
+        group.unanswered_helpful_cited += 1
+        if served_helpful == 1:
+            group.unanswered_helpful_cited_single += 1
+    else:
+        group.unanswered_none_helpful += 1
+    if pack.served & pack.unhelpful:
         group.unanswered_named_unhelpful += 1
     else:
         group.unanswered_not_named_unhelpful += 1
+
+
+def _contradicts(row: FeedbackRow) -> bool:
+    """Whether a row's ``success`` is not what its ``rating`` gives."""
+    if row.success is None or row.rating is None:
+        return False
+    return row.success is (row.rating < SUCCESS_RATING_THRESHOLD)
 
 
 def _clean(raw: Any) -> str | None:

@@ -4965,6 +4965,26 @@ item was named unhelpful) and `unanswered_not_named_unhelpful`, mean rating
 of the deciding rows, first and last seen, domains, intent families and
 example pack ids. Groups sort by unanswered count, then recency.
 
+A second split of the unanswered packs, which with `unanswered_empty` sums to
+`unanswered` in every group and in `totals`, separates a precision problem from
+a retrieval miss, as far as feedback can: `unanswered_helpful_cited` (at
+least one served item is named helpful, the pack still graded below the
+threshold; an upper bound on partly answered packs, not a count of them, since
+a grader can name one tangential item helpful in an off-topic pack), with
+`unanswered_helpful_cited_single` counting those that name exactly one served
+item helpful, and
+`unanswered_none_helpful` (items served, none named helpful). Helpful ids are
+the union over every row naming the pack, as unhelpful ids are, so a later
+governed grade, which carries no item ids, does not erase an earlier row's; an
+id the pack did not serve never counts. Two `limits` counters flag
+grading anomalies: `answered_without_helpful` (answered packs where no served
+item is named helpful, including every pack graded only through the governed
+family) and `decided_success_contradicts_rating` (deciding rows whose `success`
+is not what their `rating` gives at the threshold, which
+`PackFeedback.from_agent_signal` allows when a caller sends both, and when a
+rating derived from an even split of cited ids is `0.5`). The verdict still
+reads `success` first.
+
 Because agents rarely word a request the same way twice, intent grouping can
 leave almost every group with one pack. `--group-by domain` keys on the
 pack's recorded `domain` (a pack with none groups under `(no domain)`, counted
