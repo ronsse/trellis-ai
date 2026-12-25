@@ -155,9 +155,14 @@ class _PendingSession:
 class _SweepWrites:
     """What a sweep's checkpoints share, so several act as one write pass."""
 
-    #: Doc id of every record handed to the write seam so far. Reconciliation
-    #: must not see these; see :func:`reconcile_pass.adjudicate`.
-    flushed_doc_ids: set[str] = field(default_factory=set)
+    #: Doc id of every record this sweep created at the write seam: no row had
+    #: that id when it was first handed over. Reconciliation must not see
+    #: these; see :func:`reconcile_pass.adjudicate`.
+    created_doc_ids: set[str] = field(default_factory=set)
+    #: Doc id of every record this sweep only put again: a row with that id was
+    #: stored before the sweep (a parent whose chunks never landed). It existed
+    #: when the sweep began, so reconciliation still judges it (#1417).
+    reput_doc_ids: set[str] = field(default_factory=set)
     #: Doc id of every target a checkpoint stale-marked. Reconciliation still
     #: judges these, as the current rows they were when the sweep began; see
     #: :func:`reconcile_pass.adjudicate`.
@@ -473,7 +478,8 @@ def run_capture(
                         id_prefix=id_prefix,
                         reconcile_enabled=reconcile_enabled,
                         dry_run=dry_run,
-                        hidden_doc_ids=writes.flushed_doc_ids,
+                        hidden_doc_ids=writes.created_doc_ids,
+                        reput_doc_ids=writes.reput_doc_ids,
                         swept_superseded=writes.superseded_doc_ids,
                         judge_system_prompt=judge_system_prompt,
                         judge_completion_tokens=judge_completion_tokens,
@@ -1160,6 +1166,7 @@ def _capture_session(
     reconcile_enabled: bool,
     dry_run: bool,
     hidden_doc_ids: AbstractSet[str] = frozenset(),
+    reput_doc_ids: AbstractSet[str] = frozenset(),
     swept_superseded: AbstractSet[str] = frozenset(),
     judge_system_prompt: str | None = None,
     judge_completion_tokens: int | None = None,
@@ -1258,6 +1265,7 @@ def _capture_session(
             report=report,
             dry_run=dry_run,
             hidden_doc_ids=hidden_doc_ids,
+            reput_doc_ids=reput_doc_ids,
             swept_superseded=swept_superseded,
         )
     for candidate in survivors:
@@ -1439,9 +1447,10 @@ def _checkpoint(
     skips the supersessions, the pairs and the watermark here.
     """
     records = [record for session in batch for record in session.records]
-    # Hidden from reconciliation from here on, whether or not the write
-    # succeeds: a half-written document is as much this sweep's own as a whole.
-    writes.flushed_doc_ids.update(record.doc_id for record in records)
+    # A created id is hidden from reconciliation from here on, whether or not
+    # the write succeeds: a half-written document is as much this sweep's own
+    # as a whole. A re-put id stays visible (#1417).
+    _sort_written_ids(registry, records, writes)
     failed: dict[int, Exception] = {}
     #: Sessions every one of whose records landed (or that had none to write).
     complete: list[_PendingSession] = []
@@ -1491,6 +1500,35 @@ def _checkpoint(
         discards=discards,
         distill_model_id=distill_model_id,
     )
+
+
+def _sort_written_ids(
+    registry: StoreRegistry, records: list[SyncRecord], writes: _SweepWrites
+) -> None:
+    """File each record's doc id as created or put again, before it is written.
+
+    Read once per id, the first time the sweep hands it over, so an id this
+    sweep created stays created when a later session writes it again. A row
+    stored under the id already means the sweep is putting a pre-sweep capture
+    again; a single pass would have judged later sessions against it, so it is
+    not hidden (#1417). A read that raises files the id as created, which
+    hides it, as every handed-over id was before.
+    """
+    doc_store = registry.knowledge.document_store
+    for record in records:
+        doc_id = record.doc_id
+        if doc_id in writes.created_doc_ids or doc_id in writes.reput_doc_ids:
+            continue
+        try:
+            stored = doc_store.get(doc_id) is not None
+        except Exception as exc:
+            logger.warning(
+                "capture_written_id_unread",
+                doc_id=doc_id,
+                error_type=type(exc).__name__,
+            )
+            stored = False
+        (writes.reput_doc_ids if stored else writes.created_doc_ids).add(doc_id)
 
 
 def _advance(
