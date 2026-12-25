@@ -154,7 +154,7 @@ class TestCacheWindows:
     """A success is reused for the long window, a failure only the short one."""
 
     def test_the_failure_window_is_shorter_than_the_success_window(self) -> None:
-        assert 0 < stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS
+        assert stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS > 0
         assert (
             stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS < stamp_mod.VOCABULARY_TTL_SECONDS
         )

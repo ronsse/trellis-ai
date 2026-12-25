@@ -39,7 +39,7 @@ _STATE_KEY = "graph_seed_namespaces_state"
 
 
 @pytest.fixture(autouse=True)
-def _temp_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> StoreRegistry:
+def temp_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> StoreRegistry:
     data_dir = tmp_path / "data"
     stores_dir = data_dir / "stores"
     stores_dir.mkdir(parents=True)
@@ -131,12 +131,12 @@ class TestAnalyzeValue:
         )
 
     def test_counts_fallback_packs_in_json_and_prints_one_line(
-        self, _temp_stores: StoreRegistry
+        self, temp_stores: StoreRegistry
     ) -> None:
-        _emit_pack(_temp_stores, "p0", GRAPH_SEED_NAMESPACES_INVALID)
-        _emit_pack(_temp_stores, "p1", GRAPH_SEED_NAMESPACES_INVALID)
-        _emit_pack(_temp_stores, "p2", None)
-        _emit_pack(_temp_stores, "p3", "some_later_state")
+        _emit_pack(temp_stores, "p0", GRAPH_SEED_NAMESPACES_INVALID)
+        _emit_pack(temp_stores, "p1", GRAPH_SEED_NAMESPACES_INVALID)
+        _emit_pack(temp_stores, "p2", None)
+        _emit_pack(temp_stores, "p3", "some_later_state")
         result = self._value("--format", "json")
         assert result.exit_code == 0, result.output
         data = json.loads(result.stdout)
@@ -148,9 +148,9 @@ class TestAnalyzeValue:
         assert "2" in lines[0].split()
 
     def test_zero_and_no_line_when_no_pack_fell_back(
-        self, _temp_stores: StoreRegistry
+        self, temp_stores: StoreRegistry
     ) -> None:
-        _emit_pack(_temp_stores, "p0", None)
+        _emit_pack(temp_stores, "p0", None)
         result = self._value("--format", "json")
         assert result.exit_code == 0, result.output
         assert json.loads(result.stdout)["graph_seed_namespaces_fallback_packs"] == 0

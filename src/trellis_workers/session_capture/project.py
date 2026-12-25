@@ -189,28 +189,34 @@ def _no_project_reason(directory: PurePosixPath) -> str | None:
     return None
 
 
+def _read_git_file(git_file: Path) -> str | None:
+    """The start of a ``.git`` file, or ``None`` when it is not a readable file.
+
+    Only a regular file is read, a symlink to one included. A FIFO or device
+    would block a plain ``open`` where no wrapper can catch it, so the open is
+    non-blocking and the descriptor itself is checked again, closing the gap
+    between the ``stat`` and the ``open``.
+    """
+    try:
+        if not stat.S_ISREG(git_file.stat().st_mode):
+            return None  # a plain repository's directory, or anything odd
+        fd = os.open(git_file, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None  # replaced by something else since the stat
+            return handle.read(_GIT_FILE_MAX_BYTES)
+    except (OSError, UnicodeDecodeError):
+        return None  # no repository, or unreadable
+
+
 def _worktree_repository(directory: PurePosixPath) -> PurePosixPath | None:
     """The repository a worktree belongs to, from its path or its ``.git`` file."""
     parts = directory.parts
     for index in range(1, len(parts) - 1):
         if parts[index] == ".claude" and parts[index + 1] == "worktrees":
             return PurePosixPath(*parts[:index])
-    git_file = Path(directory, ".git")
-    try:
-        # Only a regular file is read, a symlink to one included. A FIFO or
-        # device would block a plain ``open`` where no wrapper can catch it,
-        # so the open is non-blocking and the descriptor itself is checked
-        # again, closing the gap between the ``stat`` and the ``open``.
-        if not stat.S_ISREG(os.stat(git_file).st_mode):
-            return None  # a plain repository's directory, or anything odd
-        fd = os.open(git_file, os.O_RDONLY | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return None  # replaced by something else since the stat
-            text = handle.read(_GIT_FILE_MAX_BYTES)
-    except (OSError, UnicodeDecodeError):
-        return None  # no repository, or unreadable
-    if not text.startswith("gitdir:"):
+    text = _read_git_file(Path(directory, ".git"))
+    if text is None or not text.startswith("gitdir:"):
         return None
     target = text.removeprefix("gitdir:").strip()
     # git 2.48+ may write a relative gitdir, relative to the worktree.
