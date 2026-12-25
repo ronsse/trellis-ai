@@ -346,6 +346,16 @@ class TestTheJoin:
         doc_id = _capture_without_record(
             registry, tmp_path, monkeypatch, str(launch), memory_tag="e"
         )
+        # Another session's transcript stays, so a join that fell back to
+        # "some transcript" instead of this capture's own would find one.
+        other = _capture_without_record(
+            registry,
+            tmp_path,
+            monkeypatch,
+            str(_launch(tmp_path, "gadget-app")),
+            memory_tag="e2",
+            session="sess-fake-other",
+        )
         (
             _root(tmp_path) / encode_project_dir(str(launch)) / "sess-fake-0001.jsonl"
         ).unlink()
@@ -353,8 +363,9 @@ class TestTheJoin:
         report = _run(registry, tmp_path, apply=True)
 
         assert report.outcomes[TRANSCRIPT_MISSING] == 1
-        assert report.outcomes[WRITTEN] == 0
+        assert report.outcomes[WRITTEN] == 1
         assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
+        assert DOMAIN_RESOLUTION_KEY in _doc(registry, other)["metadata"]
 
     def test_a_capture_with_no_session_id_is_missing(
         self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
