@@ -305,6 +305,20 @@ class TestSessionProject:
 
 
 class TestSweepRecords:
+    @pytest.fixture(autouse=True)
+    def _launch_dirs_are_not_ephemeral(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep the sweep from skipping these sessions as throwaway.
+
+        Each launch directory is under ``tmp_path``, and the sweep skips a
+        session whose project directory encodes a path under the system temp
+        root. On CI ``tmp_path`` is under ``/tmp``, so without this every
+        session here is skipped before a capture is written.
+        """
+        monkeypatch.setattr(
+            "trellis_workers.session_capture.capture.is_ephemeral_project",
+            lambda _path, _root: False,
+        )
+
     def test_a_capture_records_its_project_and_keeps_domain_unset(
         self, registry: StoreRegistry, tmp_path: Path
     ) -> None:
