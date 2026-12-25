@@ -74,6 +74,16 @@ _SPEAKER_LABELS = {
 }
 
 
+#: The speaker names a conversation's extraction pass hands the memory draft
+#: policy (#299): the turn labels this reader renders, plus "Unknown" for an
+#: unrecognised sender. Shared with ``trellis admin reextract-memories``, so a
+#: repaired conversation is extracted under the same participant filter.
+CONVERSATION_PARTICIPANT_NAMES: tuple[str, ...] = (
+    *sorted(set(_SPEAKER_LABELS.values())),
+    "Unknown",
+)
+
+
 def conversation_doc_id(source_system: str, conversation_id: str) -> str:
     """Stable doc id for a conversation — keyed on its own uuid."""
     return f"conversation:{source_system}:{conversation_id}"
@@ -152,10 +162,7 @@ def sync_conversations(
         # unrecognised senders) — the extraction draft policy drops
         # person-typed drafts naming a speaker (#299): a conversation's
         # participants are its frame, not its subject matter.
-        extraction_participant_names=(
-            *sorted(set(_SPEAKER_LABELS.values())),
-            "Unknown",
-        ),
+        extraction_participant_names=CONVERSATION_PARTICIPANT_NAMES,
         detect_moves=False,
         initial_warnings=warnings,
     )

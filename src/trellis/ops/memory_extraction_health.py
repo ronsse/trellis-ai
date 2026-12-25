@@ -286,7 +286,9 @@ def lost_memory_documents(
     return _lost_since(event_log, since=since, limit=limit)
 
 
-def _lost_since(event_log: EventLog, *, since: datetime, limit: int) -> LostMemoryDocuments:
+def _lost_since(
+    event_log: EventLog, *, since: datetime, limit: int
+) -> LostMemoryDocuments:
     """Read the loss rows since ``since`` and clear the repaired documents."""
     scan = scan_events(
         event_log,
