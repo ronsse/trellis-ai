@@ -1134,17 +1134,25 @@ def _print_value_axis(title: str, cells: list[Any], *, minimum: int) -> None:
     console.print(table)
 
 
-def _print_graph_selection_axis(cells: list[Any], *, minimum: int) -> None:
-    """Render citations per serving by ``graph_selection``, every ``n`` shown.
+def _print_graph_selection_axis(
+    cells: list[Any],
+    *,
+    minimum: int,
+    title: str = "Citations per serving by graph selection",
+    key_column: str = "graph_selection",
+) -> None:
+    """Render citations per serving by a graph bucket, every ``n`` shown.
 
-    Unlike the token axes this counts servings, and prints the raw counts
-    for a thin bucket too: only its rates are refused. Every bucket prints,
-    including an empty one, so the buckets visibly sum to the total.
+    ``graph_selection`` by default; ``by_graph_seed_namespace`` passes its own
+    ``title`` and ``key_column``. Unlike the token axes this counts servings,
+    and prints the raw counts for a thin bucket too: only its rates are
+    refused. Every bucket prints, including an empty one, so the buckets
+    visibly sum to the total.
     """
     if not any(cell.servings for cell in cells):
         return
-    table = Table(title="Citations per serving by graph selection")
-    table.add_column("graph_selection", style="cyan")
+    table = Table(title=title)
+    table.add_column(key_column, style="cyan")
     table.add_column("packs (n)", justify="right")
     table.add_column("servings (n)", justify="right")
     table.add_column("helpful", justify="right")
@@ -2419,6 +2427,12 @@ def value(
         _print_value_axis(title, cells, minimum=report.min_attributed_packs)
     _print_graph_selection_axis(
         report.by_graph_selection, minimum=report.min_attributed_packs
+    )
+    _print_graph_selection_axis(
+        report.by_graph_seed_namespace,
+        minimum=report.min_attributed_packs,
+        title="Citations per serving by graph seed namespace",
+        key_column="graph_seed_namespace",
     )
     _print_tier_axis(report.by_tier, minimum=report.min_attributed_packs)
     _print_implicit_block(report.implicit)

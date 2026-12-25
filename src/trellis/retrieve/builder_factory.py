@@ -23,15 +23,18 @@ exactly as the old ``None`` did.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import structlog
 
 from trellis.core.knobs import resolve_body_items, resolve_excerpt_max_chars
+from trellis.core.settings_registry import parse_member_list
 from trellis.core.write_config import WriteBehaviourConfig
+from trellis.errors import ConfigError
 from trellis.ops import ParameterRegistry
 from trellis.ops.domain_resolution import domain_resolution_record
 from trellis.retrieve.authority_rank import resolve_authority_rank_config
@@ -50,6 +53,7 @@ from trellis.retrieve.pack_builder import (
 from trellis.retrieve.relevance_cutoff import resolve_relevance_cutoff_config
 from trellis.retrieve.rerankers import build_reranker
 from trellis.retrieve.strategies import (
+    DEFAULT_SEED_NAMESPACES,
     GRAPH_STRATEGY_NAME,
     NamespaceSeedExtractor,
     build_strategies,
@@ -110,6 +114,56 @@ GRAPH_SEEDING_ENV = "TRELLIS_GRAPH_SEEDING"
 #: Deliberately the same spelling as the setting name so a reader never has
 #: to map between the two.
 GRAPH_SEEDING_SETTING = "graph_seeding"
+
+#: Which id namespaces :class:`~trellis.retrieve.strategies.NamespaceSeedExtractor`
+#: may seed from: a comma-separated subset of
+#: :data:`~trellis.retrieve.strategies.DEFAULT_SEED_NAMESPACES`. **Unset means
+#: that whole list**, and the extractor is built exactly as before.
+#:
+#: Narrowing the list changes which graph candidates exist, which
+#: ``trellis analyze replay`` cannot price, and nothing randomises seeding,
+#: so a roster change is measured before and after in ``trellis analyze
+#: value``: which seed namespace reached an item is recorded on it
+#: (:data:`~trellis.retrieve.strategies.GRAPH_SEED_NAMESPACE_KEY`) and split
+#: out there. A pack built under a non-default
+#: list says so in ``axes["graph_seed_namespaces"]`` and in
+#: ``PACK_ASSEMBLED.graph_seed_namespaces``.
+#:
+#: A bad value (an unknown name, an empty list, a non-string stored value)
+#: is refused loudly where it is *written*: ``validate_value``, so ``trellis
+#: admin settings set`` and the settings PUT reject it. Where it is *read*,
+#: at pack build, it falls back to the default list instead of raising,
+#: because this is a retrieval-tuning knob, not access enforcement, and the
+#: default list is the behaviour that shipped before it existed: a typo must
+#: not be able to take every pack down. The fallback is reported, never
+#: absorbed: one warning per distinct bad value per process (the value is
+#: never echoed), and every pack built that way carries
+#: :data:`GRAPH_SEED_NAMESPACES_INVALID` as
+#: ``axes["graph_seed_namespaces_state"]`` and
+#: ``PACK_ASSEMBLED.graph_seed_namespaces_state``. Names are normalised to
+#: the default list's order, so probe order never depends on how the
+#: operator spelled the list. Turning seeding off is
+#: :data:`GRAPH_SEEDING_ENV`'s job, not an empty list's; with seeding off
+#: the list is not read at all.
+#:
+#: Name aliases are not a namespace and this cannot turn them off: an alias
+#: is a governed binding of a word to one entity, checked against that
+#: entity on every probe, not an id-prefix guess, and a second off switch
+#: for part of seeding would make "is seeding on?" a two-variable question.
+GRAPH_SEED_NAMESPACES_ENV = "TRELLIS_GRAPH_SEED_NAMESPACES"
+
+#: Settings-store key for :data:`GRAPH_SEED_NAMESPACES_ENV` — see
+#: ``SettingSpec(name="graph_seed_namespaces")`` in
+#: :mod:`trellis.core.settings_registry`.
+GRAPH_SEED_NAMESPACES_SETTING = "graph_seed_namespaces"
+
+#: The ``graph_seed_namespaces_state`` marker on a pack whose configured
+#: namespace list was unusable, so it was built with the default list.
+GRAPH_SEED_NAMESPACES_INVALID = "invalid_fallback_default"
+
+#: Fingerprints of the bad values already warned about in this process, so
+#: the warning fires once per distinct value rather than once per pack.
+_WARNED_SEED_NAMESPACE_VALUES: set[str] = set()
 
 #: Opt-in for the graph axis's unseeded recency window (#961). Unset means
 #: **off**, the opposite default to :data:`GRAPH_SEEDING_ENV`.
@@ -175,6 +229,10 @@ class AxisReport(TypedDict):
     the one state whose note is dynamic rather than a fixed string from
     :data:`SEMANTIC_AXIS_NOTES` (Q5-A). ``graph`` is ``"ran"``, ``"failed"``,
     ``"unseeded_fallback_off"`` or ``"absent"`` (:func:`describe_axes`).
+    ``graph_seed_namespaces`` is present only when the graph axis seeds from
+    a namespace list other than the default (:data:`GRAPH_SEED_NAMESPACES_ENV`).
+    ``graph_seed_namespaces_state`` is present only when the configured list
+    was unusable and the default was used (:data:`GRAPH_SEED_NAMESPACES_INVALID`).
     """
 
     available: list[str]
@@ -184,6 +242,8 @@ class AxisReport(TypedDict):
     graph: str
     embedder_error_type: str | None
     embedder_setting: str | None
+    graph_seed_namespaces: NotRequired[list[str]]
+    graph_seed_namespaces_state: NotRequired[str]
 
 
 def build_pack_builder(
@@ -208,10 +268,13 @@ def build_pack_builder(
     excerpt_max_chars = resolve_excerpt_max_chars(settings)
     feedback_prior_config = resolve_feedback_prior_config(settings=settings)
     relevance_cutoff_config = resolve_relevance_cutoff_config(settings=settings)
+    seed_extractor, seed_namespaces_state = _build_seed_extractor_with_state(
+        registry, settings=settings
+    )
     strategies_result = build_strategies(
         registry,
         parameter_registry=param_registry,
-        graph_seed_extractor=_build_seed_extractor(registry, settings=settings),
+        graph_seed_extractor=seed_extractor,
         excerpt_max_chars=excerpt_max_chars,
         graph_recency_fallback=_graph_recency_fallback_enabled(settings),
     )
@@ -237,6 +300,7 @@ def build_pack_builder(
         # vocabulary a trace's domain resolves against, rides on
         # ``PACK_ASSEMBLED`` beside ``domain``. No reader uses it.
         domain_resolver=partial(domain_resolution_record, registry),
+        graph_seed_namespaces_state=seed_namespaces_state,
         # The pack-effect holdout (``TRELLIS_PACK_HOLDOUT_RATE``), read per
         # build like every surface's builder, so no surface escapes it.
         # ``env > settings > default`` (#settings-store PR 1/2): this is
@@ -312,10 +376,99 @@ def _build_seed_extractor(
     has nothing to be silently unsatisfied by — its read of the store is
     indexed and its miss case is the recency window that ran before.
     """
+    return _build_seed_extractor_with_state(registry, settings=settings)[0]
+
+
+def _build_seed_extractor_with_state(
+    registry: StoreRegistry, *, settings: dict[str, Any] | None = None
+) -> tuple[GraphSeedExtractor | None, str | None]:
+    """:func:`_build_seed_extractor`, plus the namespace-list marker.
+
+    The marker is :data:`GRAPH_SEED_NAMESPACES_INVALID` when the configured
+    list was unusable and the default was used, else ``None``. With seeding
+    off the list is not read, so it can neither warn nor mark.
+    """
     if not _graph_seeding_enabled(settings):
         logger.info("graph_seeding_disabled", env=GRAPH_SEEDING_ENV)
+        return None, None
+    namespaces, state = _resolve_seed_namespaces(settings)
+    store = registry.knowledge.graph_store
+    if namespaces is None:
+        return NamespaceSeedExtractor(store), state
+    return NamespaceSeedExtractor(store, namespaces=namespaces), state
+
+
+def _raw_seed_namespaces(
+    settings: Mapping[str, Any] | None,
+) -> tuple[str, Any] | None:
+    """``(source, raw)`` for the namespace list, env > settings, or ``None``."""
+    raw = os.environ.get(GRAPH_SEED_NAMESPACES_ENV, "")
+    if raw.strip():
+        return GRAPH_SEED_NAMESPACES_ENV, raw
+    stored = (settings or {}).get(GRAPH_SEED_NAMESPACES_SETTING)
+    if stored is None:
         return None
-    return NamespaceSeedExtractor(registry.knowledge.graph_store)
+    return GRAPH_SEED_NAMESPACES_SETTING, stored
+
+
+def _resolve_seed_namespaces(
+    settings: Mapping[str, Any] | None = None,
+) -> tuple[tuple[str, ...] | None, str | None]:
+    """The namespace list a pack build uses, and its marker; never raises.
+
+    ``(None, None)`` when unset, ``(names, None)`` for a usable value, and
+    ``(None, GRAPH_SEED_NAMESPACES_INVALID)`` for an unusable one, which
+    also logs one warning per distinct value per process, naming the
+    setting and never the value.
+    """
+    try:
+        return _graph_seed_namespaces(settings), None
+    except ConfigError:
+        found = _raw_seed_namespaces(settings)
+        source = found[0] if found else GRAPH_SEED_NAMESPACES_SETTING
+        fingerprint = hashlib.sha256(repr(found).encode()).hexdigest()
+        if fingerprint not in _WARNED_SEED_NAMESPACE_VALUES:
+            _WARNED_SEED_NAMESPACE_VALUES.add(fingerprint)
+            logger.warning(
+                "graph_seed_namespaces_invalid_fallback_default",
+                setting=source,
+                fallback=list(DEFAULT_SEED_NAMESPACES),
+            )
+        return None, GRAPH_SEED_NAMESPACES_INVALID
+
+
+def _graph_seed_namespaces(
+    settings: Mapping[str, Any] | None = None,
+) -> tuple[str, ...] | None:
+    """Read :data:`GRAPH_SEED_NAMESPACES_ENV` strictly, env > settings > ``None``.
+
+    ``None`` means unset on both sides: the caller builds the extractor
+    with its own default, untouched. A blank env value is unset, as for
+    the other knobs here. A set value is parsed by
+    :func:`~trellis.core.settings_registry.parse_member_list` against
+    :data:`~trellis.retrieve.strategies.DEFAULT_SEED_NAMESPACES`; an unknown
+    name, an empty list or a non-string stored value raises
+    :class:`~trellis.errors.ConfigError`. The pack build reads through
+    :func:`_resolve_seed_namespaces`, which turns that into the default
+    list plus a marker.
+    """
+    found = _raw_seed_namespaces(settings)
+    if found is None:
+        return None
+    source, raw = found
+    if not isinstance(raw, str):
+        msg = f"{source} must be a string"
+        raise ConfigError(msg, setting=source)
+    try:
+        return parse_member_list(source, raw, DEFAULT_SEED_NAMESPACES)
+    except ValueError as exc:
+        # A fixed message, not ``str(exc)``: the parse error echoes the
+        # operator's value, and a ConfigError message reaches REST and MCP.
+        msg = (
+            f"{source} must be a non-empty comma-separated subset of "
+            f"{list(DEFAULT_SEED_NAMESPACES)!r}"
+        )
+        raise ConfigError(msg, setting=source) from exc
 
 
 def _graph_seeding_enabled(settings: dict[str, Any] | None = None) -> bool:
@@ -482,6 +635,11 @@ def describe_axes(
     * **available but did not run** — the strategy raised during *this*
       build; ``PACK_ASSEMBLED.strategy_failures`` carries the exception.
 
+    ``graph_seed_namespaces`` is added, and only then, when the builder's
+    graph axis seeds from a non-default namespace list
+    (:attr:`PackBuilder.graph_seed_namespaces`), so packs from before and
+    after a roster change are told apart from the pack alone.
+
     The graph axis has one more outcome of its own, ``graph``: it ran and
     served nothing because no seed resolved and the recency window is off
     (``"unseeded_fallback_off"``, #961). It is in ``ran`` — the axis did
@@ -539,7 +697,7 @@ def describe_axes(
             )
     elif SEMANTIC_AXIS in failed:
         semantic_state = "failed"
-    return {
+    report: AxisReport = {
         "available": available,
         "ran": ran,
         "failed": failed,
@@ -548,6 +706,20 @@ def describe_axes(
         "embedder_error_type": embedder_error_type,
         "embedder_setting": embedder_setting,
     }
+    # Only a non-default list is named, so a default pack's block keeps its
+    # shape. Withheld from a public-only caller with the rest of the graph
+    # axis. Read defensively: a test double's attribute is not a list.
+    seed_namespaces = getattr(builder, "graph_seed_namespaces", None)
+    if (
+        not public_only
+        and isinstance(seed_namespaces, list)
+        and all(isinstance(n, str) for n in seed_namespaces)
+    ):
+        report["graph_seed_namespaces"] = list(seed_namespaces)
+    seed_state = getattr(builder, "graph_seed_namespaces_state", None)
+    if not public_only and isinstance(seed_state, str):
+        report["graph_seed_namespaces_state"] = seed_state
+    return report
 
 
 #: Human sentence per :func:`describe_axes` ``semantic`` state. Empty for
@@ -590,6 +762,8 @@ __all__ = [
     "GET_LESSONS_PACK_EVENT_ENV",
     "GRAPH_RECENCY_FALLBACK_ENV",
     "GRAPH_SEEDING_ENV",
+    "GRAPH_SEED_NAMESPACES_ENV",
+    "GRAPH_SEED_NAMESPACES_INVALID",
     "PACK_PROVENANCE_LINE_ENV",
     "PACK_PROVENANCE_LINE_SETTING",
     "SEMANTIC_AXIS",
