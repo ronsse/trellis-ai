@@ -156,8 +156,7 @@ class TestCacheWindows:
     def test_the_failure_window_is_shorter_than_the_success_window(self) -> None:
         assert 0 < stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS
         assert (
-            stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS
-            < stamp_mod.VOCABULARY_TTL_SECONDS
+            stamp_mod.VOCABULARY_FAILURE_TTL_SECONDS < stamp_mod.VOCABULARY_TTL_SECONDS
         )
 
     def test_a_success_is_reused_until_the_success_window_ends(

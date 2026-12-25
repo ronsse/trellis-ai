@@ -286,6 +286,69 @@ class TestSessionProject:
             pytest.fail("session_project blocked on a FIFO at <launch>/.git")
         assert found == [SessionProject("widget-app", PROJECT_FROM_CWD)]
 
+    def test_a_symlink_to_a_gitdir_file_reads_the_repository(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "code" / "widget-app"
+        (repo / ".git" / "worktrees" / "fix-branch").mkdir(parents=True)
+        real = tmp_path / "elsewhere" / "fix-branch.git"
+        real.parent.mkdir()
+        real.write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'fix-branch'}\n")
+        launch = tmp_path / "trees" / "fix-branch"
+        launch.mkdir(parents=True)
+        (launch / ".git").symlink_to(real)
+        root = tmp_path / "projects"
+        assert session_project(_session(root, str(launch)), root) == SessionProject(
+            "widget-app", PROJECT_FROM_WORKTREE
+        )
+
+    @staticmethod
+    def _run_unblocked(path: Path, root: Path, fifo: Path) -> list[SessionProject]:
+        found: list[SessionProject] = []
+        worker = threading.Thread(
+            target=lambda: found.append(session_project(path, root)), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=5)
+        if worker.is_alive():
+            # Unblock the reader so the test process can exit, then fail.
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+            pytest.fail("session_project blocked on a FIFO behind <launch>/.git")
+        return found
+
+    def test_a_symlink_to_a_fifo_does_not_block(self, tmp_path: Path) -> None:
+        launch = tmp_path / "code" / "widget-app"
+        launch.mkdir(parents=True)
+        fifo = tmp_path / "pipe"
+        os.mkfifo(fifo)
+        (launch / ".git").symlink_to(fifo)
+        root = tmp_path / "projects"
+        found = self._run_unblocked(_session(root, str(launch)), root, fifo)
+        assert found == [SessionProject("widget-app", PROJECT_FROM_CWD)]
+
+    def test_a_fifo_swapped_in_after_the_stat_does_not_block(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The ``stat`` saw a regular file; the ``open`` meets a FIFO."""
+        launch = tmp_path / "code" / "widget-app"
+        launch.mkdir(parents=True)
+        git_file = launch / ".git"
+        os.mkfifo(git_file)
+        regular = tmp_path / "regular"
+        regular.write_text("not a gitdir\n")
+        real_stat = os.stat
+
+        def stale_stat(target: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if os.fspath(target) == os.fspath(git_file):
+                return real_stat(regular)
+            return real_stat(target, *args, **kwargs)
+
+        monkeypatch.setattr(project.os, "stat", stale_stat)
+        root = tmp_path / "projects"
+        found = self._run_unblocked(_session(root, str(launch)), root, git_file)
+        assert found == [SessionProject("widget-app", PROJECT_FROM_CWD)]
+
     def test_a_relative_cwd_is_refused(self, tmp_path: Path) -> None:
         root = tmp_path / "projects"
         path = _session(root, "widget-app", project_dir="widget-app")
