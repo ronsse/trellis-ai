@@ -64,8 +64,11 @@ NEW_UNANSWERED_KEYS = frozenset(
         "feedback_with_ignored_field",
     }
 )
+#: Value-report keys added after the goldens were captured, by later changes
+#: that are not about the ignored verdict; stripped beside it.
+LATER_VALUE_KEYS = frozenset({"graph_seed_namespaces_fallback_packs"})
 _NEW_BY_REPORT = {
-    "value": NEW_VALUE_KEYS,
+    "value": NEW_VALUE_KEYS | LATER_VALUE_KEYS,
     "memory_yield": NEW_YIELD_KEYS,
     "unanswered_intent": NEW_UNANSWERED_KEYS,
     "unanswered_domain": NEW_UNANSWERED_KEYS,

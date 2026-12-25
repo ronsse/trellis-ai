@@ -2450,6 +2450,13 @@ def value(
         title="Citations per serving by graph seed namespace",
         key_column="graph_seed_namespace",
     )
+    if report.graph_seed_namespaces_fallback_packs:
+        console.print(
+            f"  [yellow]{report.graph_seed_namespaces_fallback_packs} pack(s) "
+            "were built with the default graph seed namespaces because "
+            "TRELLIS_GRAPH_SEED_NAMESPACES was unusable "
+            "(graph_seed_namespaces_state: invalid_fallback_default)[/yellow]"
+        )
     _print_tier_axis(report.by_tier, minimum=report.min_attributed_packs)
     _print_implicit_block(report.implicit)
 

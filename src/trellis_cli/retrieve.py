@@ -10,6 +10,7 @@ import typer
 from rich.markup import escape
 
 from trellis.retrieve.builder_factory import (
+    GRAPH_SEED_NAMESPACES_INVALID,
     SEMANTIC_AXIS_NOTES,
     build_pack_builder,
     describe_axes,
@@ -213,6 +214,12 @@ def pack(
         # a list is a note the reader of a long list never reaches.
         if axis_note:
             console.print(f"  [yellow]{axis_note}[/yellow]")
+        if axes.get("graph_seed_namespaces_state") == GRAPH_SEED_NAMESPACES_INVALID:
+            console.print(
+                "  [yellow]Graph seed namespaces: TRELLIS_GRAPH_SEED_NAMESPACES "
+                "is unusable, so this pack was built with the default list "
+                "(graph_seed_namespaces_state: invalid_fallback_default).[/yellow]"
+            )
         note = format_withholding_note(withholding)
         if note:
             console.print(f"  [yellow]{note}[/yellow]")

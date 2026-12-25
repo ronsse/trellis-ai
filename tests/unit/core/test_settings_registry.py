@@ -221,6 +221,19 @@ class TestCatalogMembership:
             "no effect today" in first_sentence
         )
 
+    def test_seed_namespaces_disclose_their_switch_in_the_first_sentence(
+        self,
+    ) -> None:
+        """``graph_seed_namespaces`` is not read while ``graph_seeding`` is
+        off, so its description says so first, in the wording the inert
+        knobs above use, naming the switch it depends on.
+        """
+        spec = get_setting("graph_seed_namespaces")
+        assert spec is not None
+        first_sentence = spec.description.split(".")[0]
+        assert "no effect" in first_sentence
+        assert "graph_seeding is off" in first_sentence
+
     def test_enabled_setting_states_its_promotion_side_effect(self) -> None:
         """Enabling demotion alone is not inert: it is the gate that
         lets ``learning.candidate_auto_promote.mode`` be constructed as
