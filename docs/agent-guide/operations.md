@@ -6818,6 +6818,119 @@ coverage after the rejoin, and raise `trellis analyze holdout --limit` if it was
 
 ---
 
+### `trellis worker backfill-project-records`
+
+Backfill the project record (`metadata["domain_resolution"]`) onto session captures
+written before the capture sweep recorded it. The sweep never revisits an unchanged
+memory, so without this every older capture reads as `unrecorded` to anything that
+reads the record. **Dry run by default**; `--apply` writes.
+
+```bash
+trellis worker backfill-project-records [--apply] [--limit N] [--stale-versions] \
+    [--transcripts-root PATH] [--format text|json]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--apply` | off | Write the records. Without it nothing is written. |
+| `--limit N` | none | Write (or, in a dry run, count) at most `N` records, then stop (`limit_reached`). |
+| `--stale-versions` | off | Also rewrite a record whose rule version `v` is below the current `RULE_VERSION`, or that has none. Without it such a record is counted as `stale_version` and left alone. |
+| `--transcripts-root` | the sweep's | `TRELLIS_CAPTURE_TRANSCRIPTS_ROOT`, else `~/.claude/projects`. |
+| `--format` | `text` | `text` or `json`. |
+
+**The join.** A capture is a document whose id starts `capture:<source>:`
+(`TRELLIS_CAPTURE_SOURCE_SYSTEM`, as the sweep reads it); chunk rows are skipped. It is
+joined on its stored `metadata["session_id"]` to every transcript under the root whose
+file stem equals it, which is how the sweep derives a session id, sub-agent
+transcripts nested under their parent session included. Nothing else is read: never
+the capture's text, title or tags. No transcript, or no `session_id`:
+`transcript_missing`, and no record is written. A capture whose only matching
+transcripts sit under a temp-directory project (`is_ephemeral_project`, the sweep's
+own skip rule) is `ephemeral` and nothing is written; one with both a temp-directory
+transcript and another is `ambiguous`, because the capture may have come from either.
+Two or more transcripts with that stem: the record is written only if every one
+yields the same record, otherwise `ambiguous`. An existing record that is not usable
+(not a mapping, or with no `how`: what `analyze domains` already counts as
+unrecorded) is replaced like a missing one. The record is computed by
+the sweep's own function, so a session that names no project gets the same `none_*`
+record the sweep would write, and a launch directory that no longer exists reads
+`project_from: cwd_absent`. Every backfilled record also carries `"backfilled": true`.
+
+**`cwd_absent` is unverified.** The directory was gone when the record was computed,
+so nothing confirmed it was the project: a removed worktree resolves to its own
+directory name, not its repository's. A reader comparing projects should treat a
+`cwd_absent` record as unverified. For the same reason `--stale-versions` never
+replaces a capture-time record (one without `"backfilled": true`) with a `cwd_absent`
+one: that capture is counted `stale_kept` and left alone.
+
+**The write changes exactly one key, on each row.** It goes through
+`apply_derived_metadata` with no vector store: the row is re-read, `domain_resolution`
+is merged onto its current metadata, and it is written by `put_document` with the
+row's own content and `preserve_updated_at=True`, so the id, content, `content_hash`
+and `updated_at` are unchanged. Then `domain_resolution`, and only it, is mirrored
+onto the vector row by `sync_vector_metadata_outcome(keys=("domain_resolution",))`
+(the embedding is kept; `vector_rows` counts `synced`, `unchanged`, `absent` when the
+capture was never embedded, `chunked` for a chunked parent, `no_store`, or `failed`;
+a `failed` mirror leaves the document row `written` and the exit code unchanged, and
+`trellis admin resync-vector-metadata` repairs it). `put_document`'s own mirror is deliberately not used: it copies every
+mirrored key (`content_tags`, `auto_importance`, `lifecycle`, `data_classification`),
+so a vector row that had diverged from its document (an archive or noise tag that
+reached only the document) would be repaired and the semantic axis would serve
+differently. A divergent vector row keeps its divergence in every other key. The
+record goes on the parent row only, where the sweep puts it; chunk rows are not
+touched. A chunked capture's parent has no vector row and its chunks never carry the
+record (`vector_rows: chunked`). A redaction tombstone is not written (`redacted`). A
+second `--apply` writes nothing (`already_recorded`).
+
+**Concurrency: there is no compare-and-swap.** The record's state is checked on the
+first read and again on the re-read just before the write, so a record a sweep wrote
+meanwhile is kept. But the re-read and the write are two statements with no
+transaction between them (about 4 ms per row on SQLite), and any write to the same row
+inside that gap is lost, on the document row and, for `domain_resolution`, on the
+vector row; a redaction landing inside the store's own write is undone (the content
+comes back), not merely lost. Not only a capture sweep writes capture rows: the API and MCP processes
+read-then-put them at any time (supersession stamps, `apply_noise_tags`, label writes,
+retention archive, redaction, corrections). This is the same race class the repo
+already accepts for its metadata writers. Run `--apply` in a quiet period, and never
+alongside a bulk writer: a capture sweep, `analyze apply-noise-tags`, a retention
+prune, `admin resync-vector-metadata` or a classify refresh. A redaction that lands
+before the write is refused by the tombstone guard and counted `redacted`, not
+`error`, so it does not change the exit code.
+
+**Side effects every metadata writer shares.** A metadata-only put re-inserts the
+row's keyword-index entry, so two documents with tied scores can swap order in a raw
+store search. The capture scan pages by offset while other writers run, so a run
+concurrent with them can count a row twice (`already_recorded` the second time) or
+skip one; a second run picks up a skipped row.
+
+**Output.** `outcomes` counts every capture scanned in exactly one of this closed set:
+
+| Outcome | Meaning | Written |
+|---------|---------|---------|
+| `would_write` / `written` | Record computed; written with `--apply` | yes (`--apply`) |
+| `already_recorded` | Carries a current-version record | no |
+| `stale_version` | Carries an older-version record; `--stale-versions` not passed | no |
+| `stale_kept` | `--stale-versions`, but the capture-time record would become `cwd_absent` | no |
+| `ephemeral` | Only temp-directory transcripts match | no |
+| `transcript_missing` | No transcript matches, or no `session_id` | no |
+| `ambiguous` | Matching transcripts disagree, or mix temp-directory and other | no |
+| `redacted` | A redaction tombstone, read or landing before the write | no |
+| `vanished` | Deleted while the run went | no |
+| `error` | The record could not be computed, or the write raised | no |
+
+`stale_replaced` counts the writes that replaced a stale record. `by_how`,
+`by_project_from` and `by_resolved` count the records written (or that would be);
+project names appear only as those counts, and text output caps each line at ten
+buckets as `analyze domains` does. No path, session id or document id is printed. An
+`error` is logged as `capture_record_backfill_failed`; any error makes `status`
+`"partial"` and the exit code `1`, whatever `--format`.
+
+**Serving change: none.** The record is stripped at the serving boundary
+(`trellis.retrieve.servable`) and domain scoping reads `domain` alone, so packs are
+identical before and after `--apply`
+(`tests/unit/workers/session_capture/test_backfill_project_records.py::TestNothingServedChanges`).
+Running `--apply` on a deployment is still a metadata write to stored documents.
+
 ### `trellis-session-capture eval-judge`
 
 The first stage of the shared model-eval harness; to add another stage see [model-eval-stages.md](model-eval-stages.md).
