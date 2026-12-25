@@ -409,12 +409,13 @@ def _print_citation_scope_comparison(screen: Any) -> None:
         f" foreign project {cmp.unhelpful_foreign_project},"
         f" unknown side {cmp.unhelpful_unknown_side})"
     )
-    for label, ids in (
+    for label, demoted in (
         ("Demoted only under all", cmp.demoted_only_under_all),
         ("Demoted only under own_project", cmp.demoted_only_under_own_project),
     ):
-        console.print(f"  {label}: {len(ids)}")
-        for item_id in ids:
+        count = len(demoted)
+        console.print(f"  {label}: {count}")
+        for item_id in demoted:
             console.print(f"    - {escape(item_id)}")
 
 
