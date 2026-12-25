@@ -2871,8 +2871,11 @@ def unanswered_intents(
         console.print(f"  [yellow]window[/yellow] {escape(report.scan.note or '')}")
     console.print(
         f"  {totals.packs} pack(s) in {totals.groups} group(s): graded "
-        f"{totals.graded}, unanswered {totals.unanswered}, answered "
-        f"{totals.answered}, ungraded {totals.ungraded}"
+        f"{totals.graded}, unanswered {totals.unanswered} (helpful cited "
+        f"{totals.unanswered_helpful_cited}, "
+        f"{totals.unanswered_helpful_cited_single} of them one id; none helpful "
+        f"{totals.unanswered_none_helpful}, empty {totals.unanswered_empty}), "
+        f"answered {totals.answered}, ungraded {totals.ungraded}"
     )
     if not report.groups:
         console.print("  [dim]No group meets the thresholds.[/dim]")
@@ -2882,7 +2885,11 @@ def unanswered_intents(
         console.print(f"  {group.label}", markup=False, highlight=False)
         console.print(
             f"    unanswered {group.unanswered} of {group.graded} graded "
-            f"({group.packs} pack(s)): empty {group.unanswered_empty}, "
+            f"({group.packs} pack(s)): helpful cited "
+            f"{group.unanswered_helpful_cited} "
+            f"({group.unanswered_helpful_cited_single} one id), "
+            f"none helpful {group.unanswered_none_helpful}, "
+            f"empty {group.unanswered_empty}; "
             f"named unhelpful {group.unanswered_named_unhelpful}, "
             f"none named unhelpful {group.unanswered_not_named_unhelpful}; "
             f"mean rating {mean}; seen {escape(group.first_seen or '?')} to "
@@ -2906,7 +2913,9 @@ def unanswered_intents(
         f"naming a pack outside the scan; {lim.feedback_without_pack} naming no "
         f"pack; {lim.packs_with_conflicting_verdicts} of "
         f"{lim.packs_with_multiple_verdicts} multiply graded pack(s) "
-        "conflict.[/dim]"
+        f"conflict; {lim.answered_without_helpful} answered pack(s) with no "
+        f"served item named helpful; {lim.decided_success_contradicts_rating} "
+        "deciding row(s) whose success contradicts their rating.[/dim]"
     )
     for statement in lim.statements:
         console.print(f"  [dim]note: {escape(statement)}[/dim]")
