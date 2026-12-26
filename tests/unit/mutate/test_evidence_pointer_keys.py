@@ -152,6 +152,52 @@ class TestTheCorrectionNotes:
         assert pointer_key_refusal({key: "a"}, stored_metadata={key: "a"}) is None
 
 
+#: The capture sweep's project record, read by demotion (#1448). Spelled by hand.
+DOMAIN_RESOLUTION = "domain_resolution"
+RECORD = {"raw": "demo-project", "resolved": "demo-project", "how": "exact"}
+
+
+class TestTheDomainResolutionRecord:
+    @pytest.mark.parametrize("value", [RECORD, {}, None, "demo-project"], ids=str)
+    def test_strict_refuses_any_value_with_its_own_words(self, value):
+        refusal = pointer_key_refusal({DOMAIN_RESOLUTION: value}, strict=True)
+        assert refusal is not None
+        assert refusal.key == DOMAIN_RESOLUTION
+        assert refusal.message.startswith("metadata.domain_resolution may not be set")
+        assert "session-capture sweep" in refusal.message
+        assert "trellis worker backfill-project-records" in refusal.message
+        assert refusal.message.endswith("Nothing was written")
+
+    def test_the_restore_form_accepts_only_the_stored_record(self):
+        changed = {**RECORD, "resolved": "nowhere"}
+        assert pointer_key_refusal({DOMAIN_RESOLUTION: RECORD}) is not None
+        assert (
+            pointer_key_refusal(
+                {DOMAIN_RESOLUTION: RECORD},
+                stored_metadata={DOMAIN_RESOLUTION: changed},
+            )
+            is not None
+        )
+        assert (
+            pointer_key_refusal(
+                {DOMAIN_RESOLUTION: RECORD},
+                stored_metadata={DOMAIN_RESOLUTION: dict(RECORD)},
+            )
+            is None
+        )
+
+    def test_the_table_holds_the_keys_read_by_hand(self):
+        """Every refused key, from the writers' code, not from the table."""
+        assert frozenset(DOCUMENT_POINTER_REFUSALS) == {
+            "lifecycle",
+            "evidence_ref",
+            "correction_proposal_id",
+            "correction_of",
+            "correction_evidence_uri",
+            DOMAIN_RESOLUTION,
+        }
+
+
 def _command(args, *, target_id=None, idempotency_key=None):
     """The command a door builds from ``args``, as the doors build it."""
     return build_evidence_ingest_command_from_args(
