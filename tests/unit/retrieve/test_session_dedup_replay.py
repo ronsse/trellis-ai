@@ -77,7 +77,10 @@ def _token_bound_withholding_pack(
     )
     strategy.items = _ranked(["A", "B", "C", "D", "E", "F"])
     first = builder.build(
-        "walk", clearance="restricted", session_id="s1", budget=PackBudget(max_tokens=8000)
+        "walk",
+        clearance="restricted",
+        session_id="s1",
+        budget=PackBudget(max_tokens=8000),
     )
     strategy.items = _ranked(["N1", "N2", "C", "D", "N3", "N4", "N5", "N6"])
     second = builder.build(
@@ -113,7 +116,9 @@ def _walk_problem(payload: dict[str, Any]) -> str | None:
     admitted = pack_replay._walk(candidates, budget, payload.get("budget_max_items"))
     if admitted != {c.item_id for c in candidates if c.included}:
         return "walk_not_reproduced"
-    plan = pack_replay._plan_refill(payload, payload["rejected_items"], set(), (set(), set()))
+    plan = pack_replay._plan_refill(
+        payload, payload["rejected_items"], set(), (set(), set())
+    )
     return plan if isinstance(plan, str) else None
 
 
@@ -165,7 +170,7 @@ class TestWithheldStepRecord:
     def test_the_model_carries_the_same_step(
         self, log: SQLiteEventLog, tmp_path: Path
     ) -> None:
-        pack, payload = _token_bound_withholding_pack(log, tmp_path)
+        pack, _ = _token_bound_withholding_pack(log, tmp_path)
         steps = {s.item_id: s for s in pack.retrieval_report.budget_trace}
         assert steps["C"].withheld == SESSION_DEDUP_POINTER_REPEAT_REASON
         assert steps["N1"].withheld is None
@@ -288,7 +293,7 @@ def _random_session_log(
     log: SQLiteEventLog, tmp_path: Path, seed: int, body_items: int
 ) -> int:
     """Random sessions over a small id pool; returns the withholding packs."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - a fixed test population
     strategy = _Switchable()
     builder = PackBuilder(
         strategies=[strategy],  # type: ignore[list-item]
@@ -333,7 +338,9 @@ def _random_session_log(
 
 
 class TestRandomSessions:
-    @pytest.mark.parametrize(("seed", "body_items"), [(1, 1), (2, 2), (3, 3), (4, 2), (5, 1), (9, 4)])
+    @pytest.mark.parametrize(
+        ("seed", "body_items"), [(1, 1), (2, 2), (3, 3), (4, 2), (5, 1), (9, 4)]
+    )
     def test_every_pack_rewalks_and_identity_replay_is_exact(
         self, tmp_path: Path, seed: int, body_items: int
     ) -> None:
