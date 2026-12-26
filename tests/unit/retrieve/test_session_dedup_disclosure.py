@@ -175,8 +175,12 @@ class TestSecondRequestRule:
         assert event.payload["injected_item_ids"] == ["charlie"]
         assert event.payload["disclosure"]["pointer_item_ids"] == []
         assert event.payload["disclosure"]["pointer_count"] == 0
-        # The freed slot is not backfilled and the trace no longer lists it.
-        assert [s["item_id"] for s in event.payload["budget_trace"]] == ["charlie"]
+        # The freed slot is not backfilled. The walk charged bravo, so the
+        # trace keeps its step, marked withheld and not included.
+        trace = event.payload["budget_trace"]
+        assert [s["item_id"] for s in trace] == ["charlie", "bravo"]
+        assert [s["included"] for s in trace] == [True, False]
+        assert trace[1]["withheld"] == SESSION_DEDUP_POINTER_REPEAT_REASON
 
     def test_withheld_pointer_does_not_shift_later_items_into_bodies(
         self, log: SQLiteEventLog
@@ -210,8 +214,11 @@ class TestSecondRequestRule:
         second = _build(builder, session_id="s1")
         assert _forms(second) == {"charlie": "body", "echo": "body"}
         trace = _events(log)[-1].payload["budget_trace"]
-        assert [s["item_id"] for s in trace] == ["charlie", "echo"]
-        assert trace[1]["running_total"] == sum(s["item_tokens"] for s in trace)
+        assert [s["item_id"] for s in trace] == ["charlie", "bravo", "echo"]
+        assert trace[1]["withheld"] == SESSION_DEDUP_POINTER_REPEAT_REASON
+        assert trace[2]["running_total"] == sum(
+            s["item_tokens"] for s in trace if s["included"]
+        )
 
     def test_pointer_then_body_is_served_once_then_suppressed(
         self, log: SQLiteEventLog
