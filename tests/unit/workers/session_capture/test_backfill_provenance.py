@@ -155,3 +155,19 @@ def test_a_row_reshaped_before_the_re_read_is_not_a_capture(
     assert report.outcomes[NOT_A_CAPTURE] == 1
     assert report.outcomes[WRITTEN] == 0
     assert DOMAIN_RESOLUTION_KEY not in store.get(doc_id)["metadata"]
+
+
+def test_a_dry_run_counts_a_planted_row_as_not_a_capture(
+    registry: StoreRegistry, tmp_path: Path
+) -> None:
+    """A dry run never re-reads, so the first-read check alone decides it."""
+    root = write_both_sessions(tmp_path)
+    _plant(registry, {"session_id": VICTIM_SESSION})
+
+    report = backfill.backfill_project_records(
+        registry, transcripts_root=root, source_system=SOURCE, apply=False
+    )
+
+    assert report.outcomes[NOT_A_CAPTURE] == 1
+    assert report.outcomes["would_write"] == 0
+    assert report.by_resolved == {}
