@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from trellis.ingest_corpus.handlers import handler_for, supported_extensions
-from trellis.ingest_corpus.handlers.markdown import MarkdownHandler
+from trellis.ingest_corpus.handlers.markdown import _RESERVED_KEYS, MarkdownHandler
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 
 HANDLER = MarkdownHandler()
 
@@ -44,6 +45,24 @@ class TestFrontmatter:
         assert "source_path" not in metadata
         assert metadata["frontmatter_source_path"] == "/evil"
         assert metadata["frontmatter_chunk_count"] == 99
+
+    def test_a_domain_resolution_record_is_namespaced(self):
+        """A note cannot plant the capture sweep's project record (#1448)."""
+        text = (
+            "---\ndomain_resolution:\n  raw: nowhere\n  resolved: nowhere\n"
+            "  how: exact\n---\nBody.\n"
+        )
+        metadata, _ = HANDLER.parse("note.md", text)
+        assert "domain_resolution" not in metadata
+        assert metadata["frontmatter_domain_resolution"] == {
+            "raw": "nowhere",
+            "resolved": "nowhere",
+            "how": "exact",
+        }
+
+    def test_the_reserved_literal_is_the_record_key(self):
+        """The handler spells the key itself; it must be the one demotion reads."""
+        assert DOMAIN_RESOLUTION_KEY in _RESERVED_KEYS
 
     def test_malformed_yaml_warns_and_continues(self):
         text = "---\ntitle: [unclosed\n---\nBody.\n"

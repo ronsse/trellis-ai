@@ -21,6 +21,19 @@ a domain and carries no record; a pack that named none counts as
 ``no_domain``. Nothing reads either record to serve; these counts are what a
 later decision on stamping ``domain`` onto captures would be priced from.
 
+A third block, ``domain_resolution_audit`` (#1448), is the check to run before
+``TRELLIS_DEMOTION_CITATION_SCOPE=own_project`` is switched on, since demotion
+reads the record: ``non_capture_rows_with_record`` counts parent rows outside
+``capture:`` carrying a top-level ``domain_resolution`` (only the sweep and the
+backfill write one, on captures, so any such row was written by a caller before
+the key was refused, or by a corpus sync of a note whose frontmatter named it),
+and ``captures_not_sweep_shaped`` counts ``capture:`` parent rows without the
+marks every sweep write leaves
+(:func:`~trellis.core.reserved_doc_ids.is_sweep_shaped_capture`), of which
+``with_record`` carry a record. Redaction tombstones are not counted. Both
+should read zero; a row either counts was not left that way by a sanctioned
+writer, and its record (if any) is not evidence of a project.
+
 **Out of scope (deliberately not built here):** automatic domain
 discovery / clustering and a domain *promotion* analyzer. Those follow the
 column-leaf pattern — contract first, implementation gated on production
@@ -38,6 +51,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from trellis.core.document_write import is_redaction_tombstone
+from trellis.core.reserved_doc_ids import is_sweep_shaped_capture
 from trellis.ingest_corpus.models import is_chunk_doc_id
 from trellis.learning.pack_observations import join_pack_feedback
 from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
@@ -120,6 +135,22 @@ class ResolutionTally:
 
 
 @dataclass
+class ResolutionAudit:
+    """Rows whose ``domain_resolution`` no sanctioned writer put there (#1448)."""
+
+    non_capture_rows_with_record: int = 0
+    captures_not_sweep_shaped: int = 0
+    not_sweep_shaped_with_record: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "non_capture_rows_with_record": self.non_capture_rows_with_record,
+            "captures_not_sweep_shaped": self.captures_not_sweep_shaped,
+            "with_record": self.not_sweep_shaped_with_record,
+        }
+
+
+@dataclass
 class DomainReport:
     """Aggregate domain usage report."""
 
@@ -127,6 +158,7 @@ class DomainReport:
     domains: list[DomainUsage] = field(default_factory=list)
     captures: ResolutionTally = field(default_factory=ResolutionTally)
     packs: ResolutionTally = field(default_factory=ResolutionTally)
+    audit: ResolutionAudit = field(default_factory=ResolutionAudit)
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -143,6 +175,7 @@ class DomainReport:
                 "packs": self.packs.total,
                 "by_how": _sorted_counts(self.packs.by_how),
             },
+            "domain_resolution_audit": self.audit.to_dict(),
         }
 
 
@@ -177,6 +210,26 @@ def _tally_if_capture(tally: ResolutionTally, doc: Mapping[str, Any]) -> None:
     doc_id = str(doc.get("doc_id") or "")
     if doc_id.startswith(_CAPTURE_PREFIX) and not is_chunk_doc_id(doc_id):
         _tally_capture(tally, doc.get("metadata") or {})
+
+
+def _audit_document(audit: ResolutionAudit, doc: Mapping[str, Any]) -> None:
+    """Count ``doc`` if it is a parent row no sanctioned writer would leave so."""
+    doc_id = str(doc.get("doc_id") or "")
+    # A redaction tombstone keeps none of the sweep's marks and no record,
+    # and a redaction is a sanctioned write, so it is not counted.
+    if is_chunk_doc_id(doc_id) or is_redaction_tombstone(dict(doc)):
+        return
+    raw = doc.get("metadata")
+    metadata: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    has_record = DOMAIN_RESOLUTION_KEY in metadata
+    if not doc_id.startswith(_CAPTURE_PREFIX):
+        if has_record:
+            audit.non_capture_rows_with_record += 1
+        return
+    if not is_sweep_shaped_capture(doc_id, metadata):
+        audit.captures_not_sweep_shaped += 1
+        if has_record:
+            audit.not_sweep_shaped_with_record += 1
 
 
 def _tally_pack(tally: ResolutionTally, payload: Mapping[str, Any]) -> None:
@@ -237,6 +290,7 @@ def analyze_domains(
     """
     usage: dict[str, DomainUsage] = {}
     captures, packs = ResolutionTally(), ResolutionTally()
+    audit = ResolutionAudit()
 
     def _row(domain: str) -> DomainUsage:
         if domain not in usage:
@@ -258,6 +312,7 @@ def analyze_domains(
             break
         for doc in batch:
             _tally_if_capture(captures, doc)
+            _audit_document(audit, doc)
             domains = _document_domains(doc.get("metadata") or {})
             if not domains:
                 _row(NO_DOMAIN_KEY).document_count += 1
@@ -303,6 +358,7 @@ def analyze_domains(
         ),
         captures=captures,
         packs=packs,
+        audit=audit,
     )
     logger.debug(
         "domain_report_built",
@@ -319,6 +375,7 @@ __all__ = [
     "UNVERSIONED_KEY",
     "DomainReport",
     "DomainUsage",
+    "ResolutionAudit",
     "ResolutionTally",
     "analyze_domains",
 ]

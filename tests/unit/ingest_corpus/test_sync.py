@@ -459,6 +459,28 @@ class TestMetadataValidationSeam:
         assert metadata["sprint"] == 14
         assert "custom" not in metadata
 
+    def test_a_frontmatter_domain_resolution_never_reaches_the_row(
+        self, registry, tmp_path: Path
+    ):
+        """Namespaced on the first write and on a re-sync (#1448)."""
+        root = tmp_path / "planted"
+        root.mkdir()
+        note = root / "note.md"
+        note.write_text("---\ndomain_resolution:\n  resolved: nowhere\n---\n\nBody.\n")
+        doc_id = corpus_doc_id("obsidian", "note.md")
+        sync_corpus(registry, root, source_system="obsidian")
+        metadata = registry.knowledge.document_store.get(doc_id)["metadata"]
+        assert "domain_resolution" not in metadata
+        assert metadata["frontmatter_domain_resolution"] == {"resolved": "nowhere"}
+
+        note.write_text(
+            "---\ndomain_resolution:\n  resolved: elsewhere\n---\n\nBody two.\n"
+        )
+        sync_corpus(registry, root, source_system="obsidian")
+        metadata = registry.knowledge.document_store.get(doc_id)["metadata"]
+        assert "domain_resolution" not in metadata
+        assert metadata["frontmatter_domain_resolution"] == {"resolved": "elsewhere"}
+
     def test_non_string_title_does_not_break_ingest(self, registry, tmp_path: Path):
         root = tmp_path / "odd-title"
         root.mkdir()

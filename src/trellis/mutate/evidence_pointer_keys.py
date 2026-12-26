@@ -15,6 +15,20 @@ ownership rule reads only the ``CORRECTION_APPLY_STARTED`` events, never these
 keys, and its write goes through the executor directly, not through any door
 below.
 
+``domain_resolution`` (:data:`~trellis.ops.domain_resolution.DOMAIN_RESOLUTION_KEY`)
+is refused the same way, for another reason (#1448): it says which project a
+document was written in, and the demotion pass reads it to discount unhelpful
+citations from a pack scoped to another project
+(``TRELLIS_DEMOTION_CITATION_SCOPE=own_project``), so a made-up record would
+shield a memory from noise tagging. Its writers are the session-capture sweep
+(through corpus sync's ``sync_records``) and ``trellis worker
+backfill-project-records`` (through ``apply_derived_metadata``); neither passes
+a door below. Refusing the key alone did not stop a caller steering a record:
+the backfill picks its rows by the ``capture:`` id prefix and joins them by
+``metadata.session_id``, both caller-writable, so that namespace is reserved at
+the handler too (``evidence_handler.capture_write_refusal``) and the backfill
+reads only sweep-shaped rows.
+
 The handler cannot hold this rule for every door:
 ``save_memory(supersedes=)`` stamps a document's ``lifecycle`` through
 ``evidence.ingest`` on purpose, so ``EvidenceIngestHandler`` accepts both
@@ -48,7 +62,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from trellis.core.precedent_document import is_promoted_precedent_document
+from trellis.core.strict_json import strict_json_equal
 from trellis.mutate.sensitivity_floor import visible_document
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.lifecycle import EVIDENCE_REF_KEY
 from trellis.retrieve.precedents import PrecedentClearance
 from trellis.schemas.classification import LIFECYCLE_KEY, Lifecycle
@@ -92,6 +108,12 @@ DOCUMENT_POINTER_REFUSALS: Final[dict[str, str]] = {
         "only trellis curate corrections apply writes it, on the successor it "
         "stores. Propose a correction with MCP "
         "propose_correction(evidence_uri=...). Nothing was written"
+    ),
+    DOMAIN_RESOLUTION_KEY: (
+        "metadata.domain_resolution may not be set on a document write: it "
+        "names the project the document was written in, which demotion reads. "
+        "Only the session-capture sweep and trellis worker "
+        "backfill-project-records write it. Nothing was written"
     ),
 }
 
@@ -192,10 +214,24 @@ def pointer_key_refusal(
         elif not (
             stored_metadata is not None
             and key in stored_metadata
-            and stored_metadata[key] == value
+            and _same_stored_value(key, stored_metadata[key], value)
         ):
             return PointerKeyRefusal(key, message)
     return None
+
+
+def _same_stored_value(key: str, stored: object, value: object) -> bool:
+    """Whether ``value`` is the stored value of ``key``, sent back unchanged.
+
+    The project record is compared type-strictly (#1448): with ``==`` its
+    ``v: 2.0`` or ``v: True`` would pass for a stored ``v: 2`` / ``v: 1`` and be
+    stored in the caller's spelling, which every reader of ``v`` then reads as
+    another value. The other keys hold document ids, where ``==`` already is
+    that comparison.
+    """
+    if key == DOMAIN_RESOLUTION_KEY:
+        return strict_json_equal(stored, value)
+    return stored == value
 
 
 def _unreadable_value_refusal(value: object, writer: str) -> NodeEvidenceRefRefusal:

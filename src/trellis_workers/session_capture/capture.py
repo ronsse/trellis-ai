@@ -55,6 +55,7 @@ import structlog
 
 from trellis.classify.dedup.minhash import MinHashIndex
 from trellis.core.hashing import content_hash
+from trellis.core.reserved_doc_ids import CAPTURE_DOC_ID_PREFIX
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.ingest_corpus.models import SyncRecord
 from trellis.ingest_corpus.sync import sync_records
@@ -189,7 +190,7 @@ def _stat_or_none(path: Path) -> os.stat_result | None:
 
 def capture_id_prefix(source_system: str) -> str:
     """Doc-id prefix owned by captured memories of one source."""
-    return f"capture:{source_system}:"
+    return f"{CAPTURE_DOC_ID_PREFIX}{source_system}:"
 
 
 def capture_doc_id(source_system: str, content: str) -> str:
