@@ -49,7 +49,9 @@ cuts against it.
 
 Do not read a secondary figure, a per-build breakdown or an adjusted fit to
 rescue a primary that did not decide. They are descriptive, and the report
-labels them so.
+labels them so. The same holds for `parent_concentration`, the declared check
+of how far one parent session carries the result: it describes the result's
+reach and cannot overturn or rescue the primary.
 
 ## What the result covers
 
