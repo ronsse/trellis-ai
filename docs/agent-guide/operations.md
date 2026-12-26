@@ -5950,6 +5950,31 @@ difference are computed over the pooled tasks, and `pooled_builds` counts the bu
 rows are counts and means of the same tasks as the primary, so `--operational` still prints none
 of them.
 
+`parent_concentration` is the one added sensitivity the pre-registration declared before any
+outcome was read: how far a single parent session carries the result. It is in every full report
+(no flag; it reads no new data), is descriptive and non-decisive, and cannot overturn or rescue
+the primary. It reads the primary's analysed tasks, so `--itt` moves it exactly as it moves the
+primary, and it draws nothing at random, so no other figure changes. Its keys:
+
+- `top_parent` and `other_parents`: the primary statistic (the stratum-weighted served-minus-withheld
+  difference over the parent x ISO-week strata, the same function) on the analysed tasks of the
+  parent with the most eligible tasks (the parent `descriptive.top_parent_share` measures; a tie
+  goes to the parent met first in the join scan) and on every other parent's. Each carries `n`
+  (`served`, `withheld`), `difference` and `reason`.
+- `equal_parent_weight`: each parent's plain served mean minus withheld mean, averaged with every
+  parent weighted equally (`mean_difference`), over the `parents_both_arms` parents with analysed
+  tasks in both arms; `parents_one_arm` counts the parents left out, and `n` counts the included
+  parents' tasks per arm. A parent's mean difference does not stratify on the week.
+- `note`: the register, as in `by_commit.note`.
+
+There is no p-value, interval or verdict. A figure that cannot be computed is `null` (never 0) with
+a `reason`: the primary's own status for the subset (`no tasks`, `no served arm`, `no withheld arm`,
+`no stratum with both arms`), `no eligible task`, `no parent with analysed tasks in both arms`, or
+`non-finite outcome` (an overflowing outcome value; the figure is null and the report still prints).
+No parent session id is reported. The text prints one section after the per-build table, counts
+and differences only. A refused read (unsettled window, truncated scan) and a sealed read carry no
+`parent_concentration` key, and `--operational` has none.
+
 **Pinned readout and the settled window.** The experiment is read once, at its horizon, with
 
 ```bash
@@ -5979,7 +6004,7 @@ Until the window settles the read is refused. The payload is an allow-list: `sta
 constants; `settled_window` carries `checked`, `settled: false`, `needs_sweep_after`,
 `latest_sweep` and `reason`; and one note names `--operational` as the early check. Every other
 key (`funnel`, `descriptive`, `by_commit`, `guardrails`, `power`, `inference`,
-`covariate_adjusted`, `sessions`, `scan` and the rest) is absent, not `null`. The evidence is
+`covariate_adjusted`, `parent_concentration`, `sessions`, `scan` and the rest) is absent, not `null`. The evidence is
 gathered before the check, so the funnel counts and the task units are computed and then
 discarded and none of it is published; the rest never runs. The text prints an `INCOMPLETE READ` line,
 the time a completed sweep must reach and the note, and no table: `--by-commit` on such a read

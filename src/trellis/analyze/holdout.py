@@ -117,6 +117,15 @@ other figure. A build serving fewer than five withheld analysed tasks is
 pooled into one ``other`` row, whose difference is computed over the pooled
 tasks.
 
+**Parent concentration.** ``parent_concentration`` is the sensitivity the
+pre-registration declared before any outcome was read, and is descriptive and
+non-decisive. On the primary's analysed tasks it gives the primary statistic
+on the top parent session's tasks (the parent ``top_parent_share`` measures),
+the same on every other parent's, and the mean of the per-parent served-minus-
+withheld mean differences with each parent weighted equally over the parents
+holding both arms, each with n per arm and no p-value, interval or verdict. It
+draws nothing at random and changes no other figure.
+
 **Settled window.** A read given ``until`` is complete only once the capture
 sweeps have settled past it: the first completed sweep at or after ``until``
 writes the joins of the last tasks, and a sweep ``settle_hours`` after that
@@ -814,6 +823,58 @@ class HoldoutByCommit(TrellisModel):
     pooled_builds: int = 0
 
 
+class HoldoutParentSubset(TrellisModel):
+    """The primary statistic on one subset of the analysed tasks, and no more.
+
+    ``difference`` is :func:`weighted_difference`, the primary's estimator over
+    the primary's strata, on the subset's tasks alone. ``n`` counts the
+    subset's analysed tasks per arm. There is no p-value, no interval and no
+    verdict. ``reason`` says why ``difference`` is ``None`` (an arm, or every
+    two-arm stratum, is missing from the subset); it is ``None`` otherwise.
+    """
+
+    n: ArmCounts
+    difference: float | None
+    reason: str | None
+
+
+class HoldoutParentMean(TrellisModel):
+    """The per-parent differences averaged with each parent weighted equally.
+
+    A parent's difference is the plain served mean minus the withheld mean of
+    its analysed tasks. ``parents_both_arms`` counts the parents that have
+    analysed tasks in both arms, the ones the mean is taken over, and ``n``
+    counts those parents' tasks per arm. ``parents_one_arm`` counts the parents
+    left out because every analysed task they hold is in one arm. ``reason``
+    says why ``mean_difference`` is ``None``.
+    """
+
+    n: ArmCounts
+    parents_both_arms: int
+    parents_one_arm: int
+    mean_difference: float | None
+    reason: str | None
+
+
+class HoldoutParentConcentration(TrellisModel):
+    """How far one parent session carries the primary: descriptive, non-decisive.
+
+    The pre-registration declared it before any outcome was read. It reads the
+    primary's analysed tasks (so ``--itt`` moves it exactly as it moves the
+    primary) and no other data. ``top_parent`` is the parent
+    ``descriptive.top_parent_share`` measures, the one with the most eligible
+    tasks (a tie goes to the parent met first in the join scan);
+    ``other_parents`` is every other parent's analysed tasks; and
+    ``equal_parent_weight`` is :class:`HoldoutParentMean`. No parent session id
+    is reported. It cannot overturn or rescue the primary.
+    """
+
+    top_parent: HoldoutParentSubset
+    other_parents: HoldoutParentSubset
+    equal_parent_weight: HoldoutParentMean
+    note: str
+
+
 class HoldoutOperationalSessions(TrellisModel):
     """Main transcripts, each as its own first pack fixes it, with no roll-up.
 
@@ -1003,6 +1064,9 @@ class HoldoutReport(TrellisModel):
     by_commit: HoldoutByCommit | None = None
     scan: ScanCoverage
     notes: list[str] = Field(default_factory=list)
+    #: The declared parent-concentration sensitivity. Last, so every key
+    #: before it keeps its place in the dump.
+    parent_concentration: HoldoutParentConcentration
 
     @model_serializer(mode="wrap")
     def _omit_unrequested_by_commit(self, handler: Any) -> dict[str, Any]:
@@ -3287,8 +3351,8 @@ def _descriptive(
     prs_served = [v for unit, v in prs if v is not None and not unit.withheld]
     pr_base_rate = _share(sum(v >= 1 for v in prs_served), len(prs_served))
     prs_mean = sum(prs_known) / len(prs_known) if prs_known else None
-    by_parent = Counter(unit.parent for unit in units)
-    top_share = _share(max(by_parent.values()), len(units)) if units else None
+    top = _top_parent(units)
+    top_share = _share(top[1], len(units)) if top is not None else None
     packs_per_task = sum(unit.packs for unit in units) / len(units) if units else None
     cut_off_share = _share(len(cut_offs), len(units))
     eligible_per_30d = _per_30d(len(units), window_days)
@@ -3369,6 +3433,122 @@ def _descriptive(
         n_for_10pct_effect=n_10,
         sessions=sessions,
         not_measurable=_reasons(figures),
+    )
+
+
+def _top_parent(units: Sequence[_Arrival]) -> tuple[str, int] | None:
+    """The parent with the most eligible tasks, and its count; ``None`` for none.
+
+    ``descriptive.top_parent_share`` is this count's share, and the
+    parent-concentration block splits on this parent. A tie goes to the parent
+    met first in ``units``, which follow the join scan.
+    """
+    if not units:
+        return None
+    ((parent, count),) = Counter(unit.parent for unit in units).most_common(1)
+    return parent, count
+
+
+_NO_PARENT_BOTH_ARMS = "no parent with analysed tasks in both arms"
+_NON_FINITE = "non-finite outcome"
+_PARENT_CONCENTRATION_NOTE = (
+    "Descriptive and non-decisive; the pre-registration declared it before any "
+    "outcome was read. It describes how far one parent session carries the "
+    "result and cannot overturn or rescue the primary. top_parent and "
+    "other_parents are the primary's stratum-weighted served-minus-withheld "
+    "difference on the analysed tasks of the parent with the most eligible "
+    "tasks (the parent top_parent_share measures) and of every other parent. "
+    "equal_parent_weight averages each parent's served mean minus withheld mean "
+    "with every parent weighted equally, over the parents with analysed tasks "
+    "in both arms; a parent with one arm is left out and counted. No p-value, "
+    "no interval, no verdict; a figure that cannot be computed is null with a "
+    "reason."
+)
+
+
+def _parent_subset(
+    y: npt.NDArray[np.float64],
+    served: npt.NDArray[np.bool_],
+    strata: npt.NDArray[np.str_],
+    keep: npt.NDArray[np.bool_],
+) -> HoldoutParentSubset:
+    """The primary statistic on the analysed tasks ``keep`` selects."""
+    arms = served[keep]
+    status, _, _, _ = _primary_status(arms, strata[keep])
+    withheld = int((~arms).sum())
+    counts = ArmCounts(served=int(arms.size) - withheld, withheld=withheld)
+    if status != "ok":
+        return HoldoutParentSubset(n=counts, difference=None, reason=status)
+    difference = weighted_difference(y[keep], arms, strata[keep])
+    if difference is not None and not math.isfinite(difference):
+        return HoldoutParentSubset(n=counts, difference=None, reason=_NON_FINITE)
+    return HoldoutParentSubset(n=counts, difference=difference, reason=None)
+
+
+def _equal_parent_weight(
+    analysed: Sequence[_Unit],
+    y: npt.NDArray[np.float64],
+) -> HoldoutParentMean:
+    """Each parent's served mean minus withheld mean, averaged unweighted."""
+    by_parent: dict[str, tuple[list[float], list[float]]] = {}
+    for unit, value in zip(analysed, y.tolist(), strict=True):
+        arms = by_parent.setdefault(unit.parent, ([], []))
+        arms[1 if unit.withheld else 0].append(value)
+    both = [arms for arms in by_parent.values() if arms[0] and arms[1]]
+    served_n = sum(len(arms[0]) for arms in both)
+    withheld_n = sum(len(arms[1]) for arms in both)
+    mean: float | None = None
+    reason = None
+    if not analysed:
+        reason = NO_TASKS
+    elif not both:
+        reason = _NO_PARENT_BOTH_ARMS
+    else:
+        # numpy, as the primary: an overflowing or non-finite outcome gives
+        # inf or nan here where ``math.fsum`` would raise, and the report
+        # must not fail on an input the primary itself survives.
+        with np.errstate(all="ignore"):
+            mean = float(
+                np.mean([np.mean(arms[0]) - np.mean(arms[1]) for arms in both])
+            )
+        if not math.isfinite(mean):
+            mean, reason = None, _NON_FINITE
+    return HoldoutParentMean(
+        n=ArmCounts(served=served_n, withheld=withheld_n),
+        parents_both_arms=len(both),
+        parents_one_arm=len(by_parent) - len(both),
+        mean_difference=mean,
+        reason=reason,
+    )
+
+
+def _parent_concentration(
+    units: Sequence[_Unit],
+    analysed: Sequence[_Unit],
+    y: npt.NDArray[np.float64],
+    served: npt.NDArray[np.bool_],
+    strata: npt.NDArray[np.str_],
+) -> HoldoutParentConcentration:
+    """The declared parent-concentration sensitivity over the primary's tasks.
+
+    ``units`` are the eligible tasks, which name the top parent as
+    ``descriptive.top_parent_share`` does; ``analysed``, ``y``, ``served`` and
+    ``strata`` are the primary's own columns, in the same order. Draws nothing
+    at random, so no other figure moves.
+    """
+    top = _top_parent(units)
+    if top is None:
+        empty = HoldoutParentSubset(n=ArmCounts(), difference=None, reason=_NO_ELIGIBLE)
+        top_parent, other_parents = empty, empty
+    else:
+        in_top = np.array([unit.parent == top[0] for unit in analysed], dtype=bool)
+        top_parent = _parent_subset(y, served, strata, in_top)
+        other_parents = _parent_subset(y, served, strata, ~in_top)
+    return HoldoutParentConcentration(
+        top_parent=top_parent,
+        other_parents=other_parents,
+        equal_parent_weight=_equal_parent_weight(analysed, y),
+        note=_PARENT_CONCENTRATION_NOTE,
     )
 
 
@@ -3805,6 +3985,7 @@ def _report(
         by_commit=by_commit,
         scan=scan,
         notes=notes,
+        parent_concentration=_parent_concentration(units, analysed, y, served, strata),
     )
 
 
@@ -3913,6 +4094,36 @@ def _pre_treatment_notes(funnel: _AnyFunnel) -> list[str]:
     return notes
 
 
+def _primary_status(
+    served: npt.NDArray[np.bool_], strata: npt.NDArray[np.str_]
+) -> tuple[str, int, int, int]:
+    """Whether the primary can run on these tasks, and their strata counts.
+
+    Returns the status (``"ok"`` or why not), the strata holding both arms,
+    the strata holding one, and the tasks in one-arm strata. The primary and
+    the parent-concentration figures both read it, so a subset is refused
+    for exactly the reasons the whole set would be.
+    """
+    both = one = in_one = 0
+    if served.size:
+        codes = _codes(strata)
+        n = np.bincount(codes)
+        n1 = np.bincount(codes, weights=served.astype(float))
+        two_arm = (n1 > 0) & (n1 < n)
+        both, one = int(two_arm.sum()), int((~two_arm).sum())
+        in_one = int(n[~two_arm].sum())
+    status = "ok"
+    if not served.size:
+        status = NO_TASKS
+    elif served.all():
+        status = NO_WITHHELD_ARM
+    elif not served.any():
+        status = NO_SERVED_ARM
+    elif not both:
+        status = NO_BOTH_ARM_STRATUM
+    return status, both, one, in_one
+
+
 def _inference(
     y: npt.NDArray[np.float64],
     served: npt.NDArray[np.bool_],
@@ -3921,23 +4132,7 @@ def _inference(
     bootstrap_rng: np.random.Generator,
     options: Mapping[str, Any],
 ) -> HoldoutInference:
-    both = one = in_one = 0
-    if y.size:
-        codes = _codes(strata)
-        n = np.bincount(codes)
-        n1 = np.bincount(codes, weights=served.astype(float))
-        two_arm = (n1 > 0) & (n1 < n)
-        both, one = int(two_arm.sum()), int((~two_arm).sum())
-        in_one = int(n[~two_arm].sum())
-    status = "ok"
-    if not y.size:
-        status = NO_TASKS
-    elif served.all():
-        status = NO_WITHHELD_ARM
-    elif not served.any():
-        status = NO_SERVED_ARM
-    elif not both:
-        status = NO_BOTH_ARM_STRATUM
+    status, both, one, in_one = _primary_status(served, strata)
     difference = p_value = top_weight_share = None
     interval = None
     if status == "ok":

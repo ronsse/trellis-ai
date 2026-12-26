@@ -122,6 +122,7 @@ if TYPE_CHECKING:
         HoldoutGuardrailArm,
         HoldoutHorizon,
         HoldoutOperationalReport,
+        HoldoutParentSubset,
         HoldoutRefusal,
         HoldoutReport,
         HoldoutSecondaryInference,
@@ -3329,6 +3330,34 @@ def _render_holdout_by_commit(report: HoldoutReport) -> None:
     console.print(f"    [dim]{escape(table.note)}[/dim]")
 
 
+def _render_parent_figure(label: str, figure: HoldoutParentSubset) -> None:
+    value = _num(figure.difference) if figure.reason is None else escape(figure.reason)
+    console.print(
+        f"    {label}: served {figure.n.served}, withheld {figure.n.withheld}, "
+        f"served - withheld {value}"
+    )
+
+
+def _render_holdout_parent_concentration(report: HoldoutReport) -> None:
+    """The declared parent-concentration sensitivity: counts and differences."""
+    block = report.parent_concentration
+    console.print()
+    console.print(
+        "  [bold]Parent concentration[/bold] (descriptive, non-decisive, no inference)"
+    )
+    _render_parent_figure("top parent", block.top_parent)
+    _render_parent_figure("other parents", block.other_parents)
+    mean = block.equal_parent_weight
+    value = _num(mean.mean_difference) if mean.reason is None else escape(mean.reason)
+    console.print(
+        f"    each parent weighted equally: served {mean.n.served}, withheld "
+        f"{mean.n.withheld}, mean served - withheld {value} over "
+        f"{mean.parents_both_arms} parent(s) with both arms; "
+        f"{mean.parents_one_arm} with one arm left out"
+    )
+    console.print(f"    [dim]{escape(block.note)}[/dim]")
+
+
 def _render_holdout_guardrails(report: HoldoutReport) -> None:
     block = report.guardrails
     status = "" if block.status == "ok" else f": {escape(block.status)}"
@@ -3427,6 +3456,7 @@ def _render_holdout(report: HoldoutReport) -> None:
     )
     _render_holdout_descriptive(report)
     _render_holdout_by_commit(report)
+    _render_holdout_parent_concentration(report)
     _render_holdout_exclusions(report)
     _render_holdout_inference(report)
     _render_holdout_guardrails(report)
