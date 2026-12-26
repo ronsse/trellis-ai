@@ -151,8 +151,10 @@ def test_without_the_flag_nothing_changes(log: HoldoutLog) -> None:
     assert flagged == plain_payload
     # Text output is the unflagged output plus the table's block, nothing else.
     head, rest = plain(flagged_text.stdout).split("\n  By serving build", 1)
-    tail = rest.split("\n  Exclusions", 1)[1]
-    assert head + "\n  Exclusions" + tail == plain(text.stdout)
+    # The table sits between the descriptive block and the parent-concentration
+    # section, which both outputs print.
+    tail = rest.split("\n  Parent concentration", 1)[1]
+    assert head + "\n  Parent concentration" + tail == plain(text.stdout)
 
 
 def test_a_build_name_is_never_read_as_console_markup(log: HoldoutLog) -> None:
