@@ -30,6 +30,7 @@ from trellis.retrieve.telemetry import KNOWN_REJECTION_REASONS
 from trellis.schemas.pack import PackBudget, PackItem
 from trellis.stores.base.event_log import EventType
 from trellis.stores.sqlite.event_log import SQLiteEventLog
+from trellis_wire import withholding as wire_withholding
 
 _FILLER = "lorem ipsum dolor sit amet "
 
@@ -256,6 +257,32 @@ class TestReasonIsKnown:
     def test_reason_is_a_known_rejection_reason(self) -> None:
         assert SESSION_DEDUP_POINTER_REPEAT_REASON in KNOWN_REJECTION_REASONS
 
+    def test_wire_spells_the_reason_the_core_records(self) -> None:
+        assert wire_withholding.POINTER_REPEAT_REASON == (
+            SESSION_DEDUP_POINTER_REPEAT_REASON
+        )
+
+
+class TestWithheldNoteHint:
+    def test_the_note_says_how_to_reach_a_withheld_pointer(
+        self, log: SQLiteEventLog, tmp_path: Path
+    ) -> None:
+        pack, _ = _token_bound_withholding_pack(log, tmp_path)
+        summary = wire_withholding.withholding_from_payload(
+            pack.metadata["withholding"]
+        )
+        note = wire_withholding.format_withholding_note(summary)
+        assert note.splitlines()[-1] == wire_withholding.POINTER_REPEAT_HINT
+        assert "`get_items`" in wire_withholding.POINTER_REPEAT_HINT
+        assert "`refresh=True`" in wire_withholding.POINTER_REPEAT_HINT
+
+    def test_no_hint_without_the_reason(self) -> None:
+        summary = wire_withholding.WithholdingSummary(
+            groups=(wire_withholding.WithheldGroup(reason="noise", count=2),),
+        )
+        note = wire_withholding.format_withholding_note(summary)
+        assert wire_withholding.POINTER_REPEAT_HINT not in note
+
 
 def _random_session_log(
     log: SQLiteEventLog, tmp_path: Path, seed: int, body_items: int
@@ -306,7 +333,7 @@ def _random_session_log(
 
 
 class TestRandomSessions:
-    @pytest.mark.parametrize(("seed", "body_items"), [(1, 1), (2, 2), (3, 3), (4, 2), (5, 1), (6, 4)])
+    @pytest.mark.parametrize(("seed", "body_items"), [(1, 1), (2, 2), (3, 3), (4, 2), (5, 1), (9, 4)])
     def test_every_pack_rewalks_and_identity_replay_is_exact(
         self, tmp_path: Path, seed: int, body_items: int
     ) -> None:
