@@ -65,6 +65,7 @@ from trellis.feedback.attribution import is_sectioned_payload
 from trellis.feedback.pack_rows import has_served_rows, served_rows_from_payload
 from trellis.learning.pack_observations import join_pack_events_with_coverage
 from trellis.retrieve.class_prior import CLASS_PRIOR_REJECTION_REASON
+from trellis.retrieve.disclosure import SESSION_DEDUP_POINTER_REPEAT_REASON
 from trellis.retrieve.excerpts import CONTENT_FLOOR_REJECTION_REASON
 from trellis.retrieve.feedback_prior import (
     DEFAULT_SCAN_LIMIT,
@@ -107,7 +108,8 @@ _DEFAULT_EVENT_LIMIT = 5000
 #: candidate. Enumerated from the code, in pipeline order: the cutoff itself,
 #: exact-id dedup, semantic dedup, the structural and meta-activity filters,
 #: session dedup, the content floor, then the ``max_items`` and token-budget
-#: walks. Everything before the cutoff (noise, archived, demoted, superseded,
+#: walks, and last the withheld second pointer (#1426), which runs after
+#: disclosure. Everything before the cutoff (noise, archived, demoted, superseded,
 #: sensitivity and sensitivity_unreadable, which the precedent source gate
 #: also uses, malformed_metadata, class_prior) is excluded on purpose; an
 #: unknown reason is excluded too and counted, so a new gate added later
@@ -123,6 +125,7 @@ POOL_REJECTION_REASONS: frozenset[str] = frozenset(
         CONTENT_FLOOR_REJECTION_REASON,
         "max_items",
         "token_budget",
+        SESSION_DEDUP_POINTER_REPEAT_REASON,
     }
 )
 

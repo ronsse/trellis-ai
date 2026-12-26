@@ -21,6 +21,11 @@ and lands in exactly one class, in this precedence:
 1. ``exact_repeat``: the same ``item_id`` was served earlier in the window.
    Session dedup should have prevented it (unless ``refresh`` was set, the
    content hash changed, or the event cap was hit). Counted, not explained.
+   Its ``pointer_upgrade`` subset is the one return session dedup allows
+   (#1426): a body for an item every earlier serving in the window showed
+   only as a disclosure pointer. Read from each row's ``selection_reason``,
+   so rows from before #1426, where such a return happened by accident, are
+   counted the same way.
 2. ``unreadable``: the document store has no readable row for the item, so its
    text cannot be judged. Never guessed into another class. A graph entity
    lands here, because it is not a document row.
@@ -63,6 +68,7 @@ from trellis.core.knobs import resolve_excerpt_max_chars
 from trellis.core.pack_holdout import drop_holdout
 from trellis.feedback.pack_rows import ServedRow, served_rows_from_payload
 from trellis.retrieve.concentration import parent_id_of
+from trellis.retrieve.disclosure import POINTER_SELECTION_REASON
 from trellis.retrieve.excerpts import truncate_excerpt
 from trellis.retrieve.pack_builder import (
     DEFAULT_SESSION_DEDUP_WINDOW_MINUTES,
@@ -177,6 +183,10 @@ class SessionRepeatsReport(TrellisModel):
     outside_window_items: int = 0
 
     exact_repeat: ClassTally = Field(default_factory=ClassTally)
+    #: The part of ``exact_repeat`` that served a body for an item every
+    #: earlier serving in the window showed only as a disclosure pointer
+    #: (#1426). A subset, not a sixth class: the classes still partition.
+    pointer_upgrade: ClassTally = Field(default_factory=ClassTally)
     near_duplicate: ClassTally = Field(default_factory=ClassTally)
     chunk_sibling: ClassTally = Field(default_factory=ClassTally)
     fresh: ClassTally = Field(default_factory=ClassTally)
@@ -262,6 +272,7 @@ class _SessionTally:
 @dataclass(slots=True)
 class _Totals:
     exact_repeat: ClassTally = field(default_factory=ClassTally)
+    pointer_upgrade: ClassTally = field(default_factory=ClassTally)
     near_duplicate: ClassTally = field(default_factory=ClassTally)
     chunk_sibling: ClassTally = field(default_factory=ClassTally)
     fresh: ClassTally = field(default_factory=ClassTally)
@@ -285,6 +296,11 @@ def _tokens_of(row: ServedRow, totals: _Totals) -> int:
         totals.rows_without_token_estimate += 1
         return 0
     return int(raw)
+
+
+def _is_pointer(row: ServedRow) -> bool:
+    """Whether the row served a disclosure pointer rather than a body."""
+    return row.row.get("selection_reason") == POINTER_SELECTION_REASON
 
 
 def _tally(into: ClassTally, tokens: int) -> None:
@@ -339,6 +355,12 @@ def _classify_session(
             totals.outside_window_items += len(pack.rows)
             continue
         earlier_ids = {row.item_id for p in earlier for row in p.rows if row.item_id}
+        earlier_body_ids = {
+            row.item_id
+            for p in earlier
+            for row in p.rows
+            if row.item_id and not _is_pointer(row)
+        }
         earlier_parents = {reader.parent(item_id) for item_id in earlier_ids}
         for row in pack.rows:
             item_id = row.item_id
@@ -349,6 +371,8 @@ def _classify_session(
             session.later_pack_items += 1
             if item_id in earlier_ids:
                 _tally(totals.exact_repeat, tokens)
+                if item_id not in earlier_body_ids and not _is_pointer(row):
+                    _tally(totals.pointer_upgrade, tokens)
                 continue
             doc = reader.read(item_id)
             if doc is None:
@@ -393,7 +417,8 @@ def _notes(report: SessionRepeatsReport, *, unreadable_ids: int) -> list[str]:
         (
             "An exact repeat is counted, not explained: session dedup should have "
             "prevented it unless refresh was set, the content hash changed, or "
-            "the event cap was hit."
+            "the event cap was hit. Its pointer-upgrade part gave a body to an "
+            "item the window had shown only as a pointer, which dedup allows once."
         ),
     ]
     if report.scan.truncated:
@@ -535,6 +560,7 @@ def summarize_session_repeats(
         later_pack_items=totals.later_pack_items,
         outside_window_items=totals.outside_window_items,
         exact_repeat=totals.exact_repeat,
+        pointer_upgrade=totals.pointer_upgrade,
         near_duplicate=totals.near_duplicate,
         chunk_sibling=totals.chunk_sibling,
         fresh=totals.fresh,

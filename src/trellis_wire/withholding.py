@@ -9,6 +9,17 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
+#: ``trellis.retrieve.disclosure.SESSION_DEDUP_POINTER_REPEAT_REASON``, spelled
+#: out because this package does not import the core (a test pins the two).
+POINTER_REPEAT_REASON = "session_dedup_pointer_repeat"
+
+#: What a reader of the note does about that reason (#1426).
+POINTER_REPEAT_HINT = (
+    "`session_dedup_pointer_repeat` items were shown earlier in this session "
+    "as one-line pointers: fetch one with `get_items` using its id from that "
+    "pack, or pass `refresh=True` to re-serve everything."
+)
+
 
 @dataclass(frozen=True)
 class WithheldGroup:
@@ -187,6 +198,8 @@ def format_withholding_note(summary: WithholdingSummary | None) -> str:
             f"**Withheld:** {summary.total} {noun} matched this intent but {verb} "
             f"not served ({detail}). Counts only — no ids or content."
         )
+        if any(g.reason == POINTER_REPEAT_REASON for g in summary.groups):
+            sentences.append(POINTER_REPEAT_HINT)
     if summary.section_note_applies:
         count = summary.section_filtered
         noun = "item" if count == 1 else "items"
