@@ -3450,6 +3450,7 @@ def _top_parent(units: Sequence[_Arrival]) -> tuple[str, int] | None:
 
 
 _NO_PARENT_BOTH_ARMS = "no parent with analysed tasks in both arms"
+_NON_FINITE = "non-finite outcome"
 _PARENT_CONCENTRATION_NOTE = (
     "Descriptive and non-decisive; the pre-registration declared it before any "
     "outcome was read. It describes how far one parent session carries the "
@@ -3478,11 +3479,10 @@ def _parent_subset(
     counts = ArmCounts(served=int(arms.size) - withheld, withheld=withheld)
     if status != "ok":
         return HoldoutParentSubset(n=counts, difference=None, reason=status)
-    return HoldoutParentSubset(
-        n=counts,
-        difference=weighted_difference(y[keep], arms, strata[keep]),
-        reason=None,
-    )
+    difference = weighted_difference(y[keep], arms, strata[keep])
+    if difference is not None and not math.isfinite(difference):
+        return HoldoutParentSubset(n=counts, difference=None, reason=_NON_FINITE)
+    return HoldoutParentSubset(n=counts, difference=difference, reason=None)
 
 
 def _equal_parent_weight(
@@ -3494,27 +3494,30 @@ def _equal_parent_weight(
     for unit, value in zip(analysed, y.tolist(), strict=True):
         arms = by_parent.setdefault(unit.parent, ([], []))
         arms[1 if unit.withheld else 0].append(value)
-    gaps: list[float] = []
-    served_n = withheld_n = 0
-    for served_values, withheld_values in by_parent.values():
-        if not served_values or not withheld_values:
-            continue
-        gaps.append(
-            math.fsum(served_values) / len(served_values)
-            - math.fsum(withheld_values) / len(withheld_values)
-        )
-        served_n += len(served_values)
-        withheld_n += len(withheld_values)
+    both = [arms for arms in by_parent.values() if arms[0] and arms[1]]
+    served_n = sum(len(arms[0]) for arms in both)
+    withheld_n = sum(len(arms[1]) for arms in both)
+    mean: float | None = None
     reason = None
     if not analysed:
         reason = NO_TASKS
-    elif not gaps:
+    elif not both:
         reason = _NO_PARENT_BOTH_ARMS
+    else:
+        # numpy, as the primary: an overflowing or non-finite outcome gives
+        # inf or nan here where ``math.fsum`` would raise, and the report
+        # must not fail on an input the primary itself survives.
+        with np.errstate(all="ignore"):
+            mean = float(
+                np.mean([np.mean(arms[0]) - np.mean(arms[1]) for arms in both])
+            )
+        if not math.isfinite(mean):
+            mean, reason = None, _NON_FINITE
     return HoldoutParentMean(
         n=ArmCounts(served=served_n, withheld=withheld_n),
-        parents_both_arms=len(gaps),
-        parents_one_arm=len(by_parent) - len(gaps),
-        mean_difference=math.fsum(gaps) / len(gaps) if gaps else None,
+        parents_both_arms=len(both),
+        parents_one_arm=len(by_parent) - len(both),
+        mean_difference=mean,
         reason=reason,
     )
 

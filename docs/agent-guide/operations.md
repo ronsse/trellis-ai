@@ -5969,7 +5969,8 @@ primary, and it draws nothing at random, so no other figure changes. Its keys:
 
 There is no p-value, interval or verdict. A figure that cannot be computed is `null` (never 0) with
 a `reason`: the primary's own status for the subset (`no tasks`, `no served arm`, `no withheld arm`,
-`no stratum with both arms`), `no eligible task`, or `no parent with analysed tasks in both arms`.
+`no stratum with both arms`), `no eligible task`, `no parent with analysed tasks in both arms`, or
+`non-finite outcome` (an overflowing outcome value; the figure is null and the report still prints).
 No parent session id is reported. The text prints one section after the per-build table, counts
 and differences only. A refused read (unsettled window, truncated scan) and a sealed read carry no
 `parent_concentration` key, and `--operational` has none.

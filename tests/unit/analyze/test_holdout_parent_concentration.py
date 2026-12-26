@@ -297,6 +297,61 @@ def test_no_eligible_task_gives_every_figure_null_with_a_reason(
     assert block.equal_parent_weight.reason == holdout.NO_TASKS
 
 
+def test_the_block_is_the_reports_last_key(log: HoldoutLog) -> None:
+    """Appended last, so every key that was there keeps its place."""
+    hours = _Hours()
+    _tasks(log, hours, "parent-a", served=[1, 2], withheld=[3, 4])
+    for hours_after in (1, 25):
+        log.sweep(at=UNTIL + timedelta(hours=hours_after))
+
+    keys = list(_analyze(log).model_dump())
+
+    assert keys[-1] == "parent_concentration"
+    assert keys[-2] == "notes"
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        # inf in both arms of one parent: nan, not a figure.
+        ([("a", False, float("inf")), ("a", True, float("inf"))], None),
+        # opposite infinities across parents: fsum would raise here.
+        (
+            [
+                ("a", False, float("inf")),
+                ("a", True, 1.0),
+                ("b", False, 1.0),
+                ("b", True, float("inf")),
+            ],
+            None,
+        ),
+        # near-overflow values: the sum overflows, the report must not raise.
+        ([("a", False, 1e308)] * 4 + [("a", True, 1e308)] * 4, None),
+        ([("a", False, 3.0), ("a", True, 1.0)], 2.0),
+    ],
+)
+def test_a_non_finite_outcome_is_null_with_a_reason_and_never_raises(
+    values: list[tuple[str, bool, float]], expected: float | None
+) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    units = [SimpleNamespace(parent=p, withheld=w) for p, w, _ in values]
+    y = np.array([v for _, _, v in values], dtype=np.float64)
+
+    figure = holdout._equal_parent_weight(units, y)  # type: ignore[arg-type]
+
+    assert figure.mean_difference == expected
+    assert (figure.reason == "non-finite outcome") is (expected is None)
+
+    served = np.array([not w for _, w, _ in values])
+    strata = np.array(["s"] * len(values))
+    subset = holdout._parent_subset(y, served, strata, np.ones(len(values), bool))
+    assert subset.difference is None or subset.reason is None
+    assert (subset.reason == "non-finite outcome") or subset.difference is not None
+
+
 def test_the_block_carries_no_inference_and_names_no_parent(log: HoldoutLog) -> None:
     seed_experiment(log, effect=0.7, seed=3, parents=3)
     log.sweep()
