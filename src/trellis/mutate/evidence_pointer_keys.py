@@ -23,7 +23,11 @@ citations from a pack scoped to another project
 shield a memory from noise tagging. Its writers are the session-capture sweep
 (through corpus sync's ``sync_records``) and ``trellis worker
 backfill-project-records`` (through ``apply_derived_metadata``); neither passes
-a door below.
+a door below. Refusing the key alone did not stop a caller steering a record:
+the backfill picks its rows by the ``capture:`` id prefix and joins them by
+``metadata.session_id``, both caller-writable, so that namespace is reserved at
+the handler too (``evidence_handler.capture_write_refusal``) and the backfill
+reads only sweep-shaped rows.
 
 The handler cannot hold this rule for every door:
 ``save_memory(supersedes=)`` stamps a document's ``lifecycle`` through
