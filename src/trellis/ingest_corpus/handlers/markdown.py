@@ -27,6 +27,10 @@ _WIKILINK = re.compile(r"\[\[([^\]\[|#\n]+)(?:[#|][^\]\[\n]*)?\]\]")
 
 #: Frontmatter keys the sync layer owns; a note that happens to declare
 #: one cannot corrupt sync bookkeeping, so it is namespaced instead.
+#: ``domain_resolution`` is the session-capture sweep's project record, which
+#: demotion reads (#1448): a note cannot plant one either. A literal, not the
+#: ``trellis.ops`` constant, so this pure parser imports nothing; the handler
+#: tests pin that the two agree.
 _RESERVED_KEYS = frozenset(
     {
         "source_path",
@@ -35,6 +39,7 @@ _RESERVED_KEYS = frozenset(
         "parent_doc_id",
         "chunk_index",
         "char_span",
+        "domain_resolution",
     }
 )
 
