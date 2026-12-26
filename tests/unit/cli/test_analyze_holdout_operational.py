@@ -34,7 +34,14 @@ runner = CliRunner()
 WINDOW = ["--until", UNTIL.isoformat(), "--days", str(DAYS)]
 FAST = ["--permutations", "99", "--bootstraps", "50", "--power-sims", "5"]
 #: Top-level keys only the outcome analysis writes.
-OUTCOME_KEYS = {"seed", "inference", "covariate_adjusted", "power", "guardrails"}
+OUTCOME_KEYS = {
+    "seed",
+    "inference",
+    "covariate_adjusted",
+    "power",
+    "guardrails",
+    "parent_concentration",
+}
 
 
 @pytest.fixture(autouse=True)
