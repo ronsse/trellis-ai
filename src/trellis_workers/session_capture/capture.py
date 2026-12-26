@@ -55,9 +55,9 @@ import structlog
 
 from trellis.classify.dedup.minhash import MinHashIndex
 from trellis.core.hashing import content_hash
+from trellis.core.reserved_doc_ids import CAPTURE_DOC_ID_PREFIX
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.ingest_corpus.models import SyncRecord
-from trellis.core.reserved_doc_ids import CAPTURE_DOC_ID_PREFIX
 from trellis.ingest_corpus.sync import sync_records
 from trellis.llm.egress import (
     EgressGate,

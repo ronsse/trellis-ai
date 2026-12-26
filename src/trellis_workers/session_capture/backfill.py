@@ -22,15 +22,17 @@ otherwise :data:`AMBIGUOUS` and nothing is written.
 caller could once write, the id prefix and ``metadata["session_id"]``, so a row
 planted under ``capture:<source>:`` naming another session's id would have had
 that session's project stamped onto it. No caller door may create or rewrite a
-``capture:`` row any more (:data:`~trellis.core.reserved_doc_ids.CAPTURE_DOC_ID_PREFIX`),
-and before computing a record the backfill also requires the marks every sweep
-write leaves (:func:`~trellis.core.reserved_doc_ids.is_sweep_shaped_capture`:
-``source_system`` equal to the id's source and ``source_path`` naming the row's
-own ``session_id``), on the first read and on the re-read. A row without them is
-:data:`NOT_A_CAPTURE` and nothing is written. Those marks were caller-writable
-before the reservation, so they are not proof of authorship: a row planted
-earlier by a caller who copied the shape passes; ``trellis analyze domains``
-counts the rows that fail (``domain_resolution_audit``).
+``capture:`` row any more
+(:data:`~trellis.core.reserved_doc_ids.CAPTURE_DOC_ID_PREFIX`), and before
+computing a record the backfill also requires the marks every sweep write
+leaves, on the first read and on the re-read
+(:func:`~trellis.core.reserved_doc_ids.is_sweep_shaped_capture`:
+``source_system`` equal to the id's source, and ``source_path`` naming the
+row's own ``session_id``). A row without them is :data:`NOT_A_CAPTURE` and
+nothing is written. Those marks were caller-writable before the reservation,
+so they are not proof of authorship: a row planted earlier by a caller who
+copied the shape passes. ``trellis analyze domains`` counts the rows that fail
+(``domain_resolution_audit``).
 
 **Temp-directory sessions.** The sweep never captures a session launched in a
 temp directory (:func:`~.transcripts.is_ephemeral_project`), so a capture whose
@@ -385,7 +387,7 @@ def backfill_project_records(
     return report
 
 
-def _planned_record(
+def _planned_record(  # noqa: PLR0911 - one return per outcome, in order
     registry: StoreRegistry,
     doc: Mapping[str, Any] | None,
     *,

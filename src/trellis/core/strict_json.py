@@ -16,21 +16,17 @@ from typing import Any
 
 def strict_json_equal(left: Any, right: Any) -> bool:
     """Whether ``left`` and ``right`` are the same JSON value, types included."""
-    if isinstance(left, Mapping) or isinstance(right, Mapping):
-        if not (isinstance(left, Mapping) and isinstance(right, Mapping)):
-            return False
-        if left.keys() != right.keys():
-            return False
-        return all(strict_json_equal(left[key], right[key]) for key in left)
-    if isinstance(left, list) or isinstance(right, list):
-        if not (isinstance(left, list) and isinstance(right, list)):
-            return False
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return left.keys() == right.keys() and all(
+            strict_json_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list) and isinstance(right, list):
         return len(left) == len(right) and all(
             strict_json_equal(a, b) for a, b in zip(left, right, strict=True)
         )
-    if type(left) is not type(right):
-        return False
-    return bool(left == right)
+    # One a container and the other not, or two scalars: the types must match
+    # exactly (``bool`` is a subclass of ``int``, so ``isinstance`` will not do).
+    return type(left) is type(right) and bool(left == right)
 
 
 __all__ = ["strict_json_equal"]

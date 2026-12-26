@@ -1664,7 +1664,7 @@ trellis ingest evidence <file> [--reingest-redacted] [--format text|json]
 | `file` | **Yes** | Path to evidence JSON file |
 | `--reingest-redacted` | No | Write over an `evidence_id` that was redacted. Without it a write to a redacted id exits `2` (`redaction_tombstone_overwrite`, in text and JSON alike) and the row stays blank; with it the row is written and stamped `reingested_after_redaction` (see `trellis curate redact`) |
 
-An `evidence_id` starting `trace-summary:` exits `2` (`reserved_trace_summary_id`, in text and JSON alike) and nothing is written: that prefix belongs to the trace embed worker.
+An `evidence_id` starting `trace-summary:` exits `2` (`reserved_trace_summary_id`, in text and JSON alike) and nothing is written: that prefix belongs to the trace embed worker. An `evidence_id` starting `capture:` exits `2` the same way (`reserved_capture_id`): that prefix belongs to the session-capture sweep (#1448).
 
 **Example:**
 
@@ -4435,7 +4435,15 @@ The stamp's first deterministic producer is an explicit declaration by the agent
 Undoing a stamp:
 
 - **Entity:** `execute_mutation("entity.update", {"entity_id": N, "properties": {"lifecycle": {"state": "current"}}})` — the same operation and top-level property merge as the stamp. It leaves `lifecycle` set to `current` rather than removing the key, which the gate reads exactly as an unstamped node. **Not for a precedent node**: `entity.update` refuses any write to `properties.lifecycle` where the current node type is `"precedent"`, naming `precedent.demote`/`precedent.reinstate` as the way to change it instead — those are the only path for a precedent, supersession stamp or not.
-- **Document (operator-only):** read the metadata bag with `GET /api/v1/documents/{doc_id}`, set its `lifecycle` to `{"state": "current"}`, and submit `execute_mutation("evidence.ingest", {"evidence": {"doc_id": …, "content": <unchanged>, "metadata": <bag>, "preserve_updated_at": true}}, idempotency_key=<fresh>)`, adding `"uri": <the bag's uri>` when the content is empty (the handler refuses empty content without one). `current` is the only `lifecycle` a caller may write through `execute_mutation` or `POST /commands/batch` (with no `superseded_by` or `valid_until`), and the bag's `evidence_ref`, when it has one, must go back unchanged: any other `lifecycle`, or a new or changed `evidence_ref`, is refused before anything is written. `execute_mutation` runs the default `soft` executor, so with `TRELLIS_ENABLE_EMBED_ON_INGEST=1` this re-embeds the document and restamps its vector row's `created_at`. There is no restore tool.
+- **Document (operator-only):** read the metadata bag with `GET /api/v1/documents/{doc_id}`, set its `lifecycle` to `{"state": "current"}`, and submit `execute_mutation("evidence.ingest", {"evidence": {"doc_id": …, "content": <unchanged>, "metadata": <bag>, "preserve_updated_at": true}}, idempotency_key=<fresh>)`, adding `"uri": <the bag's uri>` when the content is empty (the handler refuses empty content without one). `current` is the only `lifecycle` a caller may write through `execute_mutation` or `POST /commands/batch` (with no `superseded_by` or `valid_until`), and the bag's `evidence_ref` and `domain_resolution`, when it has them, must go back unchanged (`domain_resolution` compared type-strictly: `v: 2.0` is not `v: 2`, `true` is not `1`): any other `lifecycle`, or a new or changed `evidence_ref` or `domain_resolution`, is refused before anything is written. `execute_mutation` runs the default `soft` executor, so with `TRELLIS_ENABLE_EMBED_ON_INGEST=1` this re-embeds the document and restamps its vector row's `created_at`. There is no restore tool.
+
+On a `capture:` row the rest of the bag must also go back exactly as read, with the content unchanged: that is the one caller write the capture namespace accepts (below).
+
+#### Reserved capture ids
+
+A caller may neither create nor rewrite a document whose id starts `capture:` (#1448): `trellis worker backfill-project-records` selects rows by that prefix and joins each to a transcript by its `metadata.session_id`, so a row filed there naming another session's id would have that session's project stamped onto it, and demotion reads the record. `EvidenceIngestHandler`, which every REST and MCP document door ends in, refuses such a write with `reserved_capture_id` and nothing written, whether or not a row exists, unless it is a change to the row's `lifecycle` alone: the row exists at the caller's clearance, the write carries a `lifecycle`, the content is the stored content and every other metadata key is the stored one (type-strict). That is the write `save_memory(supersedes=<capture id>)`, the reconcile verdicts, `retention.restore`'s re-stamp and `trellis curate corrections apply` make on a target, and the undo above; which `lifecycle` a caller may send is still each door's rule. So `POST /documents` (which refuses any `lifecycle`), `POST /evidence` and `trellis ingest evidence` refuse every `capture:` id, and a `save_memory(doc_id="capture:...")` fails with the same message. **Behaviour change:** a re-put of a capture row with any other change (a new `session_id`, a dropped `lifecycle`, `reingest_redacted` over a redacted capture) is refused where it was accepted. The sweep writes through `sync_records`, never the handler, and the internal metadata writers (archive, noise tags, label writes, redaction, the backfill, `admin resync-vector-metadata`) write past it, so none of them is affected. No corpus or conversation sync can name the prefix: their ids are `corpus:<source>:` and `conversation:<source>:`, and no option chooses another.
+
+**Record audit, before `TRELLIS_DEMOTION_CITATION_SCOPE=own_project`.** This change rewrites no stored row. `trellis analyze domains --format json` reports `domain_resolution_audit`: `non_capture_rows_with_record` (parent rows outside `capture:` carrying a top-level `domain_resolution`) and `captures_not_sweep_shaped` (`capture:` parent rows without the sweep's marks, of which `with_record` carry a record). Both should be `0`; a row either counts was written by a caller before #1448, and its record is not evidence of a project. One case keeps a caller-chosen record alive by design: a corpus row written before #1448 from a note whose frontmatter named `domain_resolution` carries it at the top level, and a re-sync keeps it, because sync merges the stored bag under the new one (`{**stored, **metadata}`); the note's value now lands under `frontmatter_domain_resolution` and the old top-level key stays until the row is rewritten without it. It is counted under `non_capture_rows_with_record`. The sweep-shape marks are not proof of authorship (a caller who copied them before #1448 passes), so the audit is a floor, not a guarantee.
 
 ---
 
@@ -4488,7 +4496,7 @@ result = executor.execute(cmd)
 
 | Operation | Required Args | Description |
 |-----------|---------------|-------------|
-| `evidence.ingest` | `evidence` (dict) | Ingest evidence via the mutation pipeline. A caller-chosen `evidence.doc_id` may not start with `trace-summary:` (the trace embed worker's namespace: a row there makes the trace it names look already embedded, so its real summary is never written; code `reserved_trace_summary_id`), may not sit in the `precedent://learning/` namespace, and may not be a minted `<x>#chunk-<digits>` chunk id (both `reserved_document_id`). The prefix is exact and case-sensitive. `POST /api/v1/evidence`, `POST /api/v1/documents`, MCP `save_memory` and `trellis ingest evidence` refuse it the same way |
+| `evidence.ingest` | `evidence` (dict) | Ingest evidence via the mutation pipeline. A write at an `evidence.doc_id` under `capture:` is refused (`reserved_capture_id`) unless it changes the row's `lifecycle` alone ([Reserved capture ids](#reserved-capture-ids)). A caller-chosen `evidence.doc_id` may not start with `trace-summary:` (the trace embed worker's namespace: a row there makes the trace it names look already embedded, so its real summary is never written; code `reserved_trace_summary_id`), may not sit in the `precedent://learning/` namespace, and may not be a minted `<x>#chunk-<digits>` chunk id (both `reserved_document_id`). The prefix is exact and case-sensitive. `POST /api/v1/evidence`, `POST /api/v1/documents`, MCP `save_memory` and `trellis ingest evidence` refuse it the same way |
 | `classification.set` | `doc_id`, `sensitivity` | Relabel a document's `DataClassification.sensitivity` (metadata only; `updated_at` preserved, vector row re-mirrored). A document above the caller's clearance is `target_not_found`, as a missing one is; a requested label above the caller's clearance is refused (`policy_violation`, nothing written); a chunk id is `classification_set_chunk`; an id that is not a live document (a graph node, a trace, a deleted document) is `target_not_found`, as a missing one is; a malformed `doc_id`/`sensitivity` is `classification_set_shape`. Re-applying the stored label is a successful no-op, with two exceptions. `restricted` over a record that cannot be parsed, which reads `restricted` without stating it, replaces the record: fields that validate are kept, and anything else is dropped and not kept anywhere. `public` writes the exact record an `external` key reads, so a record that only reads `public` is rewritten, and one carrying regulatory tags, a jurisdiction, another version or an unknown field is refused (`classification_public_discards`, nothing written). A row whose `metadata` is not an object fails with `Execution failed: <class>` and is not repaired. Also available via `trellis curate classify-sensitivity` and `POST /api/v1/documents/{doc_id}/sensitivity` |
 | `classification.tag_regulatory` | `doc_id`, `tags` (list of strings) or `clear` (bool) | Set a document's `DataClassification.regulatory_tags` without changing which documents a key can read (metadata only; `updated_at` preserved, vector row re-mirrored). `tags` replaces the set (lower-cased, de-duplicated, sorted; at most 32 distinct tags of at most 64 characters, counted after normalisation); `clear: true` with no `tags` removes it. Writes only that field and leaves `classified_by` alone; a document with no record gets one at `internal` with `classified_by: ["regulatory-tag"]`, which `classify label-candidates` still scans. A `public` document, a record that cannot be read and a chunk id are refused with nothing written (`regulatory_tags_public`, `regulatory_tags_corrupt_record`, `regulatory_tags_chunk`); a document above the caller's clearance, and an id that is not a live document, is `target_not_found`; both or neither of `tags`/`clear` is `regulatory_tags_shape`. Also available via `trellis curate tag-regulatory` and `POST /api/v1/documents/{doc_id}/regulatory-tags`, and through MCP `execute_mutation` and REST `POST /commands/batch` with the caller's clearance (no dedicated MCP tool) |
 | `evidence.attach` | `evidence_id`, `target_id`, `target_type` | Attach evidence to a trace, entity, or precedent |
@@ -4747,9 +4755,12 @@ side unrecorded or `none_*`, or a pack that named no domain, counts as under
 `all`: unknown is not evidence of a wrong project, and history carries no
 records. Helpful citations are never scoped. The item side is the item's own
 document row: a chunk is not read through its parent, and a trace id has no
-row, so both read as unknown. A caller cannot write the item's record: every
-caller document door refuses `metadata.domain_resolution` (#1448), so it comes
-from the session-capture sweep or `trellis worker backfill-project-records`.
+row, so both read as unknown. Since #1448 a caller can neither write the
+item's record nor steer one onto a row: every caller document door refuses
+`metadata.domain_resolution`, no caller door may create or rewrite a `capture:`
+row (the backfill's selection), and the backfill reads only sweep-shaped rows.
+Rows written before #1448 are not covered by that: run the
+[record audit](#reserved-capture-ids) before switching `own_project` on.
 Each `demotion_screen.decisions[]` row carries
 `unhelpful_counted` (what the active scope counted), `unhelpful_foreign_project`
 and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An unrecognised
@@ -6871,8 +6882,20 @@ trellis worker backfill-project-records [--apply] [--limit N] [--stale-versions]
 joined on its stored `metadata["session_id"]` to every transcript under the root whose
 file stem equals it, which is how the sweep derives a session id, sub-agent
 transcripts nested under their parent session included. Nothing else is read: never
-the capture's text, title or tags. No transcript, or no `session_id`:
-`transcript_missing`, and no record is written. A capture whose only matching
+the capture's text, title or tags. No transcript: `transcript_missing`, and no record
+is written.
+
+**Only sweep-shaped rows are read (#1448).** Before the join, the row must carry the
+marks every sweep write leaves: `metadata.source_system` equal to the id's `<source>`
+segment, and `metadata.source_path` of the form `session/<session_id>#<n>` naming the
+row's own `session_id` (`trellis.core.reserved_doc_ids.is_sweep_shaped_capture`). It is
+checked on the first read and again on the re-read before the write. A row without
+them (no `session_id` included) is `not_a_capture` and nothing is written. These marks
+are not proof of authorship: they were writable through a caller door until #1448
+reserved the `capture:` namespace, so a row a caller planted earlier with the same
+shape passes. Since #1448 no caller door may create or rewrite a `capture:` row (see
+[Reserved document ids](#reserved-capture-ids)), so a row written after it is the
+sweep's. A capture whose only matching
 transcripts sit under a temp-directory project (`is_ephemeral_project`, the sweep's
 own skip rule) is `ephemeral` and nothing is written; one with both a temp-directory
 transcript and another is `ambiguous`, because the capture may have come from either.
@@ -6940,7 +6963,8 @@ skip one; a second run picks up a skipped row.
 | `stale_version` | Carries an older-version record; `--stale-versions` not passed | no |
 | `stale_kept` | `--stale-versions`, but the capture-time record would become `cwd_absent` | no |
 | `ephemeral` | Only temp-directory transcripts match | no |
-| `transcript_missing` | No transcript matches, or no `session_id` | no |
+| `not_a_capture` | The row lacks the sweep's marks (`source_system`, a `source_path` naming its `session_id`) | no |
+| `transcript_missing` | No transcript matches the row's `session_id` | no |
 | `ambiguous` | Matching transcripts disagree, or mix temp-directory and other | no |
 | `redacted` | A redaction tombstone, read or landing before the write | no |
 | `vanished` | Deleted while the run went | no |
@@ -7858,7 +7882,7 @@ above its own clearance, and cannot touch a document it may not read.**
   `lifecycle` or `evidence_ref` key in `metadata` is also a 422, whatever its
   value and the caller: the pack builder withholds by id, so a `lifecycle` would
   withhold every item under this document's id (a graph node's included) and an
-  `evidence_ref` the item whose successor it names. `correction_proposal_id`, `correction_of` and `correction_evidence_uri` are refused the same way: only `trellis curate corrections apply` writes them. So is `domain_resolution`, the project record demotion reads under `own_project` scope: only the session-capture sweep and `trellis worker backfill-project-records` write it, and neither passes this door (#1448). Supersede with MCP `save_memory(supersedes=...)`; the
+  `evidence_ref` the item whose successor it names. `correction_proposal_id`, `correction_of` and `correction_evidence_uri` are refused the same way: only `trellis curate corrections apply` writes them. So is `domain_resolution`, the project record demotion reads under `own_project` scope: only the session-capture sweep and `trellis worker backfill-project-records` write it, and neither passes this door (#1448). A `doc_id` under `capture:` is refused here too (`reserved_capture_id`): this route cannot send a `lifecycle`, the one change a caller may make to a capture row. Supersede with MCP `save_memory(supersedes=...)`; the
   refusal names the writer for each key. The handler does not hold this rule:
   `evidence.ingest` takes the keys from `save_memory(supersedes=)`, so each
   agent-facing door holds it. MCP `save_memory` holds the same strict rule on

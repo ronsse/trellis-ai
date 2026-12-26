@@ -1132,7 +1132,9 @@ from the transcripts that are still on disk.
    trellis worker backfill-project-records --format json
    ```
 
-   Read `outcomes`: `would_write` is what `--apply` will write; `transcript_missing`
+   Read `outcomes`: `would_write` is what `--apply` will write; `not_a_capture` is a
+   row under the prefix that lacks the sweep's marks (a caller wrote it; it gets no
+   record); `transcript_missing`
    is captures whose transcript is gone (they stay unrecorded; nothing is guessed);
    `ambiguous` is a session id whose transcripts disagree (or mix a temp directory
    with another); `ephemeral` is a capture
