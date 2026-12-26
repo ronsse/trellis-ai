@@ -1712,24 +1712,29 @@ class PackBuilder:
         # disclosure would make a pointer again is withheld here. Every such
         # item sits in the tail, so re-running disclosure without it leaves
         # every other item's form unchanged, and the freed slot is not
-        # backfilled: the walk has already run.
+        # backfilled: the walk has already run. The walk charged the item, so
+        # its step stays in ``budget_trace`` marked ``withheld`` and its row
+        # is priced at that charge: a replay re-runs the walk from both.
         repeat_ids = self._pointer_repeat_ids(selected, disclosure_result, served)
         if repeat_ids:
             selected, repeats = self._partition(
                 selected, lambda item: item.item_id in repeat_ids
             )
-            rejected.extend(self._reject(repeats, SESSION_DEDUP_POINTER_REPEAT_REASON))
-            budget_trace = [
-                step for step in budget_trace if step.item_id not in repeat_ids
-            ]
+            rejected.extend(
+                self._reject(
+                    repeats,
+                    SESSION_DEDUP_POINTER_REPEAT_REASON,
+                    price=partial(self._item_budget_tokens, index_mode=index_mode),
+                )
+            )
             disclosure_result = apply_disclosure(selected, disclosure_config)
         selected = disclosure_result.items
         budget_trace = self._recharge_budget_trace(
             budget_trace,
             selected,
             index_mode=index_mode,
-            # A withheld pointer still moved the running totals.
-            demoted=frozenset(disclosure_result.pointer_item_ids) | repeat_ids,
+            demoted=frozenset(disclosure_result.pointer_item_ids),
+            withheld=dict.fromkeys(repeat_ids, SESSION_DEDUP_POINTER_REPEAT_REASON),
         )
 
         selected = self._annotate_selected_items(selected)
@@ -3552,6 +3557,8 @@ class PackBuilder:
                             if b.walk_tokens is not None
                             else {}
                         ),
+                        # Only on a step a post-walk gate withheld (#1426).
+                        **({"withheld": b.withheld} if b.withheld else {}),
                     }
                     for b in report.budget_trace
                 ],
@@ -5006,6 +5013,7 @@ class PackBuilder:
         *,
         index_mode: bool,
         demoted: frozenset[str] = frozenset(),
+        withheld: Mapping[str, str] | None = None,
     ) -> list[BudgetStep]:
         """Re-price the included steps against the text actually served.
 
@@ -5030,10 +5038,19 @@ class PackBuilder:
         body, so "a demoted step has no ``walk_tokens``" can only mean an
         event written before the field.
 
-        Returns the trace unchanged when nothing was demoted, so the
-        common path allocates nothing.
+        ``withheld`` maps an id the walk admitted but a later gate withheld
+        (#1426, ``session_dedup_pointer_repeat``) to that gate's reason. Its
+        step stays where the walk put it, as ``included=False`` with
+        ``withheld`` set and ``item_tokens`` at the walk's charge, because the
+        walk spent that charge: dropping the step would let a re-run of the
+        walk admit a candidate the real one turned away. The pack paid
+        nothing for it, so the served ``running_total`` does not grow.
+
+        Returns the trace unchanged when nothing was demoted or withheld, so
+        the common path allocates nothing.
         """
         served = {item.item_id: item for item in items}
+        withheld = withheld or {}
 
         def repriced(step: BudgetStep) -> bool:
             item = served.get(step.item_id)
@@ -5042,13 +5059,29 @@ class PackBuilder:
             charge = self._item_budget_tokens(item, index_mode=index_mode)
             return charge != step.item_tokens
 
-        if not demoted and not any(repriced(step) for step in budget_trace):
+        if (
+            not demoted
+            and not withheld
+            and not any(repriced(step) for step in budget_trace)
+        ):
             return budget_trace
 
         recharged: list[BudgetStep] = []
         running = 0
         for step in budget_trace:
             item = served.get(step.item_id)
+            reason = withheld.get(step.item_id)
+            if step.included and reason is not None:
+                recharged.append(
+                    BudgetStep(
+                        item_id=step.item_id,
+                        item_tokens=step.item_tokens,
+                        running_total=running,
+                        included=False,
+                        withheld=reason,
+                    )
+                )
+                continue
             if not step.included or item is None:
                 recharged.append(step)
                 continue
