@@ -53,7 +53,9 @@ def _write(door: str, doc_id: str, metadata: dict, content: str = TEXT) -> str:
     try:
         if door == "save_memory":
             with as_http(["ingest"]):
-                return str(save_memory(content=content, doc_id=doc_id, metadata=metadata))
+                return str(
+                    save_memory(content=content, doc_id=doc_id, metadata=metadata)
+                )
         with as_http(["mutate"]):
             return str(
                 execute_mutation(
