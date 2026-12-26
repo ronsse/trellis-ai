@@ -254,6 +254,119 @@ class TestReplayReproducesTheWalk:
         report = pack_replay.replay_authority_rank(log)
         assert report.unmodelled_reasons.get("pointer_repeat_withheld") == 1
 
+    def test_feedback_prior_replay_refuses_a_withholding_pack(
+        self, log: SQLiteEventLog, tmp_path: Path
+    ) -> None:
+        _token_bound_withholding_pack(log, tmp_path)
+        report = pack_replay.replay_feedback_prior(log)
+        assert report.unmodelled_reasons.get("pointer_repeat_withheld") == 1
+
+
+class _Fixed:
+    """A strategy that returns the items it was last given."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.items: list[PackItem] = []
+
+    def search(self, *_args: Any, **_kwargs: Any) -> list[PackItem]:
+        return [item.model_copy() for item in self.items]
+
+
+def _sized(
+    item_id: str, score: float, repeats: int, stamp: str | None = None
+) -> PackItem:
+    return PackItem(
+        item_id=item_id,
+        item_type="entity" if stamp else "document",
+        excerpt=f"{item_id} body: " + "lorem ipsum dolor sit amet " * repeats,
+        relevance_score=score,
+        metadata={"graph_selection": stamp} if stamp else {},
+        strategy_source="graph" if stamp else "kw",
+    )
+
+
+class TestGraphSelectionRefillFreesAWithheldGraphRow:
+    """A withheld graph-axis pointer repeat was charged by the walk.
+
+    Withholding its stamp removes it before the walk, so its charge is free
+    for the candidates behind it: the replay must predict what a real
+    rebuild without the stamped items serves.
+    """
+
+    STAMP = "recency_window"
+
+    def _second_pack(
+        self, tmp_path: Path, tag: str, *, drop_stamped: bool
+    ) -> tuple[SQLiteEventLog, list[str]]:
+        log = SQLiteEventLog(tmp_path / f"{tag}.db")
+        keyword, graph = _Fixed("kw"), _Fixed("graph")
+        builder = PackBuilder(
+            strategies=[keyword, graph],  # type: ignore[list-item]
+            event_log=log,
+            disclosure=DisclosureConfig(body_items=1),
+        )
+        # Round 1: the graph item is served as a pointer.
+        keyword.items = [_sized("K1", 0.99, 10)]
+        graph.items = [_sized("G", 0.50, 30, self.STAMP)]
+        packs = [
+            builder.build(
+                "g",
+                clearance="restricted",
+                session_id="gs",
+                budget=PackBudget(max_items=10, max_tokens=4000),
+            )
+        ]
+        # Round 2: G would be a pointer again and is withheld after the walk
+        # charged it; the small keyword items behind it are cut on tokens.
+        keyword.items = [_sized("K2", 0.99, 10)] + [
+            _sized(f"T{n}", 0.30 - n / 100, 1) for n in range(12)
+        ]
+        graph.items = (
+            []
+            if drop_stamped
+            else [_sized("G2", 0.60, 3, self.STAMP), _sized("G", 0.50, 30, self.STAMP)]
+        )
+        packs.append(
+            builder.build(
+                "g",
+                clearance="restricted",
+                session_id="gs",
+                budget=PackBudget(max_items=40, max_tokens=340),
+            )
+        )
+        for pack in packs:
+            record_feedback(
+                PackFeedback.from_agent_signal(
+                    run_id="r",
+                    pack_id=pack.pack_id,
+                    helpful_item_ids=[pack.items[0].item_id],
+                ),
+                log_dir=tmp_path / f"fb-{tag}",
+                event_log=log,
+                pack_id=pack.pack_id,
+            )
+        return log, [item.item_id for item in packs[-1].items]
+
+    def test_replay_predicts_the_real_rebuild(self, tmp_path: Path) -> None:
+        log, served = self._second_pack(tmp_path, "orig", drop_stamped=False)
+        rebuilt_log, rebuilt = self._second_pack(tmp_path, "cf", drop_stamped=True)
+        try:
+            payload = log.get_events(
+                event_type=EventType.PACK_ASSEMBLED, limit=10, order="asc"
+            )[-1].payload
+            assert any(step.get("withheld") for step in payload["budget_trace"])
+            real = [item_id for item_id in rebuilt if item_id not in served]
+            assert real, "the construction must free budget for a replacement"
+
+            report = pack_replay.replay_graph_selection(log, graph_selection=self.STAMP)
+
+            assert report.unmodelled_packs == 0
+            assert report.replacement_servings == len(real)
+        finally:
+            log.close()
+            rebuilt_log.close()
+
 
 class TestReasonIsKnown:
     def test_reason_is_in_the_cutoff_replay_pool(self) -> None:

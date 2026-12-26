@@ -87,7 +87,10 @@ from trellis.retrieve.class_prior import (
     ClassPriorConfig,
 )
 from trellis.retrieve.concentration import parent_id_of
-from trellis.retrieve.disclosure import POINTER_LABEL_MAX_CHARS
+from trellis.retrieve.disclosure import (
+    POINTER_LABEL_MAX_CHARS,
+    SESSION_DEDUP_POINTER_REPEAT_REASON,
+)
 from trellis.retrieve.excerpts import (
     DEFAULT_FLOOR_EXEMPT_ITEM_TYPES,
     EXCERPT_MAX_CHARS,
@@ -1833,8 +1836,15 @@ def _walk(
     A candidate a post-walk gate withheld (:attr:`_Candidate.withheld_after_walk`)
     is charged where it fits and never returned: the walk spent its tokens and
     the pack served nothing for them. A re-run that moves it into the bodies
-    would serve it; this set does not model that, so a refill can under-count
-    its replacements by at most the pack's withheld rows.
+    would serve it; this set does not model that.
+
+    What a replay cannot know about session dedup: the payload records the
+    pointer-repeat status only of rows the pack actually withheld. A
+    counterfactual that turns some other item into a pointer (a lower
+    ``body_items``, a re-rank, a refill into the tail) may put an item the
+    session has already seen as a pointer there; the builder would withhold
+    it and the replay counts it as served. Such figures are upper bounds on
+    what is served.
     """
     admitted: set[str] = set()
     total = 0
@@ -2241,9 +2251,13 @@ def _refill_pack(
     strategy_by_rejected = {
         r["item_id"]: r.get("strategy_source")
         for r in rejected_rows
-        if r.get("reason") in ("token_budget", "max_items")
+        if r.get("reason")
+        in ("token_budget", "max_items", SESSION_DEDUP_POINTER_REPEAT_REASON)
         and isinstance(r.get("item_id"), str)
     }
+    # A graph row withheld as a session pointer repeat was walked and charged,
+    # so it is classified like a cut graph row: withholding its stamp removes
+    # it before the walk and frees its charge.
     # Only served rows record ``graph_selection``, but one graph search stamps
     # every item it returns alike, so a pack whose served graph rows agree on
     # one value settles the candidates the budget turned away.
