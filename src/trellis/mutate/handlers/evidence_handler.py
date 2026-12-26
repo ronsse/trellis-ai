@@ -17,10 +17,14 @@ from trellis.core.precedent_document import (
     reserved_document_id_message,
 )
 from trellis.core.reserved_doc_ids import (
+    RESERVED_CAPTURE_ID_CODE,
     RESERVED_TRACE_SUMMARY_ID_CODE,
     TRACE_SUMMARY_DOC_ID_PREFIX,
+    is_capture_doc_id,
+    reserved_capture_id_message,
     reserved_trace_summary_id_message,
 )
+from trellis.core.strict_json import strict_json_equal
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.errors import PolicyViolationError, StoreError, ValidationError
 from trellis.llm.egress import EgressGate
@@ -31,11 +35,12 @@ from trellis.mutate.overwrite_record import resolve_overwrite_record
 from trellis.mutate.sensitivity_floor import (
     SENSITIVITY_FLOOR_POLICY_ID,
     refuse_written_label,
+    visible_document,
 )
 from trellis.retrieve.embed_ingest_hook import EMBED_INPUT_CHAR_CAP
 from trellis.retrieve.reference import summary_refusal
 from trellis.retrieve.sensitivity import OverwriteRefusedError, refuse_overwrite
-from trellis.schemas.classification import sensitivity_of
+from trellis.schemas.classification import LIFECYCLE_KEY, sensitivity_of
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 
@@ -81,6 +86,61 @@ def _evidence_document_id(
         msg = reserved_trace_summary_id_message("evidence.doc_id", value)
         raise ValidationError(msg, code=RESERVED_TRACE_SUMMARY_ID_CODE)
     return value
+
+
+def _without_lifecycle(metadata: Any) -> dict[str, Any] | None:
+    if not isinstance(metadata, dict):
+        return None
+    return {k: v for k, v in metadata.items() if k != LIFECYCLE_KEY}
+
+
+def capture_write_refusal(
+    document_store: Any,
+    doc_id: str,
+    content: str,
+    metadata: dict[str, Any],
+    *,
+    clearance: Sensitivity,
+) -> ValidationError | None:
+    """The refusal for an ``evidence.ingest`` write under ``capture:``, or ``None``.
+
+    The session-capture sweep writes its rows through ``sync_records``, never
+    through this handler, so every write that reaches here at a ``capture:`` id
+    is someone else's (#1448). The one accepted is a change to the row's
+    ``lifecycle`` alone: the row exists and the caller may read it, the write
+    carries a ``lifecycle``, its content is the stored content, and every other
+    metadata key is the stored one, compared type-strictly. That is the write
+    ``save_memory(supersedes=...)``, the reconcile verdicts, ``retention.restore``'s
+    re-stamp and ``trellis curate corrections apply`` make on a target (each
+    re-sends the stored row with a new ``lifecycle``), and the documented
+    operator undo of a stamp. Which ``lifecycle`` a caller may send is the
+    doors' rule (:mod:`trellis.mutate.evidence_pointer_keys`), not this one's.
+
+    Everything else is refused in the same words, whether or not a row exists,
+    and a row above ``clearance`` reads as absent: a create, a re-put with any
+    other change (a new ``session_id`` included), and a re-put that leaves the
+    ``lifecycle`` out.
+    """
+    if not is_capture_doc_id(doc_id):
+        return None
+    refusal = ValidationError(
+        reserved_capture_id_message("evidence.doc_id", doc_id),
+        code=RESERVED_CAPTURE_ID_CODE,
+    )
+    if LIFECYCLE_KEY not in metadata:
+        return refusal
+    stored = visible_document(document_store, doc_id, clearance=clearance)
+    if stored is None:
+        return refusal
+    stored_content = stored.get("content")
+    if not isinstance(stored_content, str) or stored_content != content:
+        return refusal
+    stored_rest = _without_lifecycle(stored.get("metadata"))
+    if stored_rest is None or not strict_json_equal(
+        stored_rest, _without_lifecycle(metadata)
+    ):
+        return refusal
+    return None
 
 
 def _evidence_flag(evidence: dict[str, Any], key: str) -> bool:
@@ -350,6 +410,16 @@ class EvidenceIngestHandler:
         if summary_problem is not None:
             msg = f"evidence.metadata.summary: {summary_problem}"
             raise ValidationError(msg, code="evidence_ingest_shape")
+
+        capture_refusal = capture_write_refusal(
+            self._registry.knowledge.document_store,
+            doc_id,
+            content,
+            metadata,
+            clearance=self._clearance,
+        )
+        if capture_refusal is not None:
+            raise capture_refusal
 
         preserve_updated_at = evidence.get("preserve_updated_at", False)
         if not isinstance(preserve_updated_at, bool):

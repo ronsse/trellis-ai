@@ -5163,6 +5163,13 @@ def _print_domain_resolution(payload: dict[str, Any]) -> None:
         f"[bold]Pack domain records[/bold] ({packs['packs']} packs):"
         f" {_top_counts(packs['by_how'])}"
     )
+    audit = payload["domain_resolution_audit"]
+    console.print(
+        "[bold]Record audit[/bold] (should be 0 before own_project):"
+        f" non-capture rows with a record {audit['non_capture_rows_with_record']},"
+        f" captures not sweep-shaped {audit['captures_not_sweep_shaped']}"
+        f" ({audit['with_record']} with a record)"
+    )
 
 
 #: Most buckets one text line of the domain-resolution counts shows. JSON

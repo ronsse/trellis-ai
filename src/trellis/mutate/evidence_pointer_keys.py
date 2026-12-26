@@ -58,6 +58,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from trellis.core.precedent_document import is_promoted_precedent_document
+from trellis.core.strict_json import strict_json_equal
 from trellis.mutate.sensitivity_floor import visible_document
 from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.lifecycle import EVIDENCE_REF_KEY
@@ -209,10 +210,24 @@ def pointer_key_refusal(
         elif not (
             stored_metadata is not None
             and key in stored_metadata
-            and stored_metadata[key] == value
+            and _same_stored_value(key, stored_metadata[key], value)
         ):
             return PointerKeyRefusal(key, message)
     return None
+
+
+def _same_stored_value(key: str, stored: object, value: object) -> bool:
+    """Whether ``value`` is the stored value of ``key``, sent back unchanged.
+
+    The project record is compared type-strictly (#1448): with ``==`` its
+    ``v: 2.0`` or ``v: True`` would pass for a stored ``v: 2`` / ``v: 1`` and be
+    stored in the caller's spelling, which every reader of ``v`` then reads as
+    another value. The other keys hold document ids, where ``==`` already is
+    that comparison.
+    """
+    if key == DOMAIN_RESOLUTION_KEY:
+        return strict_json_equal(stored, value)
+    return stored == value
 
 
 def _unreadable_value_refusal(value: object, writer: str) -> NodeEvidenceRefRefusal:

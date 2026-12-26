@@ -18,6 +18,20 @@ None found: :data:`TRANSCRIPT_MISSING`, and no record is written. More than
 one: the record is written only when every one of them yields the same record;
 otherwise :data:`AMBIGUOUS` and nothing is written.
 
+**Only rows the sweep shaped are trusted (#1448).** The join reads two things a
+caller could once write, the id prefix and ``metadata["session_id"]``, so a row
+planted under ``capture:<source>:`` naming another session's id would have had
+that session's project stamped onto it. No caller door may create or rewrite a
+``capture:`` row any more (:data:`~trellis.core.reserved_doc_ids.CAPTURE_DOC_ID_PREFIX`),
+and before computing a record the backfill also requires the marks every sweep
+write leaves (:func:`~trellis.core.reserved_doc_ids.is_sweep_shaped_capture`:
+``source_system`` equal to the id's source and ``source_path`` naming the row's
+own ``session_id``), on the first read and on the re-read. A row without them is
+:data:`NOT_A_CAPTURE` and nothing is written. Those marks were caller-writable
+before the reservation, so they are not proof of authorship: a row planted
+earlier by a caller who copied the shape passes; ``trellis analyze domains``
+counts the rows that fail (``domain_resolution_audit``).
+
 **Temp-directory sessions.** The sweep never captures a session launched in a
 temp directory (:func:`~.transcripts.is_ephemeral_project`), so a capture whose
 only matching transcripts sit under such a project directory predates that
@@ -86,6 +100,7 @@ import structlog
 
 from trellis.core.derived_metadata import apply_derived_metadata
 from trellis.core.document_write import is_redaction_tombstone
+from trellis.core.reserved_doc_ids import is_sweep_shaped_capture
 from trellis.core.vector_metadata import (
     resolve_vector_store,
     sync_vector_metadata_outcome,
@@ -129,6 +144,7 @@ TRANSCRIPT_MISSING = "transcript_missing"
 AMBIGUOUS = "ambiguous"
 REDACTED = "redacted"
 VANISHED = "vanished"
+NOT_A_CAPTURE = "not_a_capture"
 ERROR = "error"
 
 OUTCOMES = (
@@ -142,6 +158,7 @@ OUTCOMES = (
     AMBIGUOUS,
     REDACTED,
     VANISHED,
+    NOT_A_CAPTURE,
     ERROR,
 )
 
@@ -380,6 +397,10 @@ def _planned_record(
     if doc is None or is_redaction_tombstone(dict(doc)):
         return (VANISHED if doc is None else REDACTED), None
     metadata = _metadata(doc)
+    # Before anything else is read off the row: its session_id is trusted only
+    # on a row the sweep shaped.
+    if not is_sweep_shaped_capture(doc.get("doc_id"), metadata):
+        return NOT_A_CAPTURE, None
     skip = _left_alone(metadata, stale_versions=stale_versions)
     if skip is not None:
         return skip, None
@@ -418,7 +439,10 @@ def _write_record(
     seen: dict[str, bool] = {}
 
     def updates(current: dict[str, Any]) -> dict[str, Any]:
-        # The re-read: a record written since the first read is kept.
+        # The re-read: a row reshaped since the first read is not trusted.
+        if not is_sweep_shaped_capture(doc_id, current):
+            raise _LeftAlone(NOT_A_CAPTURE)
+        # And a record written since the first read is kept.
         kept = _left_alone(current, stale_versions=stale_versions, record=record)
         if kept is not None:
             raise _LeftAlone(kept)
@@ -491,6 +515,7 @@ __all__ = [
     "BACKFILLED_KEY",
     "EPHEMERAL",
     "ERROR",
+    "NOT_A_CAPTURE",
     "OUTCOMES",
     "REDACTED",
     "STALE_KEPT",
