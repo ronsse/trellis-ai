@@ -117,7 +117,9 @@ def capture_write_refusal(
     doors' rule (:mod:`trellis.mutate.evidence_pointer_keys`), not this one's.
 
     Everything else is refused in the same words, whether or not a row exists,
-    and a row above ``clearance`` reads as absent: a create, a re-put with any
+    and a row above ``clearance`` reads as absent here (at the batch and
+    ``execute_mutation`` doors the policy stage answers first for such a row,
+    with its own clearance refusal, as it does on any id): a create, a re-put with any
     other change (a new ``session_id`` included), and a re-put that leaves the
     ``lifecycle`` out.
     """

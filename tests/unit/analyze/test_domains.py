@@ -289,6 +289,30 @@ class TestRecordAudit:
             "with_record": 1,
         }
 
+    def test_a_redaction_tombstone_is_not_counted(self, stores) -> None:
+        """A redaction strips the sweep's marks and is a sanctioned write."""
+        from trellis.core.document_write import REDACTION_TOMBSTONE_REASON
+        from trellis.schemas.classification import LIFECYCLE_KEY
+
+        trace_store, document_store, event_log = stores
+        tombstone = {
+            LIFECYCLE_KEY: {
+                "state": "archived",
+                "deprecation_reason": REDACTION_TOMBSTONE_REASON,
+            }
+        }
+        document_store.put("capture:claude-code:gone", "", tombstone)
+        # Not empty, so not a tombstone: an unshaped capture still counts.
+        document_store.put("capture:claude-code:kept", "text", tombstone)
+
+        payload = analyze_domains(trace_store, document_store, event_log).to_payload()
+
+        assert payload["domain_resolution_audit"] == {
+            "non_capture_rows_with_record": 0,
+            "captures_not_sweep_shaped": 1,
+            "with_record": 0,
+        }
+
     def test_empty_stores_audit_zero(self, stores) -> None:
         payload = analyze_domains(*stores).to_payload()
         assert payload["domain_resolution_audit"] == {

@@ -118,7 +118,9 @@ def is_sweep_shaped_capture(doc_id: object, metadata: Mapping[str, Any]) -> bool
     """
     if not isinstance(doc_id, str) or not is_capture_doc_id(doc_id):
         return False
-    source = doc_id[len(CAPTURE_DOC_ID_PREFIX) :].split(":", 1)[0]
+    # ``capture:<source>:<hash>``: the source is a free string and may itself
+    # hold a colon, the hash cannot, so split on the last one.
+    source = doc_id[len(CAPTURE_DOC_ID_PREFIX) :].rpartition(":")[0]
     session_id = metadata.get("session_id")
     source_path = metadata.get("source_path")
     if not source or not isinstance(session_id, str) or not session_id:

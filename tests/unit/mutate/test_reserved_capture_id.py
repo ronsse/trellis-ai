@@ -218,6 +218,15 @@ class TestSweepShape:
         row = registry.knowledge.document_store.get(doc_id)
         assert is_sweep_shaped_capture(doc_id, row["metadata"])
 
+    def test_a_source_holding_a_colon_is_read_whole(self) -> None:
+        marks = {**self.BASE, "source_system": "team:cc"}
+        assert is_sweep_shaped_capture("capture:team:cc:abc", marks)
+        assert not is_sweep_shaped_capture("capture:team:cc:abc", self.BASE)
+
+    def test_trailing_text_after_the_index_is_not_the_sweeps_path(self) -> None:
+        marks = {**self.BASE, "source_path": "session/sess-1#0/extra"}
+        assert not is_sweep_shaped_capture("capture:claude-code:abc", marks)
+
     def test_the_marks(self) -> None:
         doc_id = "capture:claude-code:abc"
         assert is_sweep_shaped_capture(doc_id, self.BASE)

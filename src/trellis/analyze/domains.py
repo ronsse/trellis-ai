@@ -30,8 +30,9 @@ the key was refused, or by a corpus sync of a note whose frontmatter named it),
 and ``captures_not_sweep_shaped`` counts ``capture:`` parent rows without the
 marks every sweep write leaves
 (:func:`~trellis.core.reserved_doc_ids.is_sweep_shaped_capture`), of which
-``with_record`` carry a record. Both should read zero; a row either counts is
-one a caller wrote, and its record (if any) is not evidence of a project.
+``with_record`` carry a record. Redaction tombstones are not counted. Both
+should read zero; a row either counts was not left that way by a sanctioned
+writer, and its record (if any) is not evidence of a project.
 
 **Out of scope (deliberately not built here):** automatic domain
 discovery / clustering and a domain *promotion* analyzer. Those follow the
@@ -50,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from trellis.core.document_write import is_redaction_tombstone
 from trellis.core.reserved_doc_ids import is_sweep_shaped_capture
 from trellis.ingest_corpus.models import is_chunk_doc_id
 from trellis.learning.pack_observations import join_pack_feedback
@@ -213,7 +215,9 @@ def _tally_if_capture(tally: ResolutionTally, doc: Mapping[str, Any]) -> None:
 def _audit_document(audit: ResolutionAudit, doc: Mapping[str, Any]) -> None:
     """Count ``doc`` if it is a parent row no sanctioned writer would leave so."""
     doc_id = str(doc.get("doc_id") or "")
-    if is_chunk_doc_id(doc_id):
+    # A redaction tombstone keeps none of the sweep's marks and no record,
+    # and a redaction is a sanctioned write, so it is not counted.
+    if is_chunk_doc_id(doc_id) or is_redaction_tombstone(dict(doc)):
         return
     raw = doc.get("metadata")
     metadata: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
