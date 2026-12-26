@@ -109,6 +109,7 @@ from trellis_cli.analyze import (
     _build_learning_registry_or_exit,
     _render_advisory_degradation,
     _resolve_learning_output_dir,
+    _top_counts,
 )
 from trellis_cli.config import get_config_dir
 from trellis_cli.exit_codes import EXIT_INTERNAL, EXIT_STORE, EXIT_VALIDATION
@@ -843,7 +844,10 @@ def _curate_stage_noise_tags(
     ) as record:
         if dry_run:
             report = analyze_effectiveness(
-                event_log, days=days, demotion_settings=settings
+                event_log,
+                days=days,
+                demotion_settings=settings,
+                document_store=document_store,
             )
         else:
             report = run_effectiveness_feedback(
@@ -2743,6 +2747,117 @@ def _render_capture_text(payload: dict[str, Any]) -> None:
             f"— they stay un-watermarked for a later retry; see "
             f"capture_session_failed in the log.[/red]"
         )
+
+
+# ---------------------------------------------------------------------------
+# worker backfill-project-records — the capture project record, after the fact
+# ---------------------------------------------------------------------------
+
+
+@worker_app.command("backfill-project-records")
+def backfill_project_records_cmd(
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Write the records. Without it nothing is written (dry run).",
+    ),
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        min=1,
+        help="Write (or, in a dry run, count) at most this many records.",
+    ),
+    stale_versions: bool = typer.Option(
+        False,
+        "--stale-versions",
+        help=(
+            "Also rewrite a record whose rule version is below the current one "
+            "or missing."
+        ),
+    ),
+    transcripts_root: Path | None = typer.Option(  # noqa: B008 - typer option default
+        None,
+        "--transcripts-root",
+        help=(
+            "Claude Code transcripts root. Defaults to the sweep's: "
+            "TRELLIS_CAPTURE_TRANSCRIPTS_ROOT, else ~/.claude/projects."
+        ),
+    ),
+    output_format: str = typer.Option("text", "--format", help="Output format."),
+) -> None:
+    """Backfill the project record onto session captures written before it existed.
+
+    Each capture with no ``metadata["domain_resolution"]`` is joined to its
+    transcript by stored ``session_id`` (the transcript's file stem) and given
+    the record the capture sweep would write, computed by the sweep's own
+    function and marked ``backfilled``. A capture whose transcript is not
+    found is left with no record. The write is metadata-only: id, content,
+    hash and ``updated_at`` are unchanged, only ``domain_resolution`` changes
+    on the document and vector rows, and nothing served changes. There is no
+    compare-and-swap: a write to the same row between the re-read and the
+    write is lost, and the API and MCP processes write capture rows at any
+    time. Run ``--apply`` in a quiet period, never alongside a bulk writer
+    (capture sweep, apply-noise-tags, retention prune, resync-vector-metadata,
+    classify refresh). Exits non-zero when any capture errored, whatever
+    ``--format``.
+    """
+    from trellis_workers.session_capture.backfill import (  # noqa: PLC0415
+        backfill_project_records,
+    )
+    from trellis_workers.session_capture.sweep import (  # noqa: PLC0415
+        capture_source_system,
+    )
+    from trellis_workers.session_capture.sweep import (  # noqa: PLC0415
+        transcripts_root as default_transcripts_root,
+    )
+
+    registry = _get_registry()
+    report = backfill_project_records(
+        registry,
+        transcripts_root=transcripts_root or default_transcripts_root(),
+        source_system=capture_source_system(),
+        apply=apply,
+        stale_versions=stale_versions,
+        limit=limit,
+    )
+    payload = report.to_payload()
+    failed = report.errored > 0
+    if output_format == "json":
+        emit_json({"status": "partial" if failed else "ok", **payload})
+    else:
+        _render_backfill_text(payload)
+    if failed:
+        raise typer.Exit(code=EXIT_INTERNAL)
+
+
+def _render_backfill_text(payload: dict[str, Any]) -> None:
+    """Counts only; project names capped as ``analyze domains`` caps them."""
+    mode = "DRY-RUN" if payload["dry_run"] else "LIVE"
+    console.print(f"[bold]worker backfill-project-records[/bold] mode={mode}")
+    console.print(
+        f"  captures scanned: {payload['captures_scanned']}"
+        f"  (rule version {payload['rule_version']})"
+    )
+    outcomes = {k: v for k, v in payload["outcomes"].items() if v}
+    console.print(f"  outcomes: {_top_counts(outcomes)}")
+    if payload["stale_replaced"]:
+        console.print(f"  stale records replaced: {payload['stale_replaced']}")
+    for title, key in (
+        ("by how", "by_how"),
+        ("by project_from", "by_project_from"),
+        ("by resolved", "by_resolved"),
+        ("vector rows", "vector_rows"),
+    ):
+        console.print(f"  {title}: {_top_counts(payload[key])}")
+    if payload["limit_reached"]:
+        console.print(f"  stopped at --limit {payload['limit']}")
+    if payload["outcomes"]["error"]:
+        console.print(
+            f"[red]  {payload['outcomes']['error']} capture(s) errored; see "
+            f"capture_record_backfill_failed in the log.[/red]"
+        )
+    if payload["dry_run"]:
+        console.print("  dry run: nothing written; pass --apply to write.")
 
 
 # ---------------------------------------------------------------------------

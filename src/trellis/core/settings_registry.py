@@ -41,10 +41,11 @@ fields, ``forms``/``axes``, stay env-only since this module has no
 list-typed field, so they are deliberately not catalog entries;
 ``pack_provenance_line``
 (:func:`trellis.retrieve.builder_factory.resolve_pack_provenance_line`)
-the same way again; eight more
+the same way again; nine more
 read-side knobs, also outside ``WriteBehaviourConfig``:
 the knowledge-graph
-subgraph depth cap, the two noise-demotion evidence thresholds, the two
+subgraph depth cap, the two noise-demotion evidence thresholds and their
+citation scope, the two
 advisory-generation thresholds, and the three capture-health knobs (the
 warning threshold, its trailing window, and whether a partial
 session-capture sweep fails the run) — each registered only once its real
@@ -1716,6 +1717,38 @@ _SPECS: tuple[SettingSpec, ...] = (
         env_var="TRELLIS_NOISE_DEMOTION_MIN_UNHELPFUL_CITATIONS",
         minimum=1,
         maximum=1_000_000,
+    ),
+    SettingSpec(
+        name="noise_demotion_citation_scope",
+        label="Noise-demotion citation scope",
+        type="str",
+        default="all",
+        description=(
+            "Which unhelpful citations count as evidence for demoting an "
+            "item to noise. 'all' (the default) counts every one. "
+            "'own_project' ignores a citation when the pack that cited it "
+            "and the item both record a project and the two differ, so a "
+            "memory marked unhelpful only because it was served to the "
+            "wrong project is not hidden from its own. A citation where "
+            "either side records no project still counts. Helpful "
+            "citations are never affected, and nothing already tagged as "
+            "noise is un-tagged. Compare both rules first with `trellis "
+            "analyze context-effectiveness`."
+        ),
+        # Resolved by trellis.classify.demotion_gate.resolve_citation_scope
+        # inside analyze_effectiveness, which every noise-tagging surface
+        # calls (the nightly curate worker, the CLI and the REST admin
+        # routes).
+        surfaces=("api", "cli"),
+        restart_required=False,
+        risk="caution",
+        risk_note=(
+            "'own_project' noise-tags fewer items, so more items are served in packs."
+        ),
+        group="feedback_attribution",
+        settings_live=True,
+        env_var="TRELLIS_DEMOTION_CITATION_SCOPE",
+        enum=("all", "own_project"),
     ),
     SettingSpec(
         name="advisory_min_sample_size",

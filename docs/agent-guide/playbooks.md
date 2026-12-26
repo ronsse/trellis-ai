@@ -1114,3 +1114,52 @@ one actually read in this environment — check for an env var shadowing
 expected. `trellis admin reindex-vectors` itself exits loudly (not silently
 indexing nothing) when the embedder or vector store is still unconfigured.
 
+---
+
+## Playbook 16: Backfilling the project record on older session captures
+
+Session captures written before the sweep recorded which project a session ran in
+carry no `domain_resolution` record, and the sweep never revisits them. Backfill it
+from the transcripts that are still on disk.
+
+### Steps
+
+1. **Check the gap.** `trellis analyze domains --format json` counts captures by their
+   record; `capture_domain_resolution.by_how.unrecorded` is the number without one.
+2. **Dry run.** The default writes nothing:
+
+   ```bash
+   trellis worker backfill-project-records --format json
+   ```
+
+   Read `outcomes`: `would_write` is what `--apply` will write; `transcript_missing`
+   is captures whose transcript is gone (they stay unrecorded; nothing is guessed);
+   `ambiguous` is a session id whose transcripts disagree (or mix a temp directory
+   with another); `ephemeral` is a capture
+   whose session ran in a temp directory (the sweep would not have captured it, and
+   it gets no record). Expect many records with `project_from: cwd_absent` where
+   launch directories have since been removed; such a record is unverified (a removed
+   worktree resolves to its own directory name).
+3. **Apply in a quiet period.** There is no compare-and-swap: a write to the same row
+   between the backfill's re-read and its write (a few milliseconds per row) is lost.
+   The API and MCP processes write capture rows at any time (supersession stamps,
+   noise tags, labels, retention, redaction, corrections), so pick a quiet period and
+   never run it alongside a bulk writer: a capture sweep, `analyze apply-noise-tags`,
+   a retention prune, `admin resync-vector-metadata` or a classify refresh.
+
+   ```bash
+   trellis worker backfill-project-records --apply --format json
+   ```
+
+   Add `--limit N` to go in steps, and `--stale-versions` to also rewrite records made
+   under an older rule version (a capture-time record is never replaced by a
+   `cwd_absent` one: `stale_kept`).
+4. **Confirm.** A second `--apply` reports `written: 0`, and `trellis analyze domains`
+   shows the `unrecorded` bucket shrunk by `written`.
+
+### If It Fails
+
+A non-zero exit means some captures are `error`: their record could not be computed
+(see `capture_record_backfill_failed` in the log). They are left without a record and
+the rest are written; rerun after fixing the cause. Nothing served changes either way.
+See [operations.md → `trellis worker backfill-project-records`](operations.md#trellis-worker-backfill-project-records).

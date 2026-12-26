@@ -283,7 +283,14 @@ def test_the_report_model_has_no_field_for_an_outcome_figure() -> None:
     """A leak needs a new field: ``extra="forbid"`` refuses a stray one."""
     fields = set(holdout.HoldoutOperationalReport.model_fields)
     assert fields.isdisjoint(
-        {"seed", "inference", "power", "guardrails", "covariate_adjusted"}
+        {
+            "seed",
+            "inference",
+            "power",
+            "guardrails",
+            "covariate_adjusted",
+            "parent_concentration",
+        }
     )
     with pytest.raises(ValueError, match="outcome_mean"):
         holdout.HoldoutBuildCountRow(

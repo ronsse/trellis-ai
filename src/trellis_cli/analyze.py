@@ -122,6 +122,7 @@ if TYPE_CHECKING:
         HoldoutGuardrailArm,
         HoldoutHorizon,
         HoldoutOperationalReport,
+        HoldoutParentSubset,
         HoldoutRefusal,
         HoldoutReport,
         HoldoutSecondaryInference,
@@ -395,6 +396,30 @@ def _print_demotion_outcome(report: Any) -> None:
             console.print(f"    {reason}: {count}")
 
 
+def _print_citation_scope_comparison(screen: Any) -> None:
+    """Both citation scopes side by side: ids and counts, never content."""
+    cmp = screen.scope_comparison
+    console.print(
+        f"  Citation scope: {escape(screen.citation_scope)}"
+        f" — demoted under all: {len(cmp.demoted_under_all)},"
+        f" under own_project: {len(cmp.demoted_under_own_project)}"
+    )
+    console.print(
+        f"  Unhelpful citations: {cmp.unhelpful_citations}"
+        f" (same project {cmp.unhelpful_same_project},"
+        f" foreign project {cmp.unhelpful_foreign_project},"
+        f" unknown side {cmp.unhelpful_unknown_side})"
+    )
+    for label, demoted in (
+        ("Demoted only under all", cmp.demoted_only_under_all),
+        ("Demoted only under own_project", cmp.demoted_only_under_own_project),
+    ):
+        count = len(demoted)
+        console.print(f"  {label}: {count}")
+        for item_id in demoted:
+            console.print(f"    - {escape(item_id)}")
+
+
 @analyze_app.command("context-effectiveness")
 def context_effectiveness(
     days: int = typer.Option(30, help="Days of history to analyze"),
@@ -406,8 +431,14 @@ def context_effectiveness(
         help="Skip recording this run as a meta-Activity (Item 6 Phase 2).",
     ),
 ) -> None:
-    """Analyze which context items correlate with task success."""
+    """Analyze which context items correlate with task success.
+
+    Read-only: the dry run of ``trellis analyze apply-noise-tags``. Its text
+    output prints both citation scopes side by side (see
+    ``noise_demotion_citation_scope``).
+    """
     event_log = get_event_log()
+    document_store = get_document_store()
     settings_values = load_settings_values(_get_registry().stores_dir)
     with wrap_cli_meta_analysis(
         agent_suffix="analyze",
@@ -419,6 +450,7 @@ def context_effectiveness(
             days=days,
             min_appearances=min_appearances,
             demotion_settings=settings_values,
+            document_store=document_store,
         )
         if _meta_record.enabled and report.total_packs > 0:
             _meta_record.produced_finding(
@@ -440,6 +472,7 @@ def context_effectiveness(
                 f" — would demote {len(screen.admitted)}"
                 f" (attributed packs: {screen.attributed_packs})"
             )
+            _print_citation_scope_comparison(screen)
 
         if report.item_scores:
             console.print()
@@ -3297,6 +3330,34 @@ def _render_holdout_by_commit(report: HoldoutReport) -> None:
     console.print(f"    [dim]{escape(table.note)}[/dim]")
 
 
+def _render_parent_figure(label: str, figure: HoldoutParentSubset) -> None:
+    value = _num(figure.difference) if figure.reason is None else escape(figure.reason)
+    console.print(
+        f"    {label}: served {figure.n.served}, withheld {figure.n.withheld}, "
+        f"served - withheld {value}"
+    )
+
+
+def _render_holdout_parent_concentration(report: HoldoutReport) -> None:
+    """The declared parent-concentration sensitivity: counts and differences."""
+    block = report.parent_concentration
+    console.print()
+    console.print(
+        "  [bold]Parent concentration[/bold] (descriptive, non-decisive, no inference)"
+    )
+    _render_parent_figure("top parent", block.top_parent)
+    _render_parent_figure("other parents", block.other_parents)
+    mean = block.equal_parent_weight
+    value = _num(mean.mean_difference) if mean.reason is None else escape(mean.reason)
+    console.print(
+        f"    each parent weighted equally: served {mean.n.served}, withheld "
+        f"{mean.n.withheld}, mean served - withheld {value} over "
+        f"{mean.parents_both_arms} parent(s) with both arms; "
+        f"{mean.parents_one_arm} with one arm left out"
+    )
+    console.print(f"    [dim]{escape(block.note)}[/dim]")
+
+
 def _render_holdout_guardrails(report: HoldoutReport) -> None:
     block = report.guardrails
     status = "" if block.status == "ok" else f": {escape(block.status)}"
@@ -3395,6 +3456,7 @@ def _render_holdout(report: HoldoutReport) -> None:
     )
     _render_holdout_descriptive(report)
     _render_holdout_by_commit(report)
+    _render_holdout_parent_concentration(report)
     _render_holdout_exclusions(report)
     _render_holdout_inference(report)
     _render_holdout_guardrails(report)
