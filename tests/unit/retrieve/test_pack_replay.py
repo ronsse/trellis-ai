@@ -3032,3 +3032,132 @@ def test_a_corrupt_effective_budget_does_not_fall_back_to_the_nominal_one() -> N
     assert report.refilled_packs == 0
     assert report.unmodelled_packs == 1
     assert any("recorded no token budget" in note for note in report.notes)
+
+
+# --------------------------------------------------------------------------
+# Session dedup: replay cannot rebuild a session's dedup state
+# --------------------------------------------------------------------------
+
+
+def _dedup_row(item_id: str, reason: str = "session_dedup") -> dict[str, Any]:
+    return {
+        "item_id": item_id,
+        "item_type": "document",
+        "relevance_score": 0.1,
+        "reason": reason,
+        "strategy_source": "keyword",
+        "estimated_tokens": 50,
+    }
+
+
+def _graduation_window(*, dedup_reason: str | None) -> _FakeEventLog:
+    """Packs a ``body_items=4`` policy moves into pointers, optionally deduped."""
+    log = _FakeEventLog()
+    for n in range(MIN_ATTRIBUTED_PACKS):
+        pack_id = f"pack-{n}"
+        event = _pack_event(pack_id, [(f"p{n}-i{k}", 120) for k in range(12)])
+        if dedup_reason is not None and n == 0:
+            event.payload["rejected_items"] = [
+                _dedup_row("seen-earlier", dedup_reason)
+            ]
+        log.append(event)
+        log.append(_feedback_event(pack_id, [f"p{n}-i0"]))
+    return log
+
+
+@pytest.mark.parametrize(
+    "reason", ["session_dedup", "session_dedup_pointer_repeat"]
+)
+def test_pointer_moves_over_session_deduped_packs_carry_the_note(reason: str) -> None:
+    report = replay_pack_value(
+        _graduation_window(dedup_reason=reason), policy=ReplayPolicy(body_items=4)
+    )
+    assert report.counterfactual.pointer_items_served > 0
+    assert report.session_dedup_note
+    # Its two counts: servings moved into pointers, then packs deduped.
+    numbers = [int(w) for w in report.session_dedup_note.split() if w.isdigit()]
+    assert numbers[:2] == [8 * MIN_ATTRIBUTED_PACKS, 1]
+
+
+def test_the_note_is_a_new_key_only() -> None:
+    """Every other key reads the same with and without the dedup rows."""
+    policy = ReplayPolicy(body_items=4)
+    with_dedup = replay_pack_value(
+        _graduation_window(dedup_reason="session_dedup"), policy=policy
+    ).model_dump()
+    without = replay_pack_value(
+        _graduation_window(dedup_reason=None), policy=policy
+    ).model_dump()
+    assert with_dedup.pop("session_dedup_note")
+    assert without.pop("session_dedup_note") == ""
+    assert with_dedup == without
+
+
+def test_no_note_without_session_dedup_or_without_a_pointer_move() -> None:
+    no_dedup = replay_pack_value(
+        _graduation_window(dedup_reason=None), policy=ReplayPolicy(body_items=4)
+    )
+    assert no_dedup.session_dedup_note == ""
+    # Session dedup in the window, but the policy moves nothing into a pointer.
+    no_move = replay_pack_value(
+        _graduation_window(dedup_reason="session_dedup"), policy=ReplayPolicy()
+    )
+    assert no_move.session_dedup_note == ""
+    # A reason that is not session dedup does not count.
+    other = _graduation_window(dedup_reason="token_budget")
+    assert (
+        replay_pack_value(other, policy=ReplayPolicy(body_items=4)).session_dedup_note
+        == ""
+    )
+
+
+def _copy_with_dedup_rows(source: SQLiteEventLog, target: SQLiteEventLog) -> None:
+    """Re-emit ``source`` in order, adding a session-dedup row to every pack."""
+    for event in source.get_events(limit=1000, order="asc"):
+        payload = copy.deepcopy(event.payload or {})
+        if event.event_type == EventType.PACK_ASSEMBLED:
+            payload["rejected_items"] = [
+                *payload.get("rejected_items", []),
+                _dedup_row("seen-earlier"),
+            ]
+        target.emit(
+            event.event_type,
+            source=event.source,
+            entity_id=event.entity_id,
+            entity_type=event.entity_type,
+            payload=payload,
+        )
+
+
+@pytest.mark.parametrize("arm", ["authority_rank", "feedback_prior"])
+def test_reranking_arms_carry_the_note_over_session_deduped_packs(
+    tmp_path: Path, arm: str
+) -> None:
+    from tests.unit.retrieve.replay_seeds import (
+        seed_authority_rank,
+        seed_feedback_prior,
+    )
+    from trellis.retrieve.pack_replay import (
+        replay_authority_rank,
+        replay_feedback_prior,
+    )
+
+    seed = seed_authority_rank if arm == "authority_rank" else seed_feedback_prior
+    replay = replay_authority_rank if arm == "authority_rank" else replay_feedback_prior
+    plain_log = SQLiteEventLog(tmp_path / "plain.db")
+    deduped_log = SQLiteEventLog(tmp_path / "deduped.db")
+    try:
+        seed(plain_log)
+        _copy_with_dedup_rows(plain_log, deduped_log)
+        plain = replay(plain_log).model_dump()
+        deduped = replay(deduped_log).model_dump()
+    finally:
+        plain_log.close()
+        deduped_log.close()
+    assert deduped["replayed_packs"] == plain["replayed_packs"] > 0
+    assert plain.pop("session_dedup_note") == ""
+    note = deduped.pop("session_dedup_note")
+    numbers = [int(w) for w in note.split() if w.isdigit()]
+    # One serving moves body -> pointer in each arm's seed.
+    assert numbers[:1] == [1]
+    assert deduped == plain

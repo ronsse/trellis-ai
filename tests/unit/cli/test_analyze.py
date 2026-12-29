@@ -328,6 +328,7 @@ class TestReplay:
         *,
         items: int = 12,
         pointers: int = 0,
+        session_dedup: bool = False,
     ) -> None:
         """Packs with a fat, uncited tail and a full budget_trace.
 
@@ -348,6 +349,22 @@ class TestReplay:
                     "intent_family": "general_context",
                     "budget_max_tokens": 2000,
                     "injected_item_ids": ids,
+                    **(
+                        {
+                            "rejected_items": [
+                                {
+                                    "item_id": f"{pack_id}_seen",
+                                    "item_type": "vector",
+                                    "relevance_score": 0.1,
+                                    "reason": "session_dedup",
+                                    "strategy_source": "semantic",
+                                    "estimated_tokens": 120,
+                                }
+                            ]
+                        }
+                        if session_dedup
+                        else {}
+                    ),
                     **(
                         {
                             "disclosure": {
@@ -427,6 +444,25 @@ class TestReplay:
         # The head was cited, so nothing useful lost its body.
         assert data["helpful_bodies_withheld"] == 0
         assert data["helpful_items_dropped"] == 0
+
+    @pytest.mark.parametrize("session_dedup", [False, True])
+    def test_session_dedup_note_rides_json_and_text(
+        self, temp_stores: StoreRegistry, session_dedup: bool
+    ) -> None:
+        """A pointer-moving policy over deduped packs says it is an estimate."""
+        self._seed(temp_stores, 6, session_dedup=session_dedup)
+        args = ["analyze", "replay", "--body-items", "4"]
+        data = json.loads(
+            runner.invoke(app, [*args, "--format", "json"]).stdout.strip()
+        )
+        assert bool(data["session_dedup_note"]) is session_dedup
+        text = runner.invoke(app, args)
+        assert text.exit_code == 0
+        # Joined on whitespace: Rich may wrap the note at any word.
+        flat = " ".join(plain(text.stdout).split())
+        assert flat.count("withheld items by session dedup") == (
+            1 if session_dedup else 0
+        )
 
     def test_text_output_prints_the_cost_beside_the_saving(
         self, temp_stores: StoreRegistry

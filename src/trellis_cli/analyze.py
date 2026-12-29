@@ -2099,6 +2099,15 @@ def _render_feedback_prior_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{escape(note)}[/dim]")
+    _print_session_dedup_note(report)
+
+
+def _print_session_dedup_note(report: Any) -> None:
+    """The session-dedup caveat, when the report carries one."""
+    note = getattr(report, "session_dedup_note", "")
+    if note:
+        console.print()
+        console.print(f"  [yellow]{escape(note)}[/yellow]")
 
 
 def _render_authority_rank_replay(report: Any) -> None:
@@ -2136,6 +2145,7 @@ def _render_authority_rank_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{escape(note)}[/dim]")
+    _print_session_dedup_note(report)
 
 
 def _render_graph_selection_replay(report: Any) -> None:
@@ -2239,6 +2249,7 @@ def _render_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{note}[/dim]")
+    _print_session_dedup_note(report)
 
 
 def _relevance_cutoff_refusal(
