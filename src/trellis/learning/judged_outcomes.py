@@ -50,13 +50,30 @@ be audited rather than taken on trust. ``never_served`` and ``unservable``
 rows are counted and excluded from every reading: a judgment nothing served is
 evidence about the judge, not a label on a memory, and mixing the two is how
 the gate gets re-litigated.
+
+**The ignored verdict, report-only.** Feedback can also name a served item in
+``ignored_item_ids``: read and not used, which is not a claim that it was
+noise. The rungs do not read it, so they, the rollups and the gate are exactly
+what they were before it was counted. ``named_ignored`` is the part of the two
+rungs below cited (``graded_uncited`` and ``served_ungraded``, split as
+``graded_uncited_ignored`` and ``served_ungraded_ignored``) whose subject some
+grader named ignored in a pack that served it at or after the judgment: a
+cited row is never counted ignored, the precedence
+:mod:`trellis.retrieve.pack_value` applies (helpful > unhelpful > ignored).
+A pack graded only with ignored ids stays unattributed, so its servings stay
+``served_ungraded``. The ids are read by ``pack_value``'s own private reader,
+never by :func:`~trellis.retrieve.pack_value.collect_pack_verdicts`, and no
+reader that acts on feedback reads these counts
+(``tests/unit/analyze/test_yield_reports_ignored.py``).
+``feedback_rows_with_ignored_field`` says how many rows carried the key at
+all, since the writer omits it when it has no ids.
 """
 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -68,7 +85,7 @@ from trellis.feedback.attribution import is_sectioned_payload
 from trellis.feedback.pack_rows import has_served_rows, served_rows_from_payload
 from trellis.ingest_corpus.models import chunk_parent_id
 from trellis.learning.pack_observations import join_pack_events_with_coverage
-from trellis.retrieve.pack_value import collect_pack_verdicts
+from trellis.retrieve.pack_value import _collect_ignored, collect_pack_verdicts
 from trellis.stores.base.event_log import (
     DEFAULT_SCAN_LIMIT,
     EventType,
@@ -158,6 +175,14 @@ class JudgedOutcomeCell(TrellisModel):
     distinct_served_subjects: int = 0
     distinct_graded_subjects: int = 0
     distinct_cited_subjects: int = 0
+    #: Rows below cited whose subject a grader named ignored downstream of the
+    #: judgment; ``graded_uncited_ignored + served_ungraded_ignored``.
+    #: Report-only: no rung, rollup or gate reading reads it.
+    named_ignored: int = 0
+    #: Of :attr:`graded_uncited`, those named ignored.
+    graded_uncited_ignored: int = 0
+    #: Of :attr:`served_ungraded`, those named ignored (by an ignored-only pack).
+    served_ungraded_ignored: int = 0
 
 
 class GateReading(TrellisModel):
@@ -187,6 +212,12 @@ class JudgedOutcomesReport(TrellisModel):
     attributed_packs: int = 0
     stray_citations: int = 0
     stray_citations_matching_judged: int = 0
+    #: Feedback rows whose payload carries ``ignored_item_ids`` at all.
+    feedback_rows_with_ignored_field: int = 0
+    #: Pack-targeted rows citing ignored ids and no helpful or unhelpful one.
+    pack_targeted_ignored_only: int = 0
+    #: Ignored ids naming an item their pack never served.
+    ignored_stray_citations: int = 0
     cells: list[JudgedOutcomeCell] = Field(default_factory=list)
     by_op_type: list[JudgedOutcomeCell] = Field(default_factory=list)
     totals: JudgedOutcomeCell = Field(
@@ -226,6 +257,7 @@ class _Outcome:
     servings: int
     contradictory: bool
     served_before_only: bool
+    ignored: bool = False
 
 
 class _ServingIndex:
@@ -286,6 +318,9 @@ class _Tally:
         counts["servings"] += outcome.servings
         counts["cited_contradictory"] += int(outcome.contradictory)
         counts["served_before_only"] += int(outcome.served_before_only)
+        if outcome.ignored:
+            counts["named_ignored"] += 1
+            counts[f"{outcome.rung}_ignored"] += 1
         self.subjects["judged"].add(row.ref_id)
         for name, floor in (
             ("served", _SERVED),
@@ -323,6 +358,9 @@ class _Tally:
             distinct_served_subjects=len(self.subjects["served"]),
             distinct_graded_subjects=len(self.subjects["graded"]),
             distinct_cited_subjects=len(self.subjects["cited"]),
+            named_ignored=c["named_ignored"],
+            graded_uncited_ignored=c[f"{RUNG_GRADED_UNCITED}_ignored"],
+            served_ungraded_ignored=c[f"{RUNG_SERVED_UNGRADED}_ignored"],
         )
 
 
@@ -384,6 +422,10 @@ def summarize_judged_outcomes(
     )
     helpful_by_pack: Mapping[str, set[str]] = verdicts["helpful"]
     unhelpful_by_pack: Mapping[str, set[str]] = verdicts["unhelpful"]
+    ignored = _collect_ignored(
+        feedback_events,
+        {pack_id: event.payload or {} for pack_id, event in flat_packs.items()},
+    )
     index = _ServingIndex(flat_packs)
 
     rows, malformed, before_coverage = _partition_rows(
@@ -397,6 +439,10 @@ def summarize_judged_outcomes(
     decisions_by_op: dict[str, set[str]] = defaultdict(set)
     for row in rows:
         outcome = _grade(row, index, helpful_by_pack, unhelpful_by_pack)
+        if outcome.rank in (_SERVED, _GRADED) and _named_ignored(
+            row, index, ignored.by_pack
+        ):
+            outcome = replace(outcome, ignored=True)
         cells[(row.op_type, row.decision)].add(row, outcome)
         op_rollups[row.op_type].add(row, outcome)
         totals.add(row, outcome)
@@ -443,6 +489,12 @@ def summarize_judged_outcomes(
         attributed_packs=attributed_packs,
         stray_citations=strays,
         stray_citations_matching_judged=strays_matching,
+        feedback_rows_with_ignored_field=ignored.rows_with_field,
+        pack_targeted_ignored_only=ignored.targeted_only,
+        ignored_stray_citations=sum(
+            len(ids - index.served_ids.get(pack_id, set()))
+            for pack_id, ids in ignored.by_pack.items()
+        ),
         cells=sorted(
             (tally.build(op, decision) for (op, decision), tally in cells.items()),
             key=lambda cell: (cell.op_type, -cell.judged, cell.decision),
@@ -568,6 +620,21 @@ def _grade(
         contradictory=cited_helpful and cited_unhelpful,
         served_before_only=not rank and any_order_rank > 0,
     )
+
+
+def _named_ignored(
+    row: _Row, index: _ServingIndex, ignored_by_pack: Mapping[str, set[str]]
+) -> bool:
+    """Whether a pack serving the subject at or after the judgment named it ignored.
+
+    Apart from :func:`_grade` so the rung a row takes cannot depend on it.
+    """
+    for serving in index.matching(row.ref_id):
+        if serving.at < row.at:
+            continue
+        if serving.item_id in ignored_by_pack.get(serving.pack_id, ()):
+            return True
+    return False
 
 
 def _gate_readings(totals: JudgedOutcomeCell, window_days: float) -> list[GateReading]:
