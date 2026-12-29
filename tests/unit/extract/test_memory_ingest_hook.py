@@ -1020,6 +1020,52 @@ class TestNothingWrittenIsRecorded:
             "rejection_reason policy_violation"
         )
 
+    @pytest.mark.parametrize(
+        "reason",
+        ["validate", "degraded_store_write", "policy_scope_unresolved", None],
+    )
+    def test_a_batch_rejected_for_another_reason_is_still_a_loss(
+        self, registry, monkeypatch, reason: str | None
+    ) -> None:
+        """Only a policy reason makes a rejection a decision (#1440)."""
+        from types import SimpleNamespace
+
+        from trellis import mutate
+        from trellis.mutate.commands import CommandStatus
+        from trellis.ops.memory_extraction_health import (
+            summarize_memory_extraction,
+        )
+
+        class _RejectAll:
+            def execute_batch(self, batch: Any) -> Any:
+                return [
+                    SimpleNamespace(
+                        operation=c.operation,
+                        status=CommandStatus.REJECTED,
+                        created_id=None,
+                        metadata={"rejection_reason": reason} if reason else {},
+                    )
+                    for c in batch.commands
+                ]
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _RejectAll()
+        )
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-rej", "text", requested_by="test"
+        )
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_not_written"
+        report = summarize_memory_extraction(registry.operational.event_log, days=7)
+        assert report.policy_denied_extractions == 0
+        assert report.lost_extractions == 1
+        assert report.lost_document_ids == ["doc-rej"]
+
     def test_the_counts_are_taken_after_the_draft_policy(
         self, registry, monkeypatch
     ) -> None:

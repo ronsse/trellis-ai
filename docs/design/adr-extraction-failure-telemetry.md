@@ -140,7 +140,7 @@ Three outcomes of `run_memory_extraction` used to be misreported, and each now h
 - **Some commands landed and some did not.** The batch seam writes `entities_partially_written` with `commands_succeeded`, `commands_refused` and the filtered `rejection_reason` codes. The pass also writes `extraction.succeeded`, so `analyze health` reports it as `partial_extractions`, beside the losses rather than among them.
 - **A policy gate refused every command.** The seam writes `policy_violation` in place of `entities_not_written`, also with both counts. A denial is the deployment's decision, so `analyze health` counts it as `policy_denied_extractions` and `reextract-memories --lost` does not select it. A batch that mixes a denial with any other failure stays `entities_not_written`.
 
-For one pass per document, `lost_extractions` plus the `extraction.succeeded` rows plus `policy_denied_extractions` equals the passes that had drafts or raised (`tests/unit/ops/test_extraction_outcome_accounting.py`). The `entities_not_written` payload keeps exactly its old keys.
+For one pass per document, `lost_extractions` plus the `extraction.succeeded` rows plus `policy_denied_extractions` equals the passes that had drafts or raised in the LLM call (`tests/unit/ops/test_extraction_outcome_accounting.py`). A raise anywhere else in an extractor writes no row. The `entities_not_written` payload keeps exactly its old keys.
 
 ## 3. Consequences
 
