@@ -267,28 +267,30 @@ def _project_keys(record: Any) -> frozenset[str] | None:
 
 def _item_project(
     document_store: DocumentStore | None, item_id: str
-) -> frozenset[str] | None:
+) -> tuple[frozenset[str] | None, bool]:
     """The project an item's own ``domain_resolution`` record names, if any.
 
     Reads the item's own document row only: a chunk id is not resolved to
     its parent (the gate resolves no chunk to a parent anywhere), and a
     trace or other non-document id has no row here, so both read as
     unknown. Advisory: a store failure reads as unknown, never as a
-    failed report.
+    failed report. The second element is ``True`` only for that failure,
+    so the report can count the reads that degraded
+    (:attr:`EffectivenessReport.citation_scope_reads_degraded`).
     """
     if document_store is None:
-        return None
+        return None, False
     try:
         doc = document_store.get(item_id)
     except Exception:  # advisory; must never fail the effectiveness pass
         logger.warning("demotion_citation_scope.item_read_failed", exc_info=True)
-        return None
+        return None, True
     if not isinstance(doc, Mapping):
-        return None
+        return None, False
     metadata = doc.get("metadata")
     if not isinstance(metadata, Mapping):
-        return None
-    return _project_keys(metadata.get(DOMAIN_RESOLUTION_KEY))
+        return None, False
+    return _project_keys(metadata.get(DOMAIN_RESOLUTION_KEY)), False
 
 
 def _split_unhelpful_by_project(
@@ -298,7 +300,7 @@ def _split_unhelpful_by_project(
     pack_unhelpful: Mapping[str, set[str]],
     pack_payloads: Mapping[str, Mapping[str, Any]],
     document_store: DocumentStore | None,
-) -> dict[str, tuple[int, int]]:
+) -> tuple[dict[str, tuple[int, int]], int]:
     """``item_id -> (foreign_project, unknown_side)`` unhelpful citations.
 
     Walks exactly the citations :func:`_score_items` counts as
@@ -308,8 +310,12 @@ def _split_unhelpful_by_project(
     ``domain_resolution`` and the item's own record both name a project and
     share no spelling (:func:`_project_keys`); either side missing is
     *unknown*.
+
+    Also returns how many item reads failed (each read once per item, and
+    each failure reads as unknown).
     """
     item_projects: dict[str, frozenset[str] | None] = {}
+    reads_failed = 0
     split: dict[str, list[int]] = {}
     for pack_id, items in pack_items.items():
         if pack_id not in pack_feedback:
@@ -328,13 +334,17 @@ def _split_unhelpful_by_project(
                 row[1] += 1
                 continue
             if item_id not in item_projects:
-                item_projects[item_id] = _item_project(document_store, item_id)
+                project, failed = _item_project(document_store, item_id)
+                item_projects[item_id] = project
+                if failed:
+                    reads_failed += 1
             item_project = item_projects[item_id]
             if item_project is None:
                 row[1] += 1
             elif item_project.isdisjoint(pack_project):
                 row[0] += 1
-    return {item_id: (row[0], row[1]) for item_id, row in split.items()}
+    split_out = {item_id: (row[0], row[1]) for item_id, row in split.items()}
+    return split_out, reads_failed
 
 
 def _scoped_evidence(
@@ -398,6 +408,13 @@ class EffectivenessReport(TrellisModel):
     #: gate still admitted. Always empty when :attr:`noise_tags_written`
     #: is ``None``.
     noise_refused_not_document: list[str] = Field(default_factory=list)
+    #: Item-side ``domain_resolution`` reads that failed while splitting
+    #: unhelpful citations by project. Each such item read as an unknown
+    #: side, so it counted under both citation scopes; a non-zero figure
+    #: means ``own_project`` may have discounted fewer citations than the
+    #: stored records would have. ``0`` when nothing failed or no document
+    #: store was passed.
+    citation_scope_reads_degraded: int = 0
 
 
 def analyze_effectiveness(
@@ -541,7 +558,7 @@ def analyze_effectiveness(
         demotion_settings
     )
     citation_scope = resolve_citation_scope(demotion_settings)
-    split = _split_unhelpful_by_project(
+    split, reads_degraded = _split_unhelpful_by_project(
         pack_items=pack_items,
         pack_feedback=pack_feedback,
         pack_unhelpful=pack_unhelpful,
@@ -556,6 +573,7 @@ def analyze_effectiveness(
         item_scores=item_scores,
         noise_candidates=noise_candidates,
         attributed_packs=attributed_packs,
+        citation_scope_reads_degraded=reads_degraded,
         demotion_screen=screen_noise_candidates(
             noise_candidates,
             _scoped_evidence(item_scores, split),

@@ -38,7 +38,7 @@ Related: TraceStep, Outcome, Feedback, TraceContext, EvidenceRef, ArtifactRef
     {"step_type": "tool_call", "name": "edit_file", "args": {"file": "auth.py"}, "result": {"status": "applied"}, "duration_ms": 150}
   ],
   "outcome": {"status": "success", "summary": "Import fixed"},
-  "context": {"agent_id": "code-orchestrator", "domain": "backend"}
+  "context": {"agent_id": "code-orchestrator", "domain": "orders-api"}
 }
 ```
 
@@ -135,7 +135,7 @@ Context in which a trace was executed.
 ```json
 {
   "agent_id": "code-orchestrator",
-  "domain": "backend",
+  "domain": "orders-api",
   "team": "platform",
   "started_at": "2026-03-10T14:00:00Z",
   "ended_at": "2026-03-10T14:05:00Z"
@@ -152,7 +152,7 @@ Context in which a trace was executed.
 
 `how` is `empty`, `exact` (the value is a known name), `normalised` (stripped, casefolded, and runs of whitespace, `_` and `-` collapsed to one `-`, it matches a known name), `alias` (the value, or its normalised form, is an approved `classify.domain_aliases` entry or applied `domain_alias` overlay rule) or `new` (`resolved` is then the normalised form). Known names are alias targets, the keyword classifier's domains and the distinct `context.domain` values already stored, less stored spellings of alias keys (any name sharing an alias key's normalised form, unless it is itself an alias target; an exact alias hit is checked before a normalised match), read at most once a minute. The resolver never merges on similarity: a near name, including a prefix or suffix such as `ledger` vs `ledger-ai`, is only suggested. On `new` with close names, `save_experience` appends ` | domain "x" is new here; ...` naming up to three, on the same line, so the trace id stays the first token after `Trace saved:`. A prefix or suffix shorter than three characters suggests nothing. A caller-supplied `domain_resolution` key is kept as sent, and a resolver failure skips the record without failing the write. A `trace.ingest` command in the generic REST `POST /commands/batch` route records it too; the `trellis demo` seeder does not yet.
 
-Nothing reads this record. Precedents, advisories, graph seeding, domain nodes, per-domain reports and budgets all still read `context.domain`. Readers switch to `resolved` only by a later decision, taken after the 2026-12-23 holdout readout.
+Serving does not read this record: precedents, advisories, graph seeding, domain nodes, per-domain reports and budgets all still read `context.domain`. One decision reads the document and pack records: under `TRELLIS_DEMOTION_CITATION_SCOPE=own_project` (default `all`, #1443) the noise-demotion gate compares a citing pack's record with the cited document's own and discounts an unhelpful citation when the two name different projects ([operations.md](operations.md#trellis-analyze-context-effectiveness)). `trellis worker backfill-project-records` (#1445) reads a capture's existing record to decide whether to write one, and `trellis analyze domains` counts them. The trace record described above is read by none of these, and serving switches to `resolved` only by a later decision.
 
 **On a session capture.** The session-capture sweep records the same resolution on each memory it writes, for the project the session ran in. `domain` and `content_tags` are left exactly as before, so a capture still carries no domain.
 
@@ -166,7 +166,7 @@ Nothing reads this record. Precedents, advisories, graph seeding, domain nodes, 
 
 The key is in the serving boundary's deny-list (`NON_SERVABLE_METADATA_KEYS` in `trellis.retrieve.servable`), so it never reaches a pack item (a caller-written document that already carried a `domain_resolution` metadata key was served with it before this change and has it stripped now), and domain scoping reads `domain` and `content_tags.domain` only. It does ride on an unchunked capture's vector row (the row copies document metadata) and on `GET /api/v1/documents`, which return full metadata. `trellis analyze domains` counts both records ([operations.md](operations.md#trellis-analyze-domains)).
 
-**Who writes it on a document.** Only the session-capture sweep (through corpus sync's `sync_records`) and `trellis worker backfill-project-records` (#1448). Every caller document door refuses the key as it refuses `lifecycle`: MCP `save_memory` and REST `POST /documents` whatever the value, MCP `execute_mutation` and `POST /commands/batch` `evidence.ingest` unless the stored row already holds the same record (a read-back bag sent again), with the same 422 or `INVALID_PARAMS` and nothing written. `POST /evidence` and `save_knowledge` never store caller metadata on a document. A markdown note's frontmatter `domain_resolution` is stored as `frontmatter_domain_resolution`, as the sync layer's own keys are. A caller's re-put through `POST /documents` replaces the bag, so it drops a stored record as it drops a stored `lifecycle`. Trace metadata is not covered: a caller-supplied trace record is kept as sent (above). No caller door may create or rewrite a `capture:` row either, the rows `backfill-project-records` selects, and the backfill writes only onto rows carrying the sweep's marks (`not_a_capture` otherwise), so since then a caller cannot steer a record onto its own text. Rows written before #1448 are not covered: see the record audit in [operations.md](operations.md#reserved-capture-ids).
+**Who writes it on a document.** Only the session-capture sweep (through corpus sync's `sync_records`) and `trellis worker backfill-project-records` (#1448). Every caller document door refuses the key as it refuses `lifecycle`: MCP `save_memory` and REST `POST /documents` whatever the value, MCP `execute_mutation` and `POST /commands/batch` `evidence.ingest` unless the stored row already holds the same record (a read-back bag sent again), with the same 422 or `INVALID_PARAMS` and nothing written. `POST /evidence` and `save_knowledge` never store caller metadata on a document. A markdown note's frontmatter `domain_resolution` is stored as `frontmatter_domain_resolution`, as the sync layer's own keys are, and so are its frontmatter `lifecycle` and `evidence_ref`. A caller's re-put through `POST /documents` replaces the bag, so it drops a stored record as it drops a stored `lifecycle`. Trace metadata is not covered: a caller-supplied trace record is kept as sent (above). No caller door may create or rewrite a `capture:` row either, the rows `backfill-project-records` selects, and the backfill writes only onto rows carrying the sweep's marks (`not_a_capture` otherwise), so since then a caller cannot steer a record onto its own text. Rows written before #1448 are not covered: see the record audit in [operations.md](operations.md#reserved-capture-ids).
 
 **A key's default domain.** A trace written over MCP (`save_experience`,
 `execute_mutation` `trace.ingest`), `POST /traces` or a `trace.ingest` command in
@@ -767,7 +767,7 @@ Related: PackItem, PackBudget, RetrievalReport
 ```json
 {
   "intent": "Deploy checklist for staging",
-  "domain": "platform",
+  "domain": "storefront-web",
   "agent_id": "deploy-agent",
   "skill_id": "release-playbook",
   "target_entity_ids": ["ent_service_api"],

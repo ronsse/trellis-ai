@@ -233,6 +233,11 @@ def resolve_citation_scope(settings: Mapping[str, Any] | None = None) -> str:
 REFUSED_THIN_CORPUS = "below_min_attributed_packs"
 REFUSED_NO_EVIDENCE = "no_evidence_supplied"
 REFUSED_NO_UNHELPFUL = "no_unhelpful_citation"
+#: Cited unhelpful, but the active scope discounted every one of those
+#: citations (``own_project``, each from a pack scoped to another project).
+#: Distinct from :data:`REFUSED_NO_UNHELPFUL`, which means nobody cited it
+#: unhelpful at all. Never produced under ``all``, which discounts nothing.
+REFUSED_ALL_DISCOUNTED = "all_unhelpful_citations_discounted"
 REFUSED_INSUFFICIENT = "insufficient_unhelpful_citations"
 REFUSED_CONTESTED = "contested_by_helpful_citations"
 
@@ -408,6 +413,8 @@ def _judge(
         )
 
     if unhelpful <= 0:
+        if evidence.unhelpful_count > 0:
+            return verdict(admitted=False, reason=REFUSED_ALL_DISCOUNTED)
         return verdict(admitted=False, reason=REFUSED_NO_UNHELPFUL)
     if unhelpful < min_unhelpful_citations:
         return verdict(admitted=False, reason=REFUSED_INSUFFICIENT)

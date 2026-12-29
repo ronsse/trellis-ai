@@ -1020,7 +1020,7 @@ cat <<'EOF' | trellis ingest trace - --format json
     }
   ],
   "outcome": {"status": "success", "summary": "Replaced manual connections with pool"},
-  "context": {"agent_id": "code-orchestrator", "domain": "backend"}
+  "context": {"agent_id": "code-orchestrator", "domain": "orders-api"}
 }
 EOF
 ```
@@ -1036,7 +1036,7 @@ A `trace_id` the store already holds is not stored again, because traces are imm
 **JSON output (validation error):**
 
 ```json
-{"status": "error", "error_type": "ValidationError", "message": "1 validation error for Trace\nsource\n  Field required [type=missing, input_value={'intent': 'Refactored da...', 'domain': 'backend'}}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"}
+{"status": "error", "error_type": "ValidationError", "message": "1 validation error for Trace\nsource\n  Field required [type=missing, input_value={'intent': 'Refactored da...', 'domain': 'orders-api'}}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"}
 ```
 
 **Error cases:**
@@ -1083,7 +1083,7 @@ This command does **not** require the `TRELLIS_ENABLE_TRACE_EXTRACTION` flag —
 **JSON output:**
 
 ```json
-{"status": "backfilled", "traces_scanned": 12, "total_entities": 58, "total_edges": 44, "succeeded": 102, "failed": 0, "rejected": 0, "duplicates": 0, "dry_run": false, "per_trace": [{"trace_id": "01JRK5...", "domain": "backend", "entities": 5, "edges": 4}]}
+{"status": "backfilled", "traces_scanned": 12, "total_entities": 58, "total_edges": 44, "succeeded": 102, "failed": 0, "rejected": 0, "duplicates": 0, "dry_run": false, "per_trace": [{"trace_id": "01JRK5...", "domain": "orders-api", "entities": 5, "edges": 4}]}
 ```
 
 `total_entities`, `total_edges` and the `per_trace` counts are drafts, the commands submitted; text output labels them `Drafts`. `succeeded`, `failed`, `rejected` and `duplicates` count what the executor answered, one key per status as `POST /api/v1/extract/drafts` reports them. So `failed` here is store failures alone, where the ingest hook's `failed` above sums both. A dry run executes nothing and omits the four keys. When every command is refused or fails, `status` is `"error"` with the first failure's sanitized `message`, and the command exits by that result: `3` for a policy refusal, `2` for any other refusal, `5` for a failure. A run that wrote anything stays `"backfilled"` and exits `0`, as `trellis ingest dbt-manifest` does; text output then names the failure count and the first failure's message, and JSON carries that message, sanitized, as `message`.
@@ -1767,7 +1767,14 @@ chunk_count, source_path, char_span}`) — with
 `TRELLIS_ENABLE_EMBED_ON_INGEST=1` the chunks are what gets embedded,
 so long-document content is semantically retrievable. Markdown YAML
 frontmatter becomes document metadata and `[[wikilinks]]` are collected
-into `metadata.wikilinks` (candidates only — no graph writes).
+into `metadata.wikilinks` (candidates only — no graph writes). A frontmatter
+key the sync layer or a governed writer owns is stored under `frontmatter_<key>`
+instead: `source_path`, `source_system`, `chunk_count`, `parent_doc_id`,
+`chunk_index`, `char_span`, `domain_resolution`, `lifecycle` and `evidence_ref`.
+So a note cannot archive or supersede itself or name an evidence document by
+frontmatter, and a re-sync keeps a `lifecycle` a governed path stored on the row.
+A re-sync merges the stored metadata under the new, so a top-level key a row
+stored before a key was reserved stays until the row is rewritten without it.
 Cross-file near-duplicates are warned about in the report, never
 skipped. Every new/changed file emits `MEMORY_STORED`; each run emits a
 `CORPUS_SYNCED` summary event.
@@ -3990,7 +3997,7 @@ trellis retrieve entity <entity_id> [--format text|json]
 {
   "node_id": "01JRK5N7QF",
   "node_type": "SoftwareApplication",
-  "properties": {"name": "auth-service", "domain": "platform"}
+  "properties": {"name": "auth-service", "domain": "accounts-portal"}
 }
 ```
 
@@ -4116,7 +4123,7 @@ trellis retrieve precedents [--domain DOMAIN] [--limit N] [--format text|json]
     {
       "event_id": "01JRKBC1QF",
       "entity_id": "01JRKBC2QF",
-      "payload": {"title": "Database pool configuration pattern", "domain": "backend"}
+      "payload": {"title": "Database pool configuration pattern", "domain": "orders-api"}
     }
   ]
 }
@@ -4255,8 +4262,10 @@ Each item the graph axis serves from a seed carries `metadata["graph_seed_namesp
 **Example:**
 
 ```bash
-trellis retrieve pack --intent "deploy checklist for staging" --domain platform --max-items 10 --format json
+trellis retrieve pack --intent "deploy checklist for staging" --domain storefront-web --max-items 10 --format json
 ```
+
+`--domain` names a project or system, and an item tagged with another domain is dropped from the pack (one with no domain is kept); leave it off to search across projects.
 
 **JSON output** (same shape as `POST /api/v1/packs`, plus `intent_family` and `budget`):
 
@@ -4265,7 +4274,7 @@ trellis retrieve pack --intent "deploy checklist for staging" --domain platform 
   "status": "ok",
   "pack_id": "01M1JRS7FABTXV96WKFT76GR0R",
   "intent": "deploy checklist for staging",
-  "domain": "platform",
+  "domain": "storefront-web",
   "agent_id": null,
   "intent_family": "general_context",
   "count": 5,
@@ -4763,7 +4772,13 @@ Rows written before #1448 are not covered by that: run the
 [record audit](#reserved-capture-ids) before switching `own_project` on.
 Each `demotion_screen.decisions[]` row carries
 `unhelpful_counted` (what the active scope counted), `unhelpful_foreign_project`
-and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An unrecognised
+and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An item cited
+unhelpful whose every unhelpful citation the scope discounted is refused as
+`all_unhelpful_citations_discounted`, not `no_unhelpful_citation` (which means
+nobody cited it unhelpful); `all` never produces it. The report's
+`citation_scope_reads_degraded` counts items whose own document row could not be
+read (once per item); each reads as an unknown side, so it counts under both
+scopes, and the text output prints the count when it is not zero. An unrecognised
 env or stored value resolves to `all` with a warning naming the variable or
 setting, never the value; `trellis admin settings set` refuses one.
 
@@ -5490,6 +5505,21 @@ the feedback naming it, reaches no count in any arm. The width arms
 budget walk; `--class-prior` and `--graph-selection` are removal-only and count
 servings per `(pack_id, item_id)`. The `PACK_ASSEMBLED` table rows for
 `injected_items[]` and `budget_trace[]` describe what each reads.
+
+**Session dedup.** The width arms, `--authority-rank` and `--feedback-prior`
+carry `session_dedup_note`, empty unless the policy changes the form of at least
+one serving (a body the pack served is a pointer under the policy, or a pointer
+the pack served gets a body; a wider `--body-items` does the second) and at
+least one replayed pack withheld items by session dedup (a `rejected_items[]` row with reason `session_dedup` or
+`session_dedup_pointer_repeat`). Replay cannot rebuild a session's dedup state:
+what a later pack in a session withholds depends on the form earlier packs served
+each item in, which such a policy changes. For those sessions the counterfactual's
+items and tokens are an estimate and can be off in either direction (a later pack
+may withhold what the replay counts as served, or serve what it withheld). A
+serving the policy only drops or newly admits does not set the note, and the
+re-ranking arms count only the deduped packs they replayed. The note's three
+counts are bodies made pointers, pointers given bodies, and deduped packs. The
+text output prints the note when it is set; `notes` is unchanged.
 
 **Authority-rank arm.** `trellis analyze replay --authority-rank [--days N]
 [--format text|json]` prices turning on `authority_rank_mode`
@@ -8132,10 +8162,10 @@ trellis admin api-keys list --format json
 trellis admin api-keys revoke <KEY_ID> --format json
 
 # Mint with a default domain for the traces the key writes (see "Per-key default domain")
-trellis admin api-keys create --name ingest-bot --scopes ingest --default-domain platform
+trellis admin api-keys create --name ingest-bot --scopes ingest --default-domain storefront-web
 
 # Set or remove a live key's default domain
-trellis admin api-keys set-defaults <KEY_ID> --domain platform --format json
+trellis admin api-keys set-defaults <KEY_ID> --domain storefront-web --format json
 trellis admin api-keys set-defaults <KEY_ID> --clear
 ```
 
@@ -8530,7 +8560,7 @@ day-window selector drive all charts.
 
 ## MCP Macro Tools
 
-Start with `trellis-mcp`. The server is a package: `mcp/server.py` is the entry point and re-exports the old module's names, and the tools live in `mcp/tools/<family>.py` (see [testing.md § Patching a name in the MCP server](testing.md#patching-a-name-in-the-mcp-server)). 16 tools: 10 core tools and 3 sectioned-context tools for richer pack assembly return markdown, and 3 structured tools (observations + the mutation escape hatch) return JSON.
+Start with `trellis-mcp`. The server is a package: `mcp/server.py` is the entry point and re-exports the old module's names, and the tools live in `mcp/tools/<family>.py` (see [testing.md § Patching a name in the MCP server](testing.md#patching-a-name-in-the-mcp-server)). 20 tools: 12 core tools and 3 sectioned-context tools for richer pack assembly return markdown, and 5 structured tools (observations, the mutation escape hatch and the two admin-scope API-key tools) return JSON. The count and each table below are pinned to the registered tools by `tests/unit/mcp/test_readme_tool_count.py`.
 
 **Core tools**
 
@@ -8566,6 +8596,8 @@ All three now route through the same one retrieval path as `get_context` and are
 | `record_observation` | `subject_entity_id`, `subject_entity_type`, `observer_agent_id`, `content`, `confidence`, `evidence_ref?`, `metadata?` | JSON `{"status": "ok", "observation_id": ...}`. Lands an `Observation` node with a `hasObservation` edge from the subject — see [schemas.md → Observation](schemas.md#observation). Routed through the governed pipeline (`observation.record`); an `evidence_ref` must name a document the key may read, else `{"status": "rejected", ...}` (see "A graph node's `evidence_ref` names a document" under Sensitivity clearance). |
 | `query_observations` | `subject_entity_id?`, `observer_agent_id?`, `limit?` | JSON `{"status": "ok", "observations": [...]}` — each entry is the Observation property dict plus `node_id` and `node_type`. |
 | `execute_mutation` | `operation`, `args`, `idempotency_key?`, `actor?` | JSON `CommandResult`. MCP parity with `POST /commands/batch` for a single command; same five-stage governed pipeline, so policy gates and audit events apply identically. One difference: for `trace.ingest` the server sets `metadata.project` before ingest and targets the command at the trace (`target_type: "trace"`, the trace's id), as for `save_experience` ([trace-format.md § Project stamp](trace-format.md#project-stamp)). `operation` accepts the wire value (`"link.create"`) or the enum key (`"LINK_CREATE"`). Any operation outside `NON_DESTRUCTIVE_OPERATIONS` (entity merge, redaction, retention prune, alias rebind, link/label removal, schedule/settings/classify-rule writes) is refused before a `Command` is built unless the caller holds `admin`: over HTTP transport this reads the FastMCP access token's scopes; on stdio, the trusted local transport, it is allowed unconditionally. The refusal is the tool's normal error reply (`POLICY_DENIED`), not a fabricated success. `actor` stays a caller-chosen audit label; `admin` does not verify it. |
+| `list_api_keys` | none | JSON `{"status": "ok", "keys": [...], "count": N}`: every key, live and revoked, never a secret or its hash. Needs the `admin` scope; see [API key management](#api-key-management). |
+| `revoke_api_key` | `key_id` | JSON with `status` (`ok` on success) and `key_id`, or `reason` and `message` when refused. Revokes through the governed pipeline; needs a stored `admin` key, refuses an unidentified session and the key it is authenticated with. See [API key management](#api-key-management). |
 
 `session_id` lets `get_context` and the three sectioned tools deduplicate items returned by recent calls in the same session. `max_tokens` defaults to 2000, and `get_items` to 4000. The three sectioned tools default to `retrieval.budgets` in `config.yaml`, or 4000 if it is unset; pass `max_tokens > 0` to override it.
 
@@ -8902,8 +8934,10 @@ from trellis_sdk.skills import (
     get_recent_activity,
 )
 
-context = get_context_for_task(client, "implement retry logic", domain="backend")
+context = get_context_for_task(client, "implement retry logic", domain="orders-api")
 ```
+
+`domain=` drops items tagged with another domain; omit it to search across projects.
 
 All skill functions return `str` (markdown), not data objects.
 
@@ -8931,7 +8965,7 @@ injector = ContextInjector(client)
 recorder = TraceRecorder(client, workflow_id="run-42", agent_id="planner")
 feedback = ResultFeedback(client)
 
-brief = injector.for_intent("add rate limiting", domain="backend")   # -> markdown
+brief = injector.for_intent("add rate limiting", domain="orders-api") # -> markdown
 trace_id = recorder.record("plan", "success", 1200, summary="done")   # -> trace_id | None
 result = feedback.record_success(                                     # -> HookResult
     target_entity_id="entity:orders-api",

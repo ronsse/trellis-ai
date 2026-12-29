@@ -68,7 +68,7 @@ You now have a working substrate. If you'd rather have the config and stores in 
      "steps": [{"step_type": "note", "name": "first_step",
                 "result": {"ok": true}}],
      "outcome": {"status": "success", "summary": "It worked."},
-     "context": {"domain": "general"}
+     "context": {"domain": "orders-api"}
    }
    EOF
    trellis ingest trace /tmp/trace.json --format json
@@ -79,10 +79,14 @@ You now have a working substrate. If you'd rather have the config and stores in 
    ```bash
    trellis retrieve pack \
      --intent "improve transient failure handling" \
-     --domain backend \
+     --domain orders-api \
      --max-items 20 \
      --format json
    ```
+
+   `--domain` names a project or system. It scopes the pack: an item tagged
+   with another domain is dropped (one with no domain is kept), so leave it
+   out to search across projects.
 
 5. **Wire it into your agent.** Pick an integration above (MCP, SDK, LangGraph) and follow the linked guide.
 

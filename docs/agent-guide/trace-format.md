@@ -82,7 +82,7 @@ A `Trace` is the primary record of an agent or workflow execution. Every trace i
 |-------|------|----------|---------|-------------|
 | `agent_id` | `string` | No | `null` | ID of the agent that executed this trace. |
 | `team` | `string` | No | `null` | Team or group context. |
-| `domain` | `string` | No | `null` | Domain scope (e.g., `platform`, `frontend`). |
+| `domain` | `string` | No | `null` | The project or system the work belongs to (e.g., `orders-api`, `storefront-web`), never a kind of work. A read scoped to another domain drops the trace. |
 | `workflow_id` | `string` | No | `null` | Workflow ID if triggered by a workflow. |
 | `parent_trace_id` | `string` | No | `null` | Parent trace ID for nested executions. |
 | `started_at` | `datetime` | No | Current UTC time | When execution started. |
@@ -142,7 +142,7 @@ A trace saved through the MCP `save_experience` tool, or ingested through MCP `e
   },
   "context": {
     "agent_id": "code-orchestrator",
-    "domain": "backend",
+    "domain": "orders-api",
     "started_at": "2026-03-10T14:30:00Z",
     "ended_at": "2026-03-10T14:30:05Z"
   }
@@ -192,7 +192,7 @@ A trace saved through the MCP `save_experience` tool, or ingested through MCP `e
   },
   "context": {
     "workflow_id": "deploy_staging",
-    "domain": "platform",
+    "domain": "storefront-web",
     "team": "infra",
     "started_at": "2026-03-10T16:00:00Z",
     "ended_at": "2026-03-10T16:01:16Z"
@@ -294,7 +294,7 @@ Only these shapes are recognised, so a step that names its tool or arg different
 
 Path args are read from `file_path`, `notebook_path`, `path`, `file`, `filename`; commands from `command`, `cmd`, `script` (bounded to 500 chars, ellipsis-marked). Files are **not** inferred from shell command text, and exit codes are not parsed — `step.result` has no payload contract to read one from.
 
-For example, ingesting Example 1 above with the flag on produces an `Activity` node (`trace:<id>`), an `Agent` node (`agent:code-orchestrator`), a `Concept` node (`domain:backend`), and two `SoftwareApplication` nodes (`tool:search-codebase`, `tool:edit-file`), wired with `wasAttributedTo`, `appliesTo`, and two `used` edges.
+For example, ingesting Example 1 above with the flag on produces an `Activity` node (`trace:<id>`), an `Agent` node (`agent:code-orchestrator`), a `Concept` node (`domain:orders-api`), and two `SoftwareApplication` nodes (`tool:search-codebase`, `tool:edit-file`), wired with `wasAttributedTo`, `appliesTo`, and two `used` edges.
 
 ### ID normalization
 

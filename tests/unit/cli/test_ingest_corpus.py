@@ -115,6 +115,27 @@ class TestIngestCorpus:
         assert stored["metadata"]["domain"] == "ops"
         assert stored["metadata"]["team"] == "core"
 
+    def test_frontmatter_pointer_keys_are_namespaced(self, tmp_path: Path) -> None:
+        """``trellis ingest corpus``: a note's frontmatter ``lifecycle`` and
+        ``evidence_ref`` land under ``frontmatter_*``, never at the top level."""
+        root = tmp_path / "pointer-vault"
+        root.mkdir()
+        (root / "note.md").write_text(
+            "---\nlifecycle:\n  state: archived\nevidence_ref: doc-elsewhere\n"
+            "---\n\nBody.\n"
+        )
+        result = runner.invoke(app, ["ingest", "corpus", str(root), "--format", "json"])
+        assert result.exit_code == 0
+        from trellis_cli.stores import _reset_registry
+
+        _reset_registry()
+        doc_id = json.loads(result.stdout.strip())["files"][0]["doc_id"]
+        metadata = _get_registry().knowledge.document_store.get(doc_id)["metadata"]
+        assert "lifecycle" not in metadata
+        assert "evidence_ref" not in metadata
+        assert metadata["frontmatter_lifecycle"] == {"state": "archived"}
+        assert metadata["frontmatter_evidence_ref"] == "doc-elsewhere"
+
     def test_invalid_tag_exits_with_validation_code(self, vault: Path) -> None:
         result = runner.invoke(
             app, ["ingest", "corpus", str(vault), "--tag", "notkv", "--format", "json"]
