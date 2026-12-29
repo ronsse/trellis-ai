@@ -881,13 +881,18 @@ class TestIgnoredVerdict:
         _judged(log, "docA", at=_ago(hours=3))
         _pack(log, "p1", ["docA", "docB"], at=_ago(hours=2))
         _feedback(
-            log, "p1", at=_ago(hours=1), helpful=["docA"], ignored=["docB", "docZ"]
+            log,
+            "p1",
+            at=_ago(hours=1),
+            helpful=["docA"],
+            ignored=["docB", "docZ", "docY"],
         )
 
         report = summarize_judged_outcomes(log)
 
-        # docB was served, so only docZ is a stray.
-        assert report.ignored_stray_citations == 1
+        # docB was served, so docZ and docY are the strays: two unserved
+        # against one served, so a count of the served ids cannot pass.
+        assert report.ignored_stray_citations == 2
         assert report.stray_citations == 0
 
     def test_cells_and_rollups_carry_the_count(self, log: SQLiteEventLog) -> None:

@@ -505,6 +505,8 @@ def _references(tree: ast.AST, names: frozenset[str]) -> list[int]:
             or (isinstance(node, ast.Constant) and node.value in names)
             or (isinstance(node, ast.keyword) and node.arg in names)
             or (isinstance(node, ast.arg) and node.arg in names)
+            # ``from m import name as other`` hides every later use of the name.
+            or (isinstance(node, ast.alias) and node.name.rpartition(".")[2] in names)
         )
         if hit:
             lines.append(getattr(node, "lineno", 0))
@@ -563,6 +565,19 @@ def test_no_actuator_reads_the_ignored_verdict(
 )
 def test_the_scan_sees_every_spelling(source: str) -> None:
     assert _references(ast.parse(source), _IGNORED_FIELD | _NEW_FIELDS), source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from m.pack_value import _collect_ignored\nx = _collect_ignored(f, p)",
+        "from m.pack_value import _collect_ignored as ci\nx = ci(f, p).by_pack",
+        "from m import pack_value as pv\nx = pv._collect_ignored(f, p)",
+    ],
+    ids=["plain", "aliased", "module_attribute"],
+)
+def test_the_scan_sees_the_reader_however_imported(source: str) -> None:
+    assert _references(ast.parse(source), _IGNORED_READER), source
 
 
 def test_the_scan_leaves_unrelated_code_alone() -> None:
