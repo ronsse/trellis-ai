@@ -209,3 +209,37 @@ def test_a_repair_the_policy_denies_reports_the_denial(
     assert [(o.doc_id, o.status) for o in report.outcomes] == [
         ("mem-a", "failed_policy_violation")
     ]
+
+
+def test_a_partial_pass_is_not_lost_even_without_its_success_row(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kind itself is exempt; it does not lean on the success row clearing it.
+
+    Here the success row's emit fails (it is advisory), so only the partial
+    row lands. The memory still has entities, so it is not lost and the
+    repair does not pick it.
+    """
+    log = registry.operational.event_log
+    real_emit = log.emit
+
+    def _emit(event_type: Any, *args: Any, **kwargs: Any) -> Any:
+        if event_type is EventType.EXTRACTION_SUCCEEDED:
+            msg = "event log down"
+            raise OSError(msg)
+        return real_emit(event_type, *args, **kwargs)
+
+    monkeypatch.setattr(log, "emit", _emit)
+    monkeypatch.setattr(
+        mutate,
+        "build_curate_executor",
+        lambda *a, **k: _ScriptedExecutor(_BATCHES["doc-part"]),
+    )
+
+    run_memory_extraction(registry, _TwoDrafts(), "doc-part", "text", requested_by="t")
+
+    report = summarize_memory_extraction(log, days=7)
+    assert log.get_events(event_type=EventType.EXTRACTION_SUCCEEDED) == []
+    assert report.partial_extractions == 1
+    assert report.lost_extractions == 0
+    assert reextract_memories(registry, lost=True).outcomes == []
