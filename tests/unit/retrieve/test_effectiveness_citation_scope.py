@@ -420,7 +420,11 @@ def test_failed_item_reads_are_counted_once_per_item(
         demotion_settings={CITATION_SCOPE_SETTING: "own_project"},
     )
     assert report.citation_scope_reads_degraded == 2
-    assert sorted(store.reads) == ["capture:broken-a", "capture:broken-b", "capture:fine"]
+    assert sorted(store.reads) == [
+        "capture:broken-a",
+        "capture:broken-b",
+        "capture:fine",
+    ]
     assert report.model_dump()["citation_scope_reads_degraded"] == 2
 
 

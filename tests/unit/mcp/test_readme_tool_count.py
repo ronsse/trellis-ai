@@ -109,7 +109,9 @@ async def test_the_operations_guide_count_and_split_match_its_tables() -> None:
 async def test_the_operations_guide_tables_name_exactly_the_registered_tools() -> None:
     section = _operations_mcp_section()
     listed = [
-        name for heading in _OPERATIONS_TABLES for name in _table_tools(section, heading)
+        name
+        for heading in _OPERATIONS_TABLES
+        for name in _table_tools(section, heading)
     ]
     assert len(listed) == len(set(listed))
     assert set(listed) == await _registered_tool_names()

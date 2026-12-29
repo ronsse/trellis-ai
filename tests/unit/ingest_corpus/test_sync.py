@@ -527,7 +527,9 @@ class TestMetadataValidationSeam:
         store = registry.knowledge.document_store
         stored = store.get(doc_id)
         governed = {"state": "archived", "reason": "retention"}
-        store.put(doc_id, stored["content"], {**stored["metadata"], "lifecycle": governed})
+        store.put(
+            doc_id, stored["content"], {**stored["metadata"], "lifecycle": governed}
+        )
 
         note.write_text("---\nlifecycle:\n  state: current\n---\n\nBody two.\n")
         sync_corpus(registry, root, source_system="obsidian")

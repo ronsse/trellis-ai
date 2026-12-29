@@ -583,7 +583,7 @@ def _arm(label: str, served: list[tuple[_Candidate, int, bool]]) -> ReplayArm:
     )
 
 
-def replay_pack_value(
+def replay_pack_value(  # noqa: PLR0915 - one pass over the packs, one tally
     event_log: EventLog,
     *,
     policy: ReplayPolicy,

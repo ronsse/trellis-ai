@@ -3057,17 +3057,13 @@ def _graduation_window(*, dedup_reason: str | None) -> _FakeEventLog:
         pack_id = f"pack-{n}"
         event = _pack_event(pack_id, [(f"p{n}-i{k}", 120) for k in range(12)])
         if dedup_reason is not None and n == 0:
-            event.payload["rejected_items"] = [
-                _dedup_row("seen-earlier", dedup_reason)
-            ]
+            event.payload["rejected_items"] = [_dedup_row("seen-earlier", dedup_reason)]
         log.append(event)
         log.append(_feedback_event(pack_id, [f"p{n}-i0"]))
     return log
 
 
-@pytest.mark.parametrize(
-    "reason", ["session_dedup", "session_dedup_pointer_repeat"]
-)
+@pytest.mark.parametrize("reason", ["session_dedup", "session_dedup_pointer_repeat"])
 def test_pointer_moves_over_session_deduped_packs_carry_the_note(reason: str) -> None:
     report = replay_pack_value(
         _graduation_window(dedup_reason=reason), policy=ReplayPolicy(body_items=4)
