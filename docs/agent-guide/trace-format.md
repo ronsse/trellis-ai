@@ -82,7 +82,7 @@ A `Trace` is the primary record of an agent or workflow execution. Every trace i
 |-------|------|----------|---------|-------------|
 | `agent_id` | `string` | No | `null` | ID of the agent that executed this trace. |
 | `team` | `string` | No | `null` | Team or group context. |
-| `domain` | `string` | No | `null` | Domain scope (e.g., `platform`, `frontend`). |
+| `domain` | `string` | No | `null` | The project or system the work belongs to (e.g., `orders-api`, `storefront-web`), never a kind of work. A read scoped to another domain drops the trace. |
 | `workflow_id` | `string` | No | `null` | Workflow ID if triggered by a workflow. |
 | `parent_trace_id` | `string` | No | `null` | Parent trace ID for nested executions. |
 | `started_at` | `datetime` | No | Current UTC time | When execution started. |
