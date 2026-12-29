@@ -2037,3 +2037,28 @@ def test_a_re_put_claim_on_a_target_the_sweep_superseded_is_refused_at_any_caden
         assert got["event"] == once["event"], every
         assert got["r_claim"] == once["r_claim"], every
     _assert_same_at_every_cadence(arms)
+
+
+@pytest.mark.parametrize("every", [100, 1])
+def test_a_re_put_claim_on_a_target_that_already_names_it_is_carried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, every: int
+) -> None:
+    """A target stamped for R before the sweep keeps R's claim on the record.
+
+    T already names R, so applying the claim is the same link again: R's
+    record carries it to the writer, and nothing is refused or failed.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    target_id = "capture:claude-code:old-r-target"
+    registry = _registry(tmp_path)
+    _seed(registry, target_id, _family_memory(_FAMILY_R, 1, respell_every=2))
+    r_id = _leave_unlanded_with_supersede(registry, tmp_path, target_id)["doc_id"]
+    record = Lifecycle(state="superseded", superseded_by=r_id)
+    TestRepairLeavesATargetAlone._set_lifecycle(
+        registry, target_id, record.model_dump(mode="json")
+    )
+    got = _sweep_property_sessions(registry, tmp_path, monkeypatch, ("a",), every)
+    assert got["written"] == [(r_id, target_id)]
+    assert got["stamps"][target_id][1] == r_id
+    assert got["report"]["supersessions_refused"] == 0
+    assert got["report"]["supersessions_failed"] == 0
