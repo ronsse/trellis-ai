@@ -1020,7 +1020,7 @@ cat <<'EOF' | trellis ingest trace - --format json
     }
   ],
   "outcome": {"status": "success", "summary": "Replaced manual connections with pool"},
-  "context": {"agent_id": "code-orchestrator", "domain": "backend"}
+  "context": {"agent_id": "code-orchestrator", "domain": "orders-api"}
 }
 EOF
 ```
@@ -1036,7 +1036,7 @@ A `trace_id` the store already holds is not stored again, because traces are imm
 **JSON output (validation error):**
 
 ```json
-{"status": "error", "error_type": "ValidationError", "message": "1 validation error for Trace\nsource\n  Field required [type=missing, input_value={'intent': 'Refactored da...', 'domain': 'backend'}}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"}
+{"status": "error", "error_type": "ValidationError", "message": "1 validation error for Trace\nsource\n  Field required [type=missing, input_value={'intent': 'Refactored da...', 'domain': 'orders-api'}}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"}
 ```
 
 **Error cases:**
@@ -1083,7 +1083,7 @@ This command does **not** require the `TRELLIS_ENABLE_TRACE_EXTRACTION` flag —
 **JSON output:**
 
 ```json
-{"status": "backfilled", "traces_scanned": 12, "total_entities": 58, "total_edges": 44, "succeeded": 102, "failed": 0, "rejected": 0, "duplicates": 0, "dry_run": false, "per_trace": [{"trace_id": "01JRK5...", "domain": "backend", "entities": 5, "edges": 4}]}
+{"status": "backfilled", "traces_scanned": 12, "total_entities": 58, "total_edges": 44, "succeeded": 102, "failed": 0, "rejected": 0, "duplicates": 0, "dry_run": false, "per_trace": [{"trace_id": "01JRK5...", "domain": "orders-api", "entities": 5, "edges": 4}]}
 ```
 
 `total_entities`, `total_edges` and the `per_trace` counts are drafts, the commands submitted; text output labels them `Drafts`. `succeeded`, `failed`, `rejected` and `duplicates` count what the executor answered, one key per status as `POST /api/v1/extract/drafts` reports them. So `failed` here is store failures alone, where the ingest hook's `failed` above sums both. A dry run executes nothing and omits the four keys. When every command is refused or fails, `status` is `"error"` with the first failure's sanitized `message`, and the command exits by that result: `3` for a policy refusal, `2` for any other refusal, `5` for a failure. A run that wrote anything stays `"backfilled"` and exits `0`, as `trellis ingest dbt-manifest` does; text output then names the failure count and the first failure's message, and JSON carries that message, sanitized, as `message`.
@@ -3997,7 +3997,7 @@ trellis retrieve entity <entity_id> [--format text|json]
 {
   "node_id": "01JRK5N7QF",
   "node_type": "SoftwareApplication",
-  "properties": {"name": "auth-service", "domain": "platform"}
+  "properties": {"name": "auth-service", "domain": "accounts-portal"}
 }
 ```
 
@@ -4123,7 +4123,7 @@ trellis retrieve precedents [--domain DOMAIN] [--limit N] [--format text|json]
     {
       "event_id": "01JRKBC1QF",
       "entity_id": "01JRKBC2QF",
-      "payload": {"title": "Database pool configuration pattern", "domain": "backend"}
+      "payload": {"title": "Database pool configuration pattern", "domain": "orders-api"}
     }
   ]
 }
@@ -4262,8 +4262,10 @@ Each item the graph axis serves from a seed carries `metadata["graph_seed_namesp
 **Example:**
 
 ```bash
-trellis retrieve pack --intent "deploy checklist for staging" --domain platform --max-items 10 --format json
+trellis retrieve pack --intent "deploy checklist for staging" --domain storefront-web --max-items 10 --format json
 ```
+
+`--domain` names a project or system, and an item tagged with another domain is dropped from the pack (one with no domain is kept); leave it off to search across projects.
 
 **JSON output** (same shape as `POST /api/v1/packs`, plus `intent_family` and `budget`):
 
@@ -4272,7 +4274,7 @@ trellis retrieve pack --intent "deploy checklist for staging" --domain platform 
   "status": "ok",
   "pack_id": "01M1JRS7FABTXV96WKFT76GR0R",
   "intent": "deploy checklist for staging",
-  "domain": "platform",
+  "domain": "storefront-web",
   "agent_id": null,
   "intent_family": "general_context",
   "count": 5,
@@ -8143,10 +8145,10 @@ trellis admin api-keys list --format json
 trellis admin api-keys revoke <KEY_ID> --format json
 
 # Mint with a default domain for the traces the key writes (see "Per-key default domain")
-trellis admin api-keys create --name ingest-bot --scopes ingest --default-domain platform
+trellis admin api-keys create --name ingest-bot --scopes ingest --default-domain storefront-web
 
 # Set or remove a live key's default domain
-trellis admin api-keys set-defaults <KEY_ID> --domain platform --format json
+trellis admin api-keys set-defaults <KEY_ID> --domain storefront-web --format json
 trellis admin api-keys set-defaults <KEY_ID> --clear
 ```
 
@@ -8912,8 +8914,10 @@ from trellis_sdk.skills import (
     get_recent_activity,
 )
 
-context = get_context_for_task(client, "implement retry logic", domain="backend")
+context = get_context_for_task(client, "implement retry logic", domain="orders-api")
 ```
+
+`domain=` drops items tagged with another domain; omit it to search across projects.
 
 All skill functions return `str` (markdown), not data objects.
 
@@ -8941,7 +8945,7 @@ injector = ContextInjector(client)
 recorder = TraceRecorder(client, workflow_id="run-42", agent_id="planner")
 feedback = ResultFeedback(client)
 
-brief = injector.for_intent("add rate limiting", domain="backend")   # -> markdown
+brief = injector.for_intent("add rate limiting", domain="orders-api") # -> markdown
 trace_id = recorder.record("plan", "success", 1200, summary="done")   # -> trace_id | None
 result = feedback.record_success(                                     # -> HookResult
     target_entity_id="entity:orders-api",

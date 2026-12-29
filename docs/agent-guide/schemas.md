@@ -38,7 +38,7 @@ Related: TraceStep, Outcome, Feedback, TraceContext, EvidenceRef, ArtifactRef
     {"step_type": "tool_call", "name": "edit_file", "args": {"file": "auth.py"}, "result": {"status": "applied"}, "duration_ms": 150}
   ],
   "outcome": {"status": "success", "summary": "Import fixed"},
-  "context": {"agent_id": "code-orchestrator", "domain": "backend"}
+  "context": {"agent_id": "code-orchestrator", "domain": "orders-api"}
 }
 ```
 
@@ -135,7 +135,7 @@ Context in which a trace was executed.
 ```json
 {
   "agent_id": "code-orchestrator",
-  "domain": "backend",
+  "domain": "orders-api",
   "team": "platform",
   "started_at": "2026-03-10T14:00:00Z",
   "ended_at": "2026-03-10T14:05:00Z"
@@ -767,7 +767,7 @@ Related: PackItem, PackBudget, RetrievalReport
 ```json
 {
   "intent": "Deploy checklist for staging",
-  "domain": "platform",
+  "domain": "storefront-web",
   "agent_id": "deploy-agent",
   "skill_id": "release-playbook",
   "target_entity_ids": ["ent_service_api"],

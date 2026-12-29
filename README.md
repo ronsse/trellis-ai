@@ -83,7 +83,7 @@ You'll land on the dashboard. Try:
 ```bash
 trellis retrieve search 'user-api'           # keyword + semantic search
 trellis retrieve entity user-api             # entity with neighborhood
-trellis retrieve traces --domain backend     # recent agent work in a domain
+trellis retrieve traces --domain orders-api  # recent agent work in one project
 trellis retrieve pack --intent "deploy staging for user-api"   # the pack an agent would be served
 ```
 
@@ -312,7 +312,7 @@ See [#198](https://github.com/ronsse/trellis-ai/issues/198) for context.
 
 ```bash
 trellis ingest trace trace.json
-trellis retrieve pack --intent "..." --domain backend --max-tokens 2000
+trellis retrieve pack --intent "..." --domain orders-api --max-tokens 2000
 trellis curate promote TRACE_ID --title "..." --description "..."
 trellis analyze context-effectiveness
 trellis classify backfill --dry-run  # re-tag stored documents (preview first)
@@ -386,7 +386,7 @@ Skill helpers return pre-summarized markdown strings for direct LLM injection:
 ```python
 from trellis_sdk.skills import get_context_for_task
 
-context = get_context_for_task(client, "implement retry logic", domain="backend")
+context = get_context_for_task(client, "implement retry logic", domain="orders-api")
 ```
 
 The returned markdown carries the `pack_id` whenever the pack has items; pass it to `client.record_feedback` together with the item ids the model cites.
