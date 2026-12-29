@@ -104,6 +104,37 @@ class TestContextEffectiveness:
         )
         assert result.exit_code == 0
 
+    @pytest.mark.parametrize("degraded", [0, 3])
+    def test_failed_item_reads_are_printed_only_when_some_failed(
+        self, monkeypatch: pytest.MonkeyPatch, degraded: int
+    ) -> None:
+        """#1448: the text report states the degraded count when non-zero."""
+        from trellis.classify.demotion_gate import NoiseDemotionScreen
+        from trellis.retrieve.effectiveness import EffectivenessReport
+
+        report = EffectivenessReport(
+            total_packs=1,
+            total_feedback=1,
+            success_rate=0.0,
+            item_scores=[],
+            noise_candidates=[],
+            demotion_screen=NoiseDemotionScreen(),
+            citation_scope_reads_degraded=degraded,
+        )
+        monkeypatch.setattr(analyze, "analyze_effectiveness", lambda *_a, **_k: report)
+        result = runner.invoke(app, ["analyze", "context-effectiveness"])
+        assert result.exit_code == 0
+        lines = [
+            line
+            for line in plain(result.stdout).splitlines()
+            if "Item project reads failed:" in line
+        ]
+        if degraded:
+            assert len(lines) == 1
+            assert lines[0].split("failed:")[1].split()[0] == str(degraded)
+        else:
+            assert lines == []
+
 
 class TestApplyNoiseTags:
     def test_no_noise_candidates(self) -> None:

@@ -473,6 +473,12 @@ def context_effectiveness(
                 f" (attributed packs: {screen.attributed_packs})"
             )
             _print_citation_scope_comparison(screen)
+            if report.citation_scope_reads_degraded:
+                console.print(
+                    "  [yellow]Item project reads failed:"
+                    f" {report.citation_scope_reads_degraded}[/yellow]"
+                    " (each read as an unknown side, counted under both scopes)"
+                )
 
         if report.item_scores:
             console.print()

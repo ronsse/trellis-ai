@@ -4763,7 +4763,13 @@ Rows written before #1448 are not covered by that: run the
 [record audit](#reserved-capture-ids) before switching `own_project` on.
 Each `demotion_screen.decisions[]` row carries
 `unhelpful_counted` (what the active scope counted), `unhelpful_foreign_project`
-and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An unrecognised
+and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An item cited
+unhelpful whose every unhelpful citation the scope discounted is refused as
+`all_unhelpful_citations_discounted`, not `no_unhelpful_citation` (which means
+nobody cited it unhelpful); `all` never produces it. The report's
+`citation_scope_reads_degraded` counts items whose own document row could not be
+read (once per item); each reads as an unknown side, so it counts under both
+scopes, and the text output prints the count when it is not zero. An unrecognised
 env or stored value resolves to `all` with a warning naming the variable or
 setting, never the value; `trellis admin settings set` refuses one.
 
