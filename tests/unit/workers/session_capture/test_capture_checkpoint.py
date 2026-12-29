@@ -2001,7 +2001,9 @@ def _claim_arm(
     }
 
 
-@pytest.mark.parametrize("order", _CLAIM_ORDERS, ids=["-".join(o) for o in _CLAIM_ORDERS])
+@pytest.mark.parametrize(
+    "order", _CLAIM_ORDERS, ids=["-".join(o) for o in _CLAIM_ORDERS]
+)
 def test_a_re_put_claim_on_a_target_the_sweep_superseded_is_refused_at_any_cadence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]
 ) -> None:
