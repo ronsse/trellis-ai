@@ -64,6 +64,17 @@ NEW_UNANSWERED_KEYS = frozenset(
         "feedback_with_ignored_field",
     }
 )
+#: The judged-outcomes keys (#1441). Two are shared with the reports above.
+NEW_JUDGED_KEYS = frozenset(
+    {
+        "named_ignored",
+        "graded_uncited_ignored",
+        "served_ungraded_ignored",
+        "feedback_rows_with_ignored_field",
+        "pack_targeted_ignored_only",
+        "ignored_stray_citations",
+    }
+)
 #: Value-report keys added after the goldens were captured, by later changes
 #: that are not about the ignored verdict; stripped beside it.
 LATER_VALUE_KEYS = frozenset({"graph_seed_namespaces_fallback_packs"})
@@ -441,14 +452,27 @@ _MAY_NAME_FIELD = frozenset(
     }
 )
 #: The new report fields: only the readers and the CLI that prints them.
-_NEW_FIELDS = NEW_VALUE_KEYS | NEW_YIELD_KEYS | NEW_UNANSWERED_KEYS
+#: ``judged_outcomes.py`` joined in #1441, moved here from ``ACTUATORS``: it is
+#: a report, read by the REST report route, the CLI and ``analyze trend``.
+#: ``trend.py`` stays in ``ACTUATORS``, so this scan proves it copies none of
+#: the new fields into its weekly rows. ``judged_outcomes`` reads the ids
+#: through ``pack_value._collect_ignored``, so it never names
+#: ``ignored_item_ids`` itself and that allowlist is unchanged; the reader's
+#: own name is scanned instead (``_IGNORED_READER``).
+_NEW_FIELDS = NEW_VALUE_KEYS | NEW_YIELD_KEYS | NEW_UNANSWERED_KEYS | NEW_JUDGED_KEYS
 _MAY_NAME_NEW = frozenset(
     {
         "trellis/retrieve/pack_value.py",
         "trellis/analyze/memory_yield.py",
         "trellis/analyze/unanswered_intents.py",
+        "trellis/learning/judged_outcomes.py",
         "trellis_cli/analyze.py",
     }
+)
+#: The private reader of the field, so importing it is no way around the scan.
+_IGNORED_READER = frozenset({"_collect_ignored"})
+_MAY_NAME_READER = frozenset(
+    {"trellis/retrieve/pack_value.py", "trellis/learning/judged_outcomes.py"}
 )
 #: The modules that act on feedback, named so the proof is about them and not
 #: only about an allowlist: demotion, noise tagging, promotion and precedent
@@ -466,7 +490,6 @@ ACTUATORS = (
     "trellis/learning/pack_observations.py",
     "trellis/learning/evidence_gate.py",
     "trellis/learning/precedent_evidence_gate.py",
-    "trellis/learning/judged_outcomes.py",
     "trellis/feedback/attribution.py",
     "trellis/analyze/trend.py",
 )
@@ -504,8 +527,12 @@ def test_actuators_exist_where_named() -> None:
 
 @pytest.mark.parametrize(
     ("names", "allowed"),
-    [(_IGNORED_FIELD, _MAY_NAME_FIELD), (_NEW_FIELDS, _MAY_NAME_NEW)],
-    ids=["ignored_item_ids", "new_report_fields"],
+    [
+        (_IGNORED_FIELD, _MAY_NAME_FIELD),
+        (_NEW_FIELDS, _MAY_NAME_NEW),
+        (_IGNORED_READER, _MAY_NAME_READER),
+    ],
+    ids=["ignored_item_ids", "new_report_fields", "ignored_reader"],
 )
 def test_no_actuator_reads_the_ignored_verdict(
     names: frozenset[str], allowed: frozenset[str]

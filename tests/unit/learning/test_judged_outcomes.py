@@ -120,19 +120,24 @@ def _feedback(
     at: datetime,
     helpful: Iterable[str] = (),
     unhelpful: Iterable[str] = (),
+    ignored: Iterable[str] | None = None,
 ) -> None:
+    payload: dict[str, Any] = {
+        "pack_id": pack_id,
+        "helpful_item_ids": list(helpful),
+        "unhelpful_item_ids": list(unhelpful),
+        "rating": 0.5,
+        "success": True,
+    }
+    # The writer leaves the key out when it has no ids; ``None`` models that.
+    if ignored is not None:
+        payload["ignored_item_ids"] = list(ignored)
     _append(
         log,
         EventType.FEEDBACK_RECORDED,
         at=at,
         entity_id=pack_id,
-        payload={
-            "pack_id": pack_id,
-            "helpful_item_ids": list(helpful),
-            "unhelpful_item_ids": list(unhelpful),
-            "rating": 0.5,
-            "success": True,
-        },
+        payload=payload,
     )
 
 
@@ -726,3 +731,192 @@ class TestPackEventJoin:
         # The event join keeps the timestamp the payload join threw away;
         # the judged-outcome order rule is built on it.
         assert events["p1"].occurred_at == newest
+
+
+#: Every key #1441 added, at any depth of the report.
+IGNORED_KEYS = frozenset(
+    {
+        "named_ignored",
+        "graded_uncited_ignored",
+        "served_ungraded_ignored",
+        "feedback_rows_with_ignored_field",
+        "pack_targeted_ignored_only",
+        "ignored_stray_citations",
+    }
+)
+
+
+def _strip(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip(v) for k, v in value.items() if k not in IGNORED_KEYS}
+    if isinstance(value, list):
+        return [_strip(v) for v in value]
+    return value
+
+
+def _ignored(cell: JudgedOutcomeCell) -> tuple[int, int, int]:
+    return (
+        cell.named_ignored,
+        cell.graded_uncited_ignored,
+        cell.served_ungraded_ignored,
+    )
+
+
+class TestIgnoredVerdict:
+    """``ignored_item_ids`` is counted beside the rungs and moves none (#1441)."""
+
+    def test_an_ignored_item_in_a_graded_pack_is_graded_uncited_and_named(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA", "docB"], at=_ago(hours=2))
+        _feedback(log, "p1", at=_ago(hours=1), helpful=["docB"], ignored=["docA"])
+
+        report = summarize_judged_outcomes(log)
+
+        assert _rungs(report.totals) == {"graded_uncited": 1}
+        assert _ignored(report.totals) == (1, 1, 0)
+        assert report.feedback_rows_with_ignored_field == 1
+        assert report.pack_targeted_ignored_only == 0
+
+    def test_an_ignored_only_pack_stays_unattributed_and_served_ungraded(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA"], at=_ago(hours=2))
+        _feedback(log, "p1", at=_ago(hours=1), ignored=["docA"])
+
+        report = summarize_judged_outcomes(log)
+
+        assert _rungs(report.totals) == {"served_ungraded": 1}
+        assert _ignored(report.totals) == (1, 0, 1)
+        assert report.attributed_packs == 0
+        assert report.pack_targeted_ignored_only == 1
+
+    @pytest.mark.parametrize(
+        ("helpful", "unhelpful", "rung"),
+        [(["docA"], [], "cited_helpful"), ([], ["docA"], "cited_unhelpful")],
+    )
+    def test_a_citation_beats_ignored(
+        self,
+        log: SQLiteEventLog,
+        helpful: list[str],
+        unhelpful: list[str],
+        rung: str,
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA"], at=_ago(hours=2))
+        _feedback(
+            log,
+            "p1",
+            at=_ago(hours=1),
+            helpful=helpful,
+            unhelpful=unhelpful,
+            ignored=["docA"],
+        )
+
+        report = summarize_judged_outcomes(log)
+
+        assert _rungs(report.totals) == {rung: 1}
+        assert _ignored(report.totals) == (0, 0, 0)
+
+    def test_a_citation_in_another_pack_beats_ignored(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=5))
+        _pack(log, "p1", ["docA"], at=_ago(hours=4))
+        _feedback(log, "p1", at=_ago(hours=3), ignored=["docA"])
+        _pack(log, "p2", ["docA"], at=_ago(hours=2))
+        _feedback(log, "p2", at=_ago(hours=1), helpful=["docA"])
+
+        report = summarize_judged_outcomes(log)
+
+        assert _rungs(report.totals) == {"cited_helpful": 1}
+        assert _ignored(report.totals) == (0, 0, 0)
+
+    def test_an_ignored_serving_before_the_judgment_does_not_count(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _pack(log, "p0", ["docA"], at=_ago(hours=5))
+        _feedback(log, "p0", at=_ago(hours=4), helpful=["docX"], ignored=["docA"])
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA"], at=_ago(hours=2))
+
+        report = summarize_judged_outcomes(log)
+
+        assert _rungs(report.totals) == {"served_ungraded": 1}
+        assert _ignored(report.totals) == (0, 0, 0)
+
+    def test_a_parent_subject_counts_its_chunk_named_ignored(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA#chunk-1", "docB"], at=_ago(hours=2))
+        _feedback(
+            log, "p1", at=_ago(hours=1), helpful=["docB"], ignored=["docA#chunk-1"]
+        )
+
+        report = summarize_judged_outcomes(log)
+
+        assert _ignored(report.totals) == (1, 1, 0)
+
+    def test_old_rows_read_as_zero_and_an_empty_list_carries_the_field(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA"], at=_ago(hours=2))
+        _feedback(log, "p1", at=_ago(hours=1), helpful=["docA"])
+        _pack(log, "p2", ["docA"], at=_ago(hours=2))
+        _feedback(log, "p2", at=_ago(hours=1), helpful=["docA"], ignored=[])
+
+        report = summarize_judged_outcomes(log)
+
+        assert report.feedback_rows_with_ignored_field == 1
+        assert report.totals.cited_helpful == 1
+        assert report.pack_targeted_ignored_only == 0
+
+    def test_an_unserved_ignored_id_is_a_stray_of_its_own(
+        self, log: SQLiteEventLog
+    ) -> None:
+        _judged(log, "docA", at=_ago(hours=3))
+        _pack(log, "p1", ["docA"], at=_ago(hours=2))
+        _feedback(log, "p1", at=_ago(hours=1), helpful=["docA"], ignored=["docZ"])
+
+        report = summarize_judged_outcomes(log)
+
+        assert report.ignored_stray_citations == 1
+        assert report.stray_citations == 0
+
+    def test_cells_and_rollups_carry_the_count(self, log: SQLiteEventLog) -> None:
+        _judged(log, "docA", at=_ago(hours=3), decision="reference")
+        _judged(log, "docB", at=_ago(hours=3), decision="note")
+        _pack(log, "p1", ["docA", "docB"], at=_ago(hours=2))
+        _feedback(log, "p1", at=_ago(hours=1), helpful=["docB"], ignored=["docA"])
+
+        report = summarize_judged_outcomes(log)
+
+        assert _ignored(_cell(report, "classification", "reference")) == (1, 1, 0)
+        assert _ignored(_cell(report, "classification", "note")) == (0, 0, 0)
+        [op_rollup] = report.by_op_type
+        assert _ignored(op_rollup) == (1, 1, 0)
+
+    def test_every_existing_field_is_unchanged_by_ignored_ids(
+        self, tmp_path: Path
+    ) -> None:
+        """The same log with and without ignored ids differs only in new keys."""
+        reports = []
+        for arm in ("bare", "ignored"):
+            arm_log = SQLiteEventLog(tmp_path / f"{arm}.db")
+            ignored = None if arm == "bare" else ["docA", "docC", "docZ"]
+            _judged(arm_log, "docA", at=_ago(hours=5))
+            _judged(arm_log, "docC", at=_ago(hours=5))
+            _pack(arm_log, "p1", ["docA", "docB"], at=_ago(hours=4))
+            _feedback(
+                arm_log, "p1", at=_ago(hours=3), helpful=["docB"], ignored=ignored
+            )
+            _pack(arm_log, "p2", ["docC"], at=_ago(hours=2))
+            _feedback(arm_log, "p2", at=_ago(hours=1), ignored=ignored)
+            reports.append(summarize_judged_outcomes(arm_log).model_dump(mode="json"))
+        bare, with_ignored = reports
+        assert with_ignored["totals"]["named_ignored"] == 2
+        assert _strip(with_ignored) == _strip(bare)
