@@ -104,6 +104,37 @@ class TestContextEffectiveness:
         )
         assert result.exit_code == 0
 
+    @pytest.mark.parametrize("degraded", [0, 3])
+    def test_failed_item_reads_are_printed_only_when_some_failed(
+        self, monkeypatch: pytest.MonkeyPatch, degraded: int
+    ) -> None:
+        """#1448: the text report states the degraded count when non-zero."""
+        from trellis.classify.demotion_gate import NoiseDemotionScreen
+        from trellis.retrieve.effectiveness import EffectivenessReport
+
+        report = EffectivenessReport(
+            total_packs=1,
+            total_feedback=1,
+            success_rate=0.0,
+            item_scores=[],
+            noise_candidates=[],
+            demotion_screen=NoiseDemotionScreen(),
+            citation_scope_reads_degraded=degraded,
+        )
+        monkeypatch.setattr(analyze, "analyze_effectiveness", lambda *_a, **_k: report)
+        result = runner.invoke(app, ["analyze", "context-effectiveness"])
+        assert result.exit_code == 0
+        lines = [
+            line
+            for line in plain(result.stdout).splitlines()
+            if "Item project reads failed:" in line
+        ]
+        if degraded:
+            assert len(lines) == 1
+            assert lines[0].split("failed:")[1].split()[0] == str(degraded)
+        else:
+            assert lines == []
+
 
 class TestApplyNoiseTags:
     def test_no_noise_candidates(self) -> None:
@@ -297,6 +328,7 @@ class TestReplay:
         *,
         items: int = 12,
         pointers: int = 0,
+        session_dedup: bool = False,
     ) -> None:
         """Packs with a fat, uncited tail and a full budget_trace.
 
@@ -317,6 +349,22 @@ class TestReplay:
                     "intent_family": "general_context",
                     "budget_max_tokens": 2000,
                     "injected_item_ids": ids,
+                    **(
+                        {
+                            "rejected_items": [
+                                {
+                                    "item_id": f"{pack_id}_seen",
+                                    "item_type": "vector",
+                                    "relevance_score": 0.1,
+                                    "reason": "session_dedup",
+                                    "strategy_source": "semantic",
+                                    "estimated_tokens": 120,
+                                }
+                            ]
+                        }
+                        if session_dedup
+                        else {}
+                    ),
                     **(
                         {
                             "disclosure": {
@@ -396,6 +444,25 @@ class TestReplay:
         # The head was cited, so nothing useful lost its body.
         assert data["helpful_bodies_withheld"] == 0
         assert data["helpful_items_dropped"] == 0
+
+    @pytest.mark.parametrize("session_dedup", [False, True])
+    def test_session_dedup_note_rides_json_and_text(
+        self, temp_stores: StoreRegistry, session_dedup: bool
+    ) -> None:
+        """A pointer-moving policy over deduped packs says it is an estimate."""
+        self._seed(temp_stores, 6, session_dedup=session_dedup)
+        args = ["analyze", "replay", "--body-items", "4"]
+        data = json.loads(
+            runner.invoke(app, [*args, "--format", "json"]).stdout.strip()
+        )
+        assert bool(data["session_dedup_note"]) is session_dedup
+        text = runner.invoke(app, args)
+        assert text.exit_code == 0
+        # Joined on whitespace: Rich may wrap the note at any word.
+        flat = " ".join(plain(text.stdout).split())
+        assert flat.count("withheld items by session dedup") == (
+            1 if session_dedup else 0
+        )
 
     def test_text_output_prints_the_cost_beside_the_saving(
         self, temp_stores: StoreRegistry
@@ -530,6 +597,36 @@ class TestReplay:
         rendered = plain(text.stdout)
         assert "Authority-Rank Replay" in rendered
         assert "curated_node 1" in rendered
+
+    @pytest.mark.parametrize("arm", ["--authority-rank", "--feedback-prior"])
+    def test_reranking_arm_text_prints_the_session_dedup_note(
+        self, temp_stores: StoreRegistry, tmp_path: Path, arm: str
+    ) -> None:
+        from tests.unit.retrieve.replay_seeds import (
+            copy_with_dedup_rows,
+            seed_authority_rank,
+            seed_feedback_prior,
+        )
+        from trellis.stores.sqlite.event_log import SQLiteEventLog
+
+        seed = seed_authority_rank if arm == "--authority-rank" else seed_feedback_prior
+        source = SQLiteEventLog(tmp_path / "seed.db")
+        try:
+            seed(source)
+            copy_with_dedup_rows(source, temp_stores.operational.event_log)
+        finally:
+            source.close()
+        data = json.loads(
+            runner.invoke(
+                app, ["analyze", "replay", arm, "--format", "json"]
+            ).stdout.strip()
+        )
+        assert data["session_dedup_note"]
+        text = runner.invoke(app, ["analyze", "replay", arm])
+        assert text.exit_code == 0
+        # Joined on whitespace: Rich may wrap the note at any word.
+        flat = " ".join(plain(text.stdout).split())
+        assert flat.count("withheld items by session dedup") == 1
 
     @pytest.mark.parametrize("fmt", ["text", "json"])
     def test_authority_rank_refuses_another_arm_with_exit_two(self, fmt: str) -> None:
@@ -1260,6 +1357,84 @@ class TestJudgedOutcomes:
         assert "Phase 1 gate: fails_every_reading" in rendered
         assert "classification / reference: judged 1" in rendered
         assert "cited helpful 1" in rendered
+
+    def test_text_and_json_count_the_ignored_verdict(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        """#1441: a cell names its ignored rows only when it has some."""
+        self._seed_cited_row(temp_stores)
+        plain_text = plain(runner.invoke(app, ["analyze", "judged-outcomes"]).stdout)
+        assert "named ignored" not in plain_text
+        temp_stores.operational.event_log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="mcp",
+            entity_id="jpack",
+            payload={
+                "pack_id": "jpack",
+                "helpful_item_ids": [],
+                "unhelpful_item_ids": [],
+                "ignored_item_ids": ["doc1#chunk-0"],
+                "rating": 0.5,
+                "success": True,
+            },
+        )
+        # The helpful citation still wins, so seed a second, uncited subject.
+        event_log = temp_stores.operational.event_log
+        event_log.emit(
+            EventType.MEMORY_OP_JUDGED,
+            source="test",
+            entity_id="doc2",
+            payload={
+                "op_type": "classification",
+                "model_id": "test-model",
+                "input_digest": {"hash": "0123abcd", "length": 42, "source_refs": []},
+                "decision": "reference",
+                "confidence": 0.9,
+                "subject_ref": {"ref_type": "doc", "ref_id": "doc2"},
+            },
+        )
+        event_log.emit(
+            EventType.PACK_ASSEMBLED,
+            source="test",
+            entity_id="jpack2",
+            entity_type="pack",
+            payload={
+                "injected_items": [
+                    {
+                        "item_id": "doc2",
+                        "item_type": "document",
+                        "estimated_tokens": 100,
+                        "rank": 0,
+                    }
+                ]
+            },
+        )
+        event_log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="mcp",
+            entity_id="jpack2",
+            payload={
+                "pack_id": "jpack2",
+                "helpful_item_ids": [],
+                "unhelpful_item_ids": [],
+                "ignored_item_ids": ["doc2"],
+                "rating": 0.5,
+                "success": True,
+            },
+        )
+        data = json.loads(
+            runner.invoke(
+                app, ["analyze", "judged-outcomes", "--format", "json"]
+            ).stdout.strip()
+        )
+        assert data["totals"]["cited_helpful"] == 1
+        assert data["totals"]["named_ignored"] == 1
+        assert data["totals"]["served_ungraded_ignored"] == 1
+        assert data["feedback_rows_with_ignored_field"] == 2
+        assert data["pack_targeted_ignored_only"] == 2
+        rendered = plain(runner.invoke(app, ["analyze", "judged-outcomes"]).stdout)
+        assert "classification / reference: judged 2" in rendered
+        assert "named ignored 1" in rendered
 
     def test_text_on_an_empty_log_says_so(self) -> None:
         result = runner.invoke(app, ["analyze", "judged-outcomes"])

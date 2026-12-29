@@ -228,7 +228,7 @@ path is fully available on `main` today.
        "steps": [{"step_type": "note", "name": "deploy",
                   "result": {"ok": true}}],
        "outcome": {"status": "success", "summary": "Canary promoted, no errors."},
-       "context": {"domain": "infra"}
+       "context": {"domain": "orders-api"}
      }'
    ```
 
@@ -243,8 +243,12 @@ path is fully available on `main` today.
    ```bash
    curl -s -X POST http://127.0.0.1:8420/api/v1/packs \
      -H 'Content-Type: application/json' \
-     -d '{"intent": "diagnose deploy failure", "domain": "infra", "max_items": 20}'
+     -d '{"intent": "diagnose deploy failure", "domain": "orders-api", "max_items": 20}'
    ```
+
+   `domain` names a project or system. It scopes the pack: an item tagged with
+   another domain is dropped (one with no domain is kept), so leave it out to
+   search across projects.
 
 ### How you know it worked
 
@@ -252,7 +256,7 @@ The `POST /api/v1/traces` call returns JSON with the new trace's id and an
 `ok`/success status. Confirm it persisted by reading it back:
 
 ```bash
-curl -s 'http://127.0.0.1:8420/api/v1/search?q=orders-api&domain=infra'
+curl -s 'http://127.0.0.1:8420/api/v1/search?q=orders-api&domain=orders-api'
 ```
 
 A non-empty result set that includes your trace means the write committed and

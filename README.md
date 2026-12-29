@@ -83,7 +83,7 @@ You'll land on the dashboard. Try:
 ```bash
 trellis retrieve search 'user-api'           # keyword + semantic search
 trellis retrieve entity user-api             # entity with neighborhood
-trellis retrieve traces --domain backend     # recent agent work in a domain
+trellis retrieve traces --domain orders-api  # recent agent work in one project
 trellis retrieve pack --intent "deploy staging for user-api"   # the pack an agent would be served
 ```
 
@@ -312,7 +312,7 @@ See [#198](https://github.com/ronsse/trellis-ai/issues/198) for context.
 
 ```bash
 trellis ingest trace trace.json
-trellis retrieve pack --intent "..." --domain backend --max-tokens 2000
+trellis retrieve pack --intent "..." --domain orders-api --max-tokens 2000
 trellis curate promote TRACE_ID --title "..." --description "..."
 trellis analyze context-effectiveness
 trellis classify backfill --dry-run  # re-tag stored documents (preview first)
@@ -355,11 +355,15 @@ trellis admin migrate-graph \
 | `query_observations` | Query recorded observations |
 | `get_lessons` | Precedents as markdown |
 | `get_graph` | Entity + neighborhood as markdown |
+| `find_entity` | Look up graph entities by name, id or type; the ids `get_graph` walks from |
 | `get_items` | Full bodies for known item ids (max 50), token-budgeted — the fetch step after an index pack |
 | `get_file_context` | Stored context for file paths: documents whose `source_path` names the file, plus doc-linked entities. Returns results only when documents carry code paths; session capture writes none, so a store fed by capture alone answers empty (#549) |
 | `record_feedback` | Grade a pack (`rating` 0.0–1.0) or a trace, with per-item attribution; writes the JSONL audit row **and** the authoritative event |
+| `propose_correction` | Propose corrected text for a served item; recorded for a reviewer, changes nothing served until applied |
 | `search` | Combined doc (keyword + semantic) + graph search as markdown |
 | `execute_mutation` | Governed mutation escape hatch (validate → policy → execute → audit) |
+| `list_api_keys` | Admin scope: list API keys, never a secret or its hash |
+| `revoke_api_key` | Admin scope: revoke an API key through the governed pipeline |
 
 Retrieval tools accept `max_tokens` (default 2000; `get_items` defaults to 4000, and the three sectioned tools to `retrieval.budgets` in `config.yaml`, or 4000 if it is unset). With `TRELLIS_ENABLE_EMBED_ON_INGEST=1` and an embedder configured, documents saved via `save_memory`, `save_knowledge`, `POST /documents`, `POST /evidence`, `trellis ingest corpus` / `conversations` or `trellis ingest dbt-manifest` become semantically retrievable immediately; backfill existing documents with `trellis admin reindex-vectors`.
 
@@ -382,7 +386,7 @@ Skill helpers return pre-summarized markdown strings for direct LLM injection:
 ```python
 from trellis_sdk.skills import get_context_for_task
 
-context = get_context_for_task(client, "implement retry logic", domain="backend")
+context = get_context_for_task(client, "implement retry logic", domain="orders-api")
 ```
 
 The returned markdown carries the `pack_id` whenever the pack has items; pass it to `client.record_feedback` together with the item ids the model cites.

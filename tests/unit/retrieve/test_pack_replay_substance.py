@@ -496,6 +496,11 @@ def test_default_policy_replays_byte_identically_to_before_the_substance_arms(
         "describe": ReplayPolicy().describe(),
     }
 
+    # ``session_dedup_note`` postdates the golden: a new key, empty on this
+    # seed (no session-dedup rows), and the one difference allowed.
+    for name in ("default", "max2", "norefill"):
+        assert got[name].pop("session_dedup_note") == "", name
+
     for name, expected in golden.items():
         assert json.dumps(got[name], sort_keys=True) == json.dumps(
             expected, sort_keys=True
