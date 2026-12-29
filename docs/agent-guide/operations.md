@@ -8757,7 +8757,10 @@ number is.
 
 - An explicit `rating` is always recorded as sent (a `rating` of 1.0 on an unhelpful-only call is the
   caller's claim). An explicit `success` alone is recorded as sent, with `rating` 1.0 / 0.0 as before.
-  Neither is marked.
+  Neither is marked. An explicit `success` sent beside a `rating` is also recorded as sent, even when
+  the two contradict (`rating` 0.2 with `success` true is a success): demotion, promotion and advisories
+  read `success`, so the rating does not overrule it (#1436). `trellis curate feedback` and
+  `POST /feedback` take no `success` and always derive it from the rating.
 - `followed_advisory_ids` and `ignored_item_ids` do not count in the share. An advisory is guidance the
   agent acted on, not a verdict on a served item (it is never a member of the pack's `injected_item_ids`),
   and ignored scores nothing yet.
