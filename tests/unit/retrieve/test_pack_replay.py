@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.retrieve.replay_seeds import copy_with_dedup_rows, dedup_row
 from trellis.feedback.attribution import lookup_pack_bodied_item_ids
 from trellis.ingest_corpus.models import chunk_doc_id
 from trellis.retrieve.class_prior import OFF, ClassPriorConfig
@@ -3039,17 +3040,6 @@ def test_a_corrupt_effective_budget_does_not_fall_back_to_the_nominal_one() -> N
 # --------------------------------------------------------------------------
 
 
-def _dedup_row(item_id: str, reason: str = "session_dedup") -> dict[str, Any]:
-    return {
-        "item_id": item_id,
-        "item_type": "document",
-        "relevance_score": 0.1,
-        "reason": reason,
-        "strategy_source": "keyword",
-        "estimated_tokens": 50,
-    }
-
-
 def _graduation_window(*, dedup_reason: str | None) -> _FakeEventLog:
     """Packs a ``body_items=4`` policy moves into pointers, optionally deduped."""
     log = _FakeEventLog()
@@ -3057,7 +3047,7 @@ def _graduation_window(*, dedup_reason: str | None) -> _FakeEventLog:
         pack_id = f"pack-{n}"
         event = _pack_event(pack_id, [(f"p{n}-i{k}", 120) for k in range(12)])
         if dedup_reason is not None and n == 0:
-            event.payload["rejected_items"] = [_dedup_row("seen-earlier", dedup_reason)]
+            event.payload["rejected_items"] = [dedup_row("seen-earlier", dedup_reason)]
         log.append(event)
         log.append(_feedback_event(pack_id, [f"p{n}-i0"]))
     return log
@@ -3070,9 +3060,9 @@ def test_pointer_moves_over_session_deduped_packs_carry_the_note(reason: str) ->
     )
     assert report.counterfactual.pointer_items_served > 0
     assert report.session_dedup_note
-    # Its two counts: servings moved into pointers, then packs deduped.
+    # Its counts: bodies made pointers, pointers made bodies, packs deduped.
     numbers = [int(w) for w in report.session_dedup_note.split() if w.isdigit()]
-    assert numbers[:2] == [8 * MIN_ATTRIBUTED_PACKS, 1]
+    assert numbers[:3] == [8 * MIN_ATTRIBUTED_PACKS, 0, 1]
 
 
 def test_the_note_is_a_new_key_only() -> None:
@@ -3107,24 +3097,6 @@ def test_no_note_without_session_dedup_or_without_a_pointer_move() -> None:
     )
 
 
-def _copy_with_dedup_rows(source: SQLiteEventLog, target: SQLiteEventLog) -> None:
-    """Re-emit ``source`` in order, adding a session-dedup row to every pack."""
-    for event in source.get_events(limit=1000, order="asc"):
-        payload = copy.deepcopy(event.payload or {})
-        if event.event_type == EventType.PACK_ASSEMBLED:
-            payload["rejected_items"] = [
-                *payload.get("rejected_items", []),
-                _dedup_row("seen-earlier"),
-            ]
-        target.emit(
-            event.event_type,
-            source=event.source,
-            entity_id=event.entity_id,
-            entity_type=event.entity_type,
-            payload=payload,
-        )
-
-
 @pytest.mark.parametrize("arm", ["authority_rank", "feedback_prior"])
 def test_reranking_arms_carry_the_note_over_session_deduped_packs(
     tmp_path: Path, arm: str
@@ -3144,7 +3116,7 @@ def test_reranking_arms_carry_the_note_over_session_deduped_packs(
     deduped_log = SQLiteEventLog(tmp_path / "deduped.db")
     try:
         seed(plain_log)
-        _copy_with_dedup_rows(plain_log, deduped_log)
+        copy_with_dedup_rows(plain_log, deduped_log)
         plain = replay(plain_log).model_dump()
         deduped = replay(deduped_log).model_dump()
     finally:
@@ -3154,6 +3126,166 @@ def test_reranking_arms_carry_the_note_over_session_deduped_packs(
     assert plain.pop("session_dedup_note") == ""
     note = deduped.pop("session_dedup_note")
     numbers = [int(w) for w in note.split() if w.isdigit()]
-    # One serving moves body -> pointer in each arm's seed.
-    assert numbers[:1] == [1]
+    # Each arm's seed moves one serving body -> pointer and one pointer ->
+    # body; every replayed pack carries a dedup row.
+    assert numbers[:3] == [1, 1, deduped["replayed_packs"]]
     assert deduped == plain
+
+
+class _FixedDocs(SearchStrategy):
+    """Four long documents, the same on every call."""
+
+    @property
+    def name(self) -> str:
+        return "keyword"
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        filters: dict[str, Any] | None = None,
+        **_: Any,
+    ) -> list[PackItem]:
+        body = "loader runbook step for the synthetic fixture " * 10
+        return [
+            PackItem(
+                item_id=f"doc:{i:03d}",
+                item_type="document",
+                excerpt=f"{body}{i}",
+                relevance_score=1.0 - i * 0.01,
+                metadata={"title": f"Doc {i}"},
+            )
+            for i in range(4)
+        ][:limit]
+
+
+def _session_packs(log: SQLiteEventLog, *, body_items: int, session: str) -> int:
+    """Two packs in one session; returns how many items they served in all."""
+    builder = PackBuilder(
+        strategies=[_FixedDocs()],
+        disclosure=DisclosureConfig(body_items=body_items),
+        event_log=log,
+    )
+    served = 0
+    for _ in range(2):
+        pack = builder.build(
+            "loader",
+            budget=PackBudget(max_items=10, max_tokens=5000),
+            clearance="restricted",
+            session_id=session,
+        )
+        served += len(pack.items)
+        log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="mcp",
+            entity_id=pack.pack_id,
+            payload={
+                "pack_id": pack.pack_id,
+                "helpful_item_ids": [i.item_id for i in pack.items],
+                "rating": 1.0,
+                "success": True,
+            },
+        )
+    return served
+
+
+def test_pointers_turned_into_bodies_over_session_deduped_packs_carry_the_note(
+    tmp_path: Path,
+) -> None:
+    """The over-count direction: the real builder serves fewer than replay counts.
+
+    As served under ``body_items=1``, the second pack re-serves what the first
+    showed only as pointers. Under ``body_items=10`` the first pack serves
+    every item with a body, so the real builder's second pack withholds them
+    all; replay re-prices each pack alone and counts them served.
+    """
+    log = SQLiteEventLog(tmp_path / "served.db")
+    real_log = SQLiteEventLog(tmp_path / "real.db")
+    try:
+        _session_packs(log, body_items=1, session="sess-a")
+        report = replay_pack_value(
+            log, policy=ReplayPolicy(body_items=10, refill=False)
+        )
+        real_served = _session_packs(real_log, body_items=10, session="sess-b")
+    finally:
+        log.close()
+        real_log.close()
+    assert report.counterfactual.items == 7
+    assert real_served == 4
+    numbers = [int(w) for w in report.session_dedup_note.split() if w.isdigit()]
+    # Bodies made pointers, pointers made bodies, packs deduped.
+    assert numbers[:3] == [0, 5, 1]
+
+
+def test_no_note_when_the_policy_keeps_as_served_pointers_as_pointers(
+    tmp_path: Path,
+) -> None:
+    """Pointers in both arms change no served form, so the note stays empty."""
+    log = SQLiteEventLog(tmp_path / "served.db")
+    try:
+        _session_packs(log, body_items=1, session="sess-a")
+        report = replay_pack_value(log, policy=ReplayPolicy(body_items=1, refill=False))
+    finally:
+        log.close()
+    assert report.counterfactual.pointer_items_served > 0
+    assert report.counterfactual.pointer_items_served == (
+        report.baseline.pointer_items_served
+    )
+    assert report.session_dedup_note == ""
+
+
+@pytest.mark.parametrize("arm", ["authority_rank", "feedback_prior"])
+def test_reranking_arms_ignore_dedup_on_packs_they_did_not_replay(
+    tmp_path: Path, arm: str
+) -> None:
+    """A deduped pack the arm refused contributes nothing it re-priced."""
+    from tests.unit.retrieve.replay_seeds import (
+        seed_authority_rank,
+        seed_feedback_prior,
+    )
+    from trellis.retrieve.pack_replay import (
+        replay_authority_rank,
+        replay_feedback_prior,
+    )
+
+    seed = seed_authority_rank if arm == "authority_rank" else seed_feedback_prior
+    replay = replay_authority_rank if arm == "authority_rank" else replay_feedback_prior
+    log = SQLiteEventLog(tmp_path / "log.db")
+    try:
+        seed(log)
+        plain = replay(log).model_dump()
+        source = log.get_events(event_type=EventType.PACK_ASSEMBLED, limit=10)[0]
+        payload = copy.deepcopy(source.payload or {})
+        # No budget_trace: the arm refuses the pack as unmodelled.
+        payload.pop("budget_trace", None)
+        payload["pack_id"] = "pack-unreplayed"
+        payload["rejected_items"] = [
+            *payload.get("rejected_items", []),
+            dedup_row("seen-earlier"),
+        ]
+        log.emit(
+            EventType.PACK_ASSEMBLED,
+            source="pack_builder",
+            entity_id="pack-unreplayed",
+            entity_type="pack",
+            payload=payload,
+        )
+        log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="mcp",
+            entity_id="pack-unreplayed",
+            payload={
+                "pack_id": "pack-unreplayed",
+                "helpful_item_ids": ["s2"],
+                "rating": 1.0,
+                "success": True,
+            },
+        )
+        report = replay(log)
+    finally:
+        log.close()
+    assert plain["session_dedup_note"] == ""
+    assert report.replayed_packs == plain["replayed_packs"] > 0
+    assert report.unmodelled_packs == plain["unmodelled_packs"] + 1
+    assert report.session_dedup_note == ""

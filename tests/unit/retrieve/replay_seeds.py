@@ -8,6 +8,7 @@ branch-only symbol cannot be captured from the code it is meant to pin.
 
 from __future__ import annotations
 
+import copy
 import random
 from typing import Any
 
@@ -366,3 +367,33 @@ def seed_feedback_prior(log: Any) -> tuple[str, str]:
         )
         ids.append(pack.pack_id)
     return ids[0], ids[1]
+
+
+def dedup_row(item_id: str, reason: str = "session_dedup") -> dict[str, Any]:
+    """A ``rejected_items[]`` row recording that session dedup withheld ``item_id``."""
+    return {
+        "item_id": item_id,
+        "item_type": "document",
+        "relevance_score": 0.1,
+        "reason": reason,
+        "strategy_source": "keyword",
+        "estimated_tokens": 50,
+    }
+
+
+def copy_with_dedup_rows(source: Any, target: Any) -> None:
+    """Re-emit ``source`` in order, adding a session-dedup row to every pack."""
+    for event in source.get_events(limit=1000, order="asc"):
+        payload = copy.deepcopy(event.payload or {})
+        if event.event_type == EventType.PACK_ASSEMBLED:
+            payload["rejected_items"] = [
+                *payload.get("rejected_items", []),
+                dedup_row("seen-earlier"),
+            ]
+        target.emit(
+            event.event_type,
+            source=event.source,
+            entity_id=event.entity_id,
+            entity_type=event.entity_type,
+            payload=payload,
+        )
