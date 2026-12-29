@@ -86,6 +86,12 @@ logger = structlog.get_logger(__name__)
 #: the graph": the executor reports FAILED when a handler's own event emit
 #: raises after its node already landed.
 #:
+#: ``entities_partially_written`` is the same seam's row for a batch where
+#: some commands succeeded and others did not (#1438). The pass also writes
+#: ``extraction.succeeded``, so ``analyze health`` reports it beside the
+#: losses, never as one; the row carries ``commands_succeeded`` and
+#: ``commands_refused``.
+#:
 #: ``max_tokens_reached`` is a reply that could not be parsed **and** whose
 #: client reported it was cut off at the request's ``max_tokens``
 #: (:func:`trellis.llm.types.stopped_at_max_tokens`). It is the
@@ -104,6 +110,7 @@ ExtractionFailureKind = Literal[
     "model_identity_missing",
     "judged_op_correlation_failed",
     "entities_not_written",
+    "entities_partially_written",
     "budget_exhausted",
     "batch_collector_error",
 ]
@@ -304,6 +311,7 @@ def emit_extraction_failure(
     error_excerpt: str,
     correlation_id: str | None = None,
     document_id: str | None = None,
+    commands: tuple[int, int] | None = None,
 ) -> None:
     """Emit an ``EXTRACTION_FAILED`` event with redaction + sampling.
 
@@ -318,6 +326,11 @@ def emit_extraction_failure(
     ``document_id`` names the stored document whose extraction failed, when
     the input carried one (#1424): an id, never content, so a reader can find
     the memory that lost its entities without the event holding its text.
+
+    ``commands`` is ``(succeeded, refused)`` for a governed batch that did not
+    fully land (#1438, #1440). Given, the payload gains ``commands_succeeded``
+    and ``commands_refused``; omitted, the payload keys are exactly the ones
+    every earlier row carries.
 
     See ``docs/design/adr-extraction-failure-telemetry.md`` §2 for the
     payload schema; this helper is the only place that constructs it.
@@ -369,6 +382,8 @@ def emit_extraction_failure(
         "cluster_count": count,
         "sampled": not emit_full,
     }
+    if commands is not None:
+        payload["commands_succeeded"], payload["commands_refused"] = commands
 
     if not emit_full:
         # Aggregate-only update — annotate the prior cluster event_id so

@@ -815,8 +815,10 @@ class TestNothingWrittenIsRecorded:
         assert report.failures_by_kind == {"model_identity_missing": 1}
         assert report.lost_extractions == 0
 
-    def test_a_partial_write_emits_nothing(self, registry, monkeypatch) -> None:
-        """One command reported success, so the pass is not a lost memory."""
+    def test_a_partial_write_emits_the_partial_row_with_both_counts(
+        self, registry, monkeypatch
+    ) -> None:
+        """#1438: some commands landed and some did not; both are counted."""
         _break_second_graph_write(registry, monkeypatch)
         extractor = _FakeExtractor(
             _result_with(
@@ -830,7 +832,95 @@ class TestNothingWrittenIsRecorded:
         assert run_memory_extraction(
             registry, extractor, "doc-part", "text", requested_by="test"
         ) == (1, 0)
-        assert _failures(registry) == []
+
+        (event,) = _failures(registry)
+        payload = event.payload
+        assert payload["failure_kind"] == "entities_partially_written"
+        assert payload["source_hint"] == "save_memory"
+        assert payload["document_id"] == "doc-part"
+        assert payload["error_class"] == "EntitiesPartiallyWritten"
+        assert payload["commands_succeeded"] == 1
+        assert payload["commands_refused"] == 1
+        assert payload["error_excerpt"] == (
+            "2 entity and 0 edge draft(s) reached the write; "
+            "1 of 2 command(s) succeeded (failed 1, success 1)"
+        )
+        assert "Quillon" not in repr(payload)
+        assert "Brisket" not in repr(payload)
+
+    def test_a_partial_write_is_reported_beside_the_losses(
+        self, registry, monkeypatch
+    ) -> None:
+        from trellis.ops.memory_extraction_health import summarize_memory_extraction
+
+        _break_second_graph_write(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-part", "text", requested_by="test"
+        )
+
+        report = summarize_memory_extraction(registry.operational.event_log, days=7)
+        assert report.failures_by_kind == {"entities_partially_written": 1}
+        assert report.partial_extractions == 1
+        assert report.lost_extractions == 0
+        assert report.lost_document_ids == []
+        assert len(_successes(registry)) == 1
+
+    def test_a_partial_write_with_a_refusal_names_its_reason(
+        self, registry, monkeypatch
+    ) -> None:
+        """A refused second command, not a failed one: the reason is printed."""
+        from types import SimpleNamespace
+
+        from trellis import mutate
+        from trellis.mutate.commands import CommandStatus
+
+        class _HalfRefusing:
+            """The first command lands; every later one is refused."""
+
+            def execute_batch(self, batch: Any) -> Any:
+                return [
+                    SimpleNamespace(
+                        operation=c.operation,
+                        status=CommandStatus.SUCCESS
+                        if i == 0
+                        else CommandStatus.REJECTED,
+                        created_id="ent-1" if i == 0 else None,
+                        metadata={} if i == 0 else {"rejection_reason": "validate"},
+                    )
+                    for i, c in enumerate(batch.commands)
+                ]
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _HalfRefusing()
+        )
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-half", "text", requested_by="test"
+        )
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_partially_written"
+        assert event.payload["error_excerpt"].endswith(
+            "1 of 2 command(s) succeeded (rejected 1, success 1); "
+            "rejection_reason validate"
+        )
 
     def test_a_batch_only_rejected_emits_the_row_with_its_reason(
         self, registry

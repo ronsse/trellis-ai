@@ -94,6 +94,8 @@ logger = structlog.get_logger(__name__)
 __all__ = [
     "MALFORMED_KIND",
     "NOT_A_LOSS_ALONE_KINDS",
+    "NOT_LOST_KINDS",
+    "PARTIAL_WRITE_KIND",
     "REASON_BUILD_FAILED",
     "REASON_NO_LLM_CLIENT",
     "STATE_AVAILABLE",
@@ -141,6 +143,15 @@ SAVE_MEMORY_SOURCE_HINT: Final = "save_memory"
 NOT_A_LOSS_ALONE_KINDS: Final = frozenset(
     {"model_identity_missing", "judged_op_correlation_failed"}
 )
+
+#: A batch where some commands succeeded and some did not (#1438). The same
+#: pass writes ``extraction.succeeded``, so the memory has entities: counted
+#: in ``partial_extractions``, beside the losses, never as one.
+PARTIAL_WRITE_KIND: Final = "entities_partially_written"
+
+#: Kinds that never count as a loss: the exemptions above plus the kinds that
+#: report an outcome which is not a lost memory.
+NOT_LOST_KINDS: Final = NOT_A_LOSS_ALONE_KINDS | {PARTIAL_WRITE_KIND}
 
 #: The bucket for a row whose ``failure_kind`` is missing, not a string, or
 #: blank. It counts as lost: a row the reader cannot classify is still a
@@ -204,8 +215,12 @@ class MemoryExtractionHealthReport(TrellisModel):
     #: ``failure_kind`` (#1424). Every kind the path wrote, lost or not.
     failures_by_kind: dict[str, int] = Field(default_factory=dict)
     #: Calls that left a memory with no extracted entity: the rows whose kind
-    #: is not in :data:`NOT_A_LOSS_ALONE_KINDS`. A count of calls, not documents.
+    #: is not in :data:`NOT_LOST_KINDS`. A count of calls, not documents.
     lost_extractions: int = 0
+    #: Passes whose batch landed some commands and not others
+    #: (:data:`PARTIAL_WRITE_KIND` rows, #1438). Not lost: each also wrote
+    #: ``extraction.succeeded``. A count of calls, not documents.
+    partial_extractions: int = 0
     #: Distinct documents among those rows that named one.
     lost_documents: int = 0
     #: Up to 20 of those document ids, newest first, so they can be found.
@@ -276,6 +291,7 @@ class LostMemoryDocuments(TrellisModel):
     failures_by_kind: dict[str, int] = Field(default_factory=dict)
     lost_by_kind: dict[str, int] = Field(default_factory=dict)
     lost_extractions: int = 0
+    partial_extractions: int = 0
     document_ids: list[str] = Field(default_factory=list)
     repaired_documents: int = 0
     failure_scan: ScanCoverage = Field(default_factory=ScanCoverage)
@@ -318,7 +334,7 @@ def _lost_since(
             else MALFORMED_KIND
         )
         by_kind[kind] = by_kind.get(kind, 0) + 1
-        if kind in NOT_A_LOSS_ALONE_KINDS:
+        if kind in NOT_LOST_KINDS:
             continue
         doc_id = payload.get("document_id")
         named = doc_id if isinstance(doc_id, str) and doc_id else None
@@ -341,6 +357,7 @@ def _lost_since(
         failures_by_kind=by_kind,
         lost_by_kind=lost_by_kind,
         lost_extractions=sum(lost_by_kind.values()),
+        partial_extractions=by_kind.get(PARTIAL_WRITE_KIND, 0),
         document_ids=list(dict.fromkeys(reversed(lost_ids))),
         repaired_documents=len(repaired),
         failure_scan=scan.coverage,
@@ -405,7 +422,7 @@ def memory_extraction_outcome(event_log: EventLog, doc_id: str) -> ExtractionOut
     row exists and no loss row is newer than or equal to it; ``none`` when
     neither was ever written, as for a memory saved with extraction off or
     before success rows existed. A row whose ``failure_kind`` is exempt
-    (:data:`NOT_A_LOSS_ALONE_KINDS`) is not a loss; an unreadable kind is.
+    (:data:`NOT_LOST_KINDS`) is not a loss; an unreadable kind is.
     """
     loss_at: datetime | None = None
     for event in event_log.get_events(
@@ -418,7 +435,7 @@ def memory_extraction_outcome(event_log: EventLog, doc_id: str) -> ExtractionOut
         limit=_PER_DOCUMENT_LIMIT,
     ):
         kind = (event.payload or {}).get("failure_kind")
-        if isinstance(kind, str) and kind in NOT_A_LOSS_ALONE_KINDS:
+        if isinstance(kind, str) and kind in NOT_LOST_KINDS:
             continue
         loss_at = _as_utc(event.occurred_at)
         break
@@ -448,6 +465,7 @@ def _summarize_failures(
     return {
         "failures_by_kind": lost.failures_by_kind,
         "lost_extractions": lost.lost_extractions,
+        "partial_extractions": lost.partial_extractions,
         "lost_documents": len(lost.document_ids),
         "lost_document_ids": lost.document_ids[:_FAILED_DOCUMENT_IDS_SHOWN],
         "lost_by_kind": lost.lost_by_kind,
