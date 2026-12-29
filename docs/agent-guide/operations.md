@@ -5496,9 +5496,8 @@ servings per `(pack_id, item_id)`. The `PACK_ASSEMBLED` table rows for
 **Session dedup.** The width arms, `--authority-rank` and `--feedback-prior`
 carry `session_dedup_note`, empty unless the policy changes the form of at least
 one serving (a body the pack served is a pointer under the policy, or a pointer
-the pack served gets a body: `--body-items`, `--excerpt-max-chars` and
-`--feedback-prior` can do either) and at least one replayed pack withheld items
-by session dedup (a `rejected_items[]` row with reason `session_dedup` or
+the pack served gets a body; a wider `--body-items` does the second) and at
+least one replayed pack withheld items by session dedup (a `rejected_items[]` row with reason `session_dedup` or
 `session_dedup_pointer_repeat`). Replay cannot rebuild a session's dedup state:
 what a later pack in a session withholds depends on the form earlier packs served
 each item in, which such a policy changes. For those sessions the counterfactual's
