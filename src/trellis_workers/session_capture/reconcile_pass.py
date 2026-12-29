@@ -241,6 +241,10 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     then applied by :func:`apply_supersessions` like any other survivor's, but
     only to a target that still reads as current (an archived, superseded or
     deleted one is left alone and counts no failure, as in the repair below).
+    A target this sweep stamped at an earlier checkpoint is judged as the
+    current row it was when the sweep began (``swept_superseded``), so the
+    candidate keeps its claim and :func:`apply_supersessions` refuses it,
+    counted on ``supersessions_refused``, as a single pass does (#1437).
     Judging it again would be a second verdict on a record that already has one:
     a NOOP would drop it with its chunks still missing, and a run with no judge
     would stamp ``add`` over a stored ``supersede`` and never mark the target.
@@ -301,11 +305,17 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
                     # A target already stamped with this very row as its
                     # successor keeps the claim too: an earlier checkpoint
                     # applied it for a twin, and re-applying the same link is
-                    # what a single pass does (#1417).
+                    # what a single pass does (#1417). So does one this sweep
+                    # stamped for another capture: it was current when the
+                    # sweep began, so a single pass would carry the claim to
+                    # apply_supersessions and refuse it there, counted and
+                    # withdrawn, rather than drop it here unrecorded (#1437).
                     target = doc_store.get(target_id)
                     target_meta = target.get("metadata") if target else None
                     if target is None or (
-                        lifecycle_state_of(target_meta) != "current"
+                        not _judged_as_of_sweep_start(
+                            target_id, target_meta, swept_superseded
+                        )
                         and declared_successor(target_meta) != candidate.doc_id
                     ):
                         candidate.supersedes_doc_id = None
