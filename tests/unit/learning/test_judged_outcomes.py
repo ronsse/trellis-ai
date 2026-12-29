@@ -879,11 +879,14 @@ class TestIgnoredVerdict:
         self, log: SQLiteEventLog
     ) -> None:
         _judged(log, "docA", at=_ago(hours=3))
-        _pack(log, "p1", ["docA"], at=_ago(hours=2))
-        _feedback(log, "p1", at=_ago(hours=1), helpful=["docA"], ignored=["docZ"])
+        _pack(log, "p1", ["docA", "docB"], at=_ago(hours=2))
+        _feedback(
+            log, "p1", at=_ago(hours=1), helpful=["docA"], ignored=["docB", "docZ"]
+        )
 
         report = summarize_judged_outcomes(log)
 
+        # docB was served, so only docZ is a stray.
         assert report.ignored_stray_citations == 1
         assert report.stray_citations == 0
 
