@@ -42,7 +42,10 @@ from trellis.core.write_config import (
 from trellis.extract.entity_resolution import build_name_alias_resolver
 from trellis.extract.save_memory import MEMORY_EXTRACT_MAX_TOKENS
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
-from trellis.ops.memory_extraction_health import PARTIAL_WRITE_KIND
+from trellis.ops.memory_extraction_health import (
+    PARTIAL_WRITE_KIND,
+    POLICY_DENIED_KIND,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -292,7 +295,9 @@ def _emit_if_nothing_written(
 ) -> None:
     """Write a failure row when a command of the batch did not succeed.
 
-    ``entities_not_written`` when no command succeeded; when some did and
+    ``policy_violation`` when every command was refused by a policy gate
+    (#1440): a decision, not a loss. Otherwise ``entities_not_written`` when
+    no command succeeded; when some did and
     others did not, ``entities_partially_written`` with the counts of each
     (#1438), which ``analyze health`` reports beside the losses because the
     pass also wrote ``extraction.succeeded``. A batch whose every command
@@ -332,6 +337,19 @@ def _emit_if_nothing_written(
                 commands=(succeeded, len(results) - succeeded),
             )
             return
+        if _all_policy_denied(results):
+            # A denial is a decision, not a loss (#1440): its own kind, kept
+            # out of ``lost_extractions`` and the repair's ``--lost`` set.
+            _emit_entities_not_written(
+                registry,
+                doc_id=doc_id,
+                drafted=drafted,
+                outcome=outcome,
+                error_class="PolicyDenied",
+                failure_kind=POLICY_DENIED_KIND,
+                commands=(0, len(results)),
+            )
+            return
         _emit_entities_not_written(
             registry,
             doc_id=doc_id,
@@ -343,6 +361,26 @@ def _emit_if_nothing_written(
         # GRACEFUL-DEGRADATION: telemetry about a lost write must not fail
         # the save it describes.
         logger.exception("entities_not_written_check_failed", doc_id=doc_id)
+
+
+def _all_policy_denied(results: list[Any]) -> bool:
+    """Whether every command was REJECTED by a policy gate, and there was one.
+
+    A batch mixing a denial with any other outcome (a store failure, a
+    validation refusal, a duplicate) is not a pure decision and stays
+    ``entities_not_written``.
+    """
+    from trellis.mutate.commands import (  # noqa: PLC0415
+        POLICY_REFUSAL_REASONS,
+        CommandStatus,
+    )
+
+    return bool(results) and all(
+        r.status is CommandStatus.REJECTED
+        and (getattr(r, "metadata", None) or {}).get("rejection_reason")
+        in POLICY_REFUSAL_REASONS
+        for r in results
+    )
 
 
 #: A ``rejection_reason`` is printed only in this shape. The executor's

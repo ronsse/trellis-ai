@@ -43,6 +43,7 @@ class ExtractionFailedPayload(TypedDict):
         "model_error",            # LLM provider error (timeout, 5xx)
         "budget_exhausted",       # LLM budget cap hit; same shape as model_error for analytics
         "entities_not_written",   # drafts reached the governed write and no command reported success, or it raised (#1424); usually, not always, nothing landed
+        "entities_partially_written",  # some commands of the governed batch succeeded and others did not (#1438); not a loss
     ]
     source_hint: str | None       # e.g., "dbt:manifest.json", "openlineage:RunEvent"
     prompt_hash: str | None       # SHA-256 of the LLM prompt template + injected vars; for LLM failures
@@ -53,6 +54,8 @@ class ExtractionFailedPayload(TypedDict):
     occurred_at: datetime
     correlation_id: str | None    # trace_id or run_id if available
     document_id: str | None       # stored document whose extraction failed, when the input named one (#1424)
+    commands_succeeded: NotRequired[int]  # only on entities_partially_written and a save-path policy_violation (#1438, #1440)
+    commands_refused: NotRequired[int]
 ```
 
 **Privacy:** the payload deliberately stores hashes, not raw content. `error_excerpt` is bounded and redacted; full stack traces stay in structlog. Operators wanting full traces consult logs; the EventLog stays compact and shareable.
@@ -128,6 +131,16 @@ Each budget is an operator knob in `write_config.py`: `TRELLIS_MEMORY_EXTRACTION
 - **Its own type.** Not a `failure_kind`, for the reason in §2.4, and not `extraction.dispatched`, which is the dispatcher's row and the fallback and validation analyzers' denominator.
 - **Counts and labels only:** `document_id`, `source_hint`, `requested_by`, `commands_succeeded`, `commands_refused`.
 - **Unsampled and fail-soft**, like the failure row it mirrors. It adds one event per successful memory extraction on every save path.
+
+### 2.7 Every memory-extraction pass is accounted once (#1438, #1439, #1440)
+
+Three outcomes of `run_memory_extraction` used to be misreported, and each now has its own row:
+
+- **The LLM call raised** (timeout, 5xx, connection error). `LLMExtractor` writes `model_error` with the prompt and input digests, the input length and the exception class, then re-raises the original exception. The exception's message never reaches the row, because a provider error can quote the request. It counts as lost.
+- **Some commands landed and some did not.** The batch seam writes `entities_partially_written` with `commands_succeeded`, `commands_refused` and the filtered `rejection_reason` codes. The pass also writes `extraction.succeeded`, so `analyze health` reports it as `partial_extractions`, beside the losses rather than among them.
+- **A policy gate refused every command.** The seam writes `policy_violation` in place of `entities_not_written`, also with both counts. A denial is the deployment's decision, so `analyze health` counts it as `policy_denied_extractions` and `reextract-memories --lost` does not select it. A batch that mixes a denial with any other failure stays `entities_not_written`.
+
+For one pass per document, `lost_extractions` plus the `extraction.succeeded` rows plus `policy_denied_extractions` equals the passes that had drafts or raised (`tests/unit/ops/test_extraction_outcome_accounting.py`). The `entities_not_written` payload keeps exactly its old keys.
 
 ## 3. Consequences
 
