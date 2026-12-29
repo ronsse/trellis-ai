@@ -4960,6 +4960,19 @@ per `op_type` × `decision`. Only servings at or after the judgment count; the
 `*_any_order` fields drop that constraint. A document subject also matches its
 own `<id>#chunk-N` servings, while a chunk subject matches only itself.
 
+**Ignored (report-only).** An id named in `ignored_item_ids` (read and not
+used, not a verdict of noise) moves no rung, rollup or gate reading. Each cell
+adds `named_ignored`: rows below cited whose subject a grader named ignored in
+a pack that served it at or after the judgment, split as
+`graded_uncited_ignored` and `served_ungraded_ignored` (a pack graded only with
+ignored ids stays unattributed, so its servings stay `served_ungraded`). A
+cited row is never counted ignored: helpful > unhelpful > ignored, the rule
+`analyze value` applies. The report also gives
+`feedback_rows_with_ignored_field` (rows carrying the key at all; the writer
+omits it when it has no ids), `pack_targeted_ignored_only` and
+`ignored_stray_citations` (ignored ids their pack never served). The text
+output names a cell's ignored rows only when it has some.
+
 The **Phase 1 gate** asks for more than 500 graded rows per 30 days, where graded
 means joined to an outcome. `gate_verdict` is decided on rows cited after their
 judgment; `gate_readings` lists every looser reading, so `fails_strict_reading`

@@ -1358,6 +1358,84 @@ class TestJudgedOutcomes:
         assert "classification / reference: judged 1" in rendered
         assert "cited helpful 1" in rendered
 
+    def test_text_and_json_count_the_ignored_verdict(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        """#1441: a cell names its ignored rows only when it has some."""
+        self._seed_cited_row(temp_stores)
+        plain_text = plain(runner.invoke(app, ["analyze", "judged-outcomes"]).stdout)
+        assert "named ignored" not in plain_text
+        temp_stores.operational.event_log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="mcp",
+            entity_id="jpack",
+            payload={
+                "pack_id": "jpack",
+                "helpful_item_ids": [],
+                "unhelpful_item_ids": [],
+                "ignored_item_ids": ["doc1#chunk-0"],
+                "rating": 0.5,
+                "success": True,
+            },
+        )
+        # The helpful citation still wins, so seed a second, uncited subject.
+        event_log = temp_stores.operational.event_log
+        event_log.emit(
+            EventType.MEMORY_OP_JUDGED,
+            source="test",
+            entity_id="doc2",
+            payload={
+                "op_type": "classification",
+                "model_id": "test-model",
+                "input_digest": {"hash": "0123abcd", "length": 42, "source_refs": []},
+                "decision": "reference",
+                "confidence": 0.9,
+                "subject_ref": {"ref_type": "doc", "ref_id": "doc2"},
+            },
+        )
+        event_log.emit(
+            EventType.PACK_ASSEMBLED,
+            source="test",
+            entity_id="jpack2",
+            entity_type="pack",
+            payload={
+                "injected_items": [
+                    {
+                        "item_id": "doc2",
+                        "item_type": "document",
+                        "estimated_tokens": 100,
+                        "rank": 0,
+                    }
+                ]
+            },
+        )
+        event_log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="mcp",
+            entity_id="jpack2",
+            payload={
+                "pack_id": "jpack2",
+                "helpful_item_ids": [],
+                "unhelpful_item_ids": [],
+                "ignored_item_ids": ["doc2"],
+                "rating": 0.5,
+                "success": True,
+            },
+        )
+        data = json.loads(
+            runner.invoke(
+                app, ["analyze", "judged-outcomes", "--format", "json"]
+            ).stdout.strip()
+        )
+        assert data["totals"]["cited_helpful"] == 1
+        assert data["totals"]["named_ignored"] == 1
+        assert data["totals"]["served_ungraded_ignored"] == 1
+        assert data["feedback_rows_with_ignored_field"] == 2
+        assert data["pack_targeted_ignored_only"] == 2
+        rendered = plain(runner.invoke(app, ["analyze", "judged-outcomes"]).stdout)
+        assert "classification / reference: judged 2" in rendered
+        assert "named ignored 1" in rendered
+
     def test_text_on_an_empty_log_says_so(self) -> None:
         result = runner.invoke(app, ["analyze", "judged-outcomes"])
         assert result.exit_code == 0

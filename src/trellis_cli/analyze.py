@@ -2630,6 +2630,11 @@ def judged_outcomes(
                 f"cited helpful {cell.cited_helpful}, "
                 f"cited unhelpful {cell.cited_unhelpful}"
                 + (f", unservable {cell.unservable}" if cell.unservable else "")
+                + (
+                    f", named ignored {cell.named_ignored}"
+                    if cell.named_ignored
+                    else ""
+                )
             )
 
     if report.stray_citations:

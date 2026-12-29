@@ -382,7 +382,10 @@ are stored and the watermark is not advanced. Confirm `candidates_blocked_scan`
 > be applied. `supersessions_refused` counts any declined because the target
 > was no longer current by then: already superseded by another capture
 > (usually an earlier claim in the same sweep, which holds it), archived or
-> deprecated. A refused claim is withdrawn under `stale_recheck`.
+> deprecated. A refused claim is withdrawn under `stale_recheck`. The count
+> does not depend on `checkpoint_every`: a re-put capture whose stored claim
+> names a target an earlier checkpoint of the same sweep stamped for another
+> capture is refused and counted, as in a single pass (#1437).
 
 ## Nightly sweep — systemd user timer
 
