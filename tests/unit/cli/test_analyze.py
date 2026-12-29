@@ -598,6 +598,36 @@ class TestReplay:
         assert "Authority-Rank Replay" in rendered
         assert "curated_node 1" in rendered
 
+    @pytest.mark.parametrize("arm", ["--authority-rank", "--feedback-prior"])
+    def test_reranking_arm_text_prints_the_session_dedup_note(
+        self, temp_stores: StoreRegistry, tmp_path: Path, arm: str
+    ) -> None:
+        from tests.unit.retrieve.replay_seeds import (
+            copy_with_dedup_rows,
+            seed_authority_rank,
+            seed_feedback_prior,
+        )
+        from trellis.stores.sqlite.event_log import SQLiteEventLog
+
+        seed = seed_authority_rank if arm == "--authority-rank" else seed_feedback_prior
+        source = SQLiteEventLog(tmp_path / "seed.db")
+        try:
+            seed(source)
+            copy_with_dedup_rows(source, temp_stores.operational.event_log)
+        finally:
+            source.close()
+        data = json.loads(
+            runner.invoke(
+                app, ["analyze", "replay", arm, "--format", "json"]
+            ).stdout.strip()
+        )
+        assert data["session_dedup_note"]
+        text = runner.invoke(app, ["analyze", "replay", arm])
+        assert text.exit_code == 0
+        # Joined on whitespace: Rich may wrap the note at any word.
+        flat = " ".join(plain(text.stdout).split())
+        assert flat.count("withheld items by session dedup") == 1
+
     @pytest.mark.parametrize("fmt", ["text", "json"])
     def test_authority_rank_refuses_another_arm_with_exit_two(self, fmt: str) -> None:
         result = runner.invoke(
