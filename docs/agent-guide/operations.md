@@ -1767,7 +1767,14 @@ chunk_count, source_path, char_span}`) — with
 `TRELLIS_ENABLE_EMBED_ON_INGEST=1` the chunks are what gets embedded,
 so long-document content is semantically retrievable. Markdown YAML
 frontmatter becomes document metadata and `[[wikilinks]]` are collected
-into `metadata.wikilinks` (candidates only — no graph writes).
+into `metadata.wikilinks` (candidates only — no graph writes). A frontmatter
+key the sync layer or a governed writer owns is stored under `frontmatter_<key>`
+instead: `source_path`, `source_system`, `chunk_count`, `parent_doc_id`,
+`chunk_index`, `char_span`, `domain_resolution`, `lifecycle` and `evidence_ref`.
+So a note cannot archive or supersede itself or name an evidence document by
+frontmatter, and a re-sync keeps a `lifecycle` a governed path stored on the row.
+A re-sync merges the stored metadata under the new, so a top-level key a row
+stored before a key was reserved stays until the row is rewritten without it.
 Cross-file near-duplicates are warned about in the report, never
 skipped. Every new/changed file emits `MEMORY_STORED`; each run emits a
 `CORPUS_SYNCED` summary event.

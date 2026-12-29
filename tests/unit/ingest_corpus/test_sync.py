@@ -481,6 +481,60 @@ class TestMetadataValidationSeam:
         assert "domain_resolution" not in metadata
         assert metadata["frontmatter_domain_resolution"] == {"resolved": "elsewhere"}
 
+    def test_frontmatter_lifecycle_and_evidence_ref_never_reach_the_row(
+        self, registry, tmp_path: Path
+    ):
+        """A note cannot archive itself or name an evidence document, on the
+        first write or on a re-sync."""
+        root = tmp_path / "pointer-keys"
+        root.mkdir()
+        note = root / "note.md"
+        note.write_text(
+            "---\nlifecycle:\n  state: archived\nevidence_ref: doc-elsewhere\n"
+            "---\n\nBody.\n"
+        )
+        doc_id = corpus_doc_id("obsidian", "note.md")
+        sync_corpus(registry, root, source_system="obsidian")
+        metadata = registry.knowledge.document_store.get(doc_id)["metadata"]
+        assert "lifecycle" not in metadata
+        assert "evidence_ref" not in metadata
+        assert metadata["frontmatter_lifecycle"] == {"state": "archived"}
+        assert metadata["frontmatter_evidence_ref"] == "doc-elsewhere"
+
+        note.write_text(
+            "---\nlifecycle:\n  state: superseded\n  superseded_by: doc-x\n"
+            "---\n\nBody two.\n"
+        )
+        sync_corpus(registry, root, source_system="obsidian")
+        metadata = registry.knowledge.document_store.get(doc_id)["metadata"]
+        assert "lifecycle" not in metadata
+        assert metadata["frontmatter_lifecycle"] == {
+            "state": "superseded",
+            "superseded_by": "doc-x",
+        }
+
+    def test_a_stored_lifecycle_survives_a_note_that_declares_one(
+        self, registry, tmp_path: Path
+    ):
+        """The row's own lifecycle, written by a governed path, is kept on a
+        re-sync whatever the note's frontmatter says."""
+        root = tmp_path / "kept"
+        root.mkdir()
+        note = root / "note.md"
+        note.write_text("Body.\n")
+        doc_id = corpus_doc_id("obsidian", "note.md")
+        sync_corpus(registry, root, source_system="obsidian")
+        store = registry.knowledge.document_store
+        stored = store.get(doc_id)
+        governed = {"state": "archived", "reason": "retention"}
+        store.put(doc_id, stored["content"], {**stored["metadata"], "lifecycle": governed})
+
+        note.write_text("---\nlifecycle:\n  state: current\n---\n\nBody two.\n")
+        sync_corpus(registry, root, source_system="obsidian")
+        metadata = store.get(doc_id)["metadata"]
+        assert metadata["lifecycle"] == governed
+        assert metadata["frontmatter_lifecycle"] == {"state": "current"}
+
     def test_non_string_title_does_not_break_ingest(self, registry, tmp_path: Path):
         root = tmp_path / "odd-title"
         root.mkdir()

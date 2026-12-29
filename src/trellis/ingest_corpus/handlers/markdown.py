@@ -28,9 +28,12 @@ _WIKILINK = re.compile(r"\[\[([^\]\[|#\n]+)(?:[#|][^\]\[\n]*)?\]\]")
 #: Frontmatter keys the sync layer owns; a note that happens to declare
 #: one cannot corrupt sync bookkeeping, so it is namespaced instead.
 #: ``domain_resolution`` is the session-capture sweep's project record, which
-#: demotion reads (#1448): a note cannot plant one either. A literal, not the
-#: ``trellis.ops`` constant, so this pure parser imports nothing; the handler
-#: tests pin that the two agree.
+#: demotion reads (#1448): a note cannot plant one either. ``lifecycle`` and
+#: ``evidence_ref`` are the governed pointer keys every caller document door
+#: already refuses (``DOCUMENT_POINTER_REFUSALS``): without this a note could
+#: archive or supersede itself, or name an evidence document, by frontmatter.
+#: Literals, not the constants, so this pure parser imports nothing; the
+#: handler tests pin that they agree.
 _RESERVED_KEYS = frozenset(
     {
         "source_path",
@@ -40,6 +43,8 @@ _RESERVED_KEYS = frozenset(
         "chunk_index",
         "char_span",
         "domain_resolution",
+        "lifecycle",
+        "evidence_ref",
     }
 )
 
