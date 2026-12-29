@@ -355,11 +355,15 @@ trellis admin migrate-graph \
 | `query_observations` | Query recorded observations |
 | `get_lessons` | Precedents as markdown |
 | `get_graph` | Entity + neighborhood as markdown |
+| `find_entity` | Look up graph entities by name, id or type; the ids `get_graph` walks from |
 | `get_items` | Full bodies for known item ids (max 50), token-budgeted — the fetch step after an index pack |
 | `get_file_context` | Stored context for file paths: documents whose `source_path` names the file, plus doc-linked entities. Returns results only when documents carry code paths; session capture writes none, so a store fed by capture alone answers empty (#549) |
 | `record_feedback` | Grade a pack (`rating` 0.0–1.0) or a trace, with per-item attribution; writes the JSONL audit row **and** the authoritative event |
+| `propose_correction` | Propose corrected text for a served item; recorded for a reviewer, changes nothing served until applied |
 | `search` | Combined doc (keyword + semantic) + graph search as markdown |
 | `execute_mutation` | Governed mutation escape hatch (validate → policy → execute → audit) |
+| `list_api_keys` | Admin scope: list API keys, never a secret or its hash |
+| `revoke_api_key` | Admin scope: revoke an API key through the governed pipeline |
 
 Retrieval tools accept `max_tokens` (default 2000; `get_items` defaults to 4000, and the three sectioned tools to `retrieval.budgets` in `config.yaml`, or 4000 if it is unset). With `TRELLIS_ENABLE_EMBED_ON_INGEST=1` and an embedder configured, documents saved via `save_memory`, `save_knowledge`, `POST /documents`, `POST /evidence`, `trellis ingest corpus` / `conversations` or `trellis ingest dbt-manifest` become semantically retrievable immediately; backfill existing documents with `trellis admin reindex-vectors`.
 
