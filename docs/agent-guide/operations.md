@@ -5516,6 +5516,15 @@ what a later pack in a session withholds depends on the form earlier packs serve
 each item in, which such a policy changes. For those sessions the counterfactual's
 items and tokens are an estimate and can be off in either direction (a later pack
 may withhold what the replay counts as served, or serve what it withheld). A
+pointer given a body would be suppressed in later packs, so the replay
+over-counts. A body made a pointer would no longer be suppressed, so a later pack
+may bring it back with a body that the replay does not count. A later serving
+made a pointer, of an item the session saw only as a pointer, would be withheld
+as `session_dedup_pointer_repeat` while the replay counts it. So a lower
+`--body-items` can err either way. An empty note is not proof the count is exact. It is also empty
+for a session whose deduped pack served nothing, because such a pack earns no
+verdict and is not replayed, and for one whose only dedup effect was a pointer
+upgraded to a body, because an upgrade writes no rejected row. A
 serving the policy only drops or newly admits does not set the note, and the
 re-ranking arms count only the deduped packs they replayed. The note's three
 counts are bodies made pointers, pointers given bodies, and deduped packs. The

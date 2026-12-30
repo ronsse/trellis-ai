@@ -364,15 +364,35 @@ def _session_dedup_note(
 ) -> str:
     """The caveat for a form-changing policy over session-deduped packs.
 
-    Whether a later pack in a session withholds an item depends on the form
-    an earlier pack in that session served it in: which hash it recorded,
-    and whether it was a pointer. A policy that moves a served body into a
-    pointer, or a served pointer into a body, changes those forms, and the
-    replay re-prices each pack against what the session actually served, so
-    it cannot say what a later pack would have withheld. The error has no
-    fixed sign: a later pack can withhold what the replay counts as served,
-    or serve what it withheld. A serving the policy drops or newly admits
-    changes no served form and does not set the note.
+    Whether a later pack in a session withholds an unchanged item depends on
+    the form an earlier pack in that session served it in. The hash recorded
+    is the content's in either form (#1426); what differs is the rule. Seen
+    with a body, the item is suppressed from then on (``session_dedup``).
+    Seen only as a pointer, it is served once more if it gets a body, and
+    withheld if it would be a pointer again
+    (``session_dedup_pointer_repeat``). The replay re-prices each pack
+    against what the session actually served, so a policy that changes an
+    earlier serving's form leaves it unable to say what a later pack would
+    have withheld. The error has no fixed sign, and the second direction can
+    err both ways by itself:
+
+    - A served pointer the policy gives a body would be suppressed in later
+      packs, which the replay counts as served (over-count).
+    - A served body the policy makes a pointer would no longer be
+      suppressed later: it comes back with a body where it lands in the
+      bodies (under-count; the recorded pack withheld it, so the replay has
+      no row to serve). And a later serving the policy makes a pointer, of
+      an item the session saw only as a pointer, would be withheld while the
+      replay counts it as served (over-count).
+
+    A serving the policy drops or newly admits changes no served form and
+    does not set the note.
+
+    An empty note is not proof the count is exact. The trigger reads only
+    the replayed packs' own ``rejected_items``, so two sessions leave it
+    unset: one whose pack session dedup emptied (it served nothing, earned
+    no verdict and is not replayed), and one whose only dedup effect was a
+    pointer upgraded to a body, which writes no rejected row.
     """
     if not (dedup_packs and (newly_pointer or newly_body)):
         return ""
@@ -1926,8 +1946,12 @@ def _walk(
     counterfactual that turns some other item into a pointer (a lower
     ``body_items``, a re-rank, a refill into the tail) may put an item the
     session has already seen as a pointer there; the builder would withhold
-    it and the replay counts it as served. Such figures are upper bounds on
-    what is served.
+    it and the replay counts it as served. That mechanism only over-counts,
+    but it is not the only one: the same policy can turn a body an earlier
+    pack served into a pointer, and the builder would then serve with a body
+    an item the recorded later pack suppressed, which the replay has no row
+    for. Such figures are therefore not bounds in either direction; see
+    :func:`_session_dedup_note`.
     """
     admitted: set[str] = set()
     total = 0
