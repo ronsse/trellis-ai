@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from trellis.ingest_corpus.handlers import handler_for, supported_extensions
-from trellis.ingest_corpus.handlers.markdown import _RESERVED_KEYS, MarkdownHandler
+from trellis.ingest_corpus.handlers.markdown import RESERVED_FRONTMATTER_KEYS, MarkdownHandler
 from trellis.mutate.evidence_pointer_keys import DOCUMENT_POINTER_REFUSALS
 from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.lifecycle import EVIDENCE_REF_KEY
@@ -65,7 +65,7 @@ class TestFrontmatter:
 
     def test_the_reserved_literal_is_the_record_key(self):
         """The handler spells the key itself; it must be the one demotion reads."""
-        assert DOMAIN_RESOLUTION_KEY in _RESERVED_KEYS
+        assert DOMAIN_RESOLUTION_KEY in RESERVED_FRONTMATTER_KEYS
 
     def test_lifecycle_and_evidence_ref_are_namespaced(self):
         """A note cannot archive itself or name an evidence document."""
@@ -81,7 +81,7 @@ class TestFrontmatter:
 
     def test_the_reserved_literals_are_the_pointer_keys(self):
         """The handler spells them itself; they must be the keys serving reads."""
-        assert {LIFECYCLE_KEY, EVIDENCE_REF_KEY} <= _RESERVED_KEYS
+        assert {LIFECYCLE_KEY, EVIDENCE_REF_KEY} <= RESERVED_FRONTMATTER_KEYS
         assert {LIFECYCLE_KEY, EVIDENCE_REF_KEY} <= DOCUMENT_POINTER_REFUSALS.keys()
 
     def test_malformed_yaml_warns_and_continues(self):

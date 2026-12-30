@@ -22,7 +22,8 @@ Write semantics (ADR §4), applied per record:
   update merges it: ``data_classification`` on the parent, and ``lifecycle``
   on the parent and on each chunk row (chunk ``i`` takes the state of the old
   chunk ``i``, the same bytes under the same chunker). Every other stored key
-  (content tags, the chunk rows' own tags) is rebuilt from this run (#1132).
+  (content tags, the chunk rows' own tags) is rebuilt from this run (#1132),
+  with the one exception below.
   A superseded successor's ``supersedes_doc_id`` is not rewritten: it keeps
   naming the id the move deleted.
   Move detection is a file-corpus concern (content-derived ids); readers
@@ -31,6 +32,15 @@ Write semantics (ADR §4), applied per record:
   verifiably gone. A source the prune check cannot look at is kept and
   reported under ``prune_withheld`` (#633): not having seen a source is
   not evidence that it is gone.
+* **A noise demotion is never lifted by a sync** (#1456). When the parent row
+  this record replaces (its own row on an update, the old row on a move)
+  carries ``content_tags.signal_quality = "noise"``, the row written keeps
+  that value whatever this run's tags say; the rest of the tag set is this
+  run's. ``apply_noise_tags`` is the writer of that value, and frontmatter
+  ``content_tags``, a move or the classifier is no evidence the item became
+  helpful. Counted as ``demotions_kept``, on a dry run as the plan. A chunk
+  whose bytes change still takes its parent's tags, and a moved chunk is
+  rebuilt from its parent, as before.
 * **Near-duplicates** across records are *warned about*, never skipped —
   unlike ``save_memory``, two legitimately similar notes / conversations
   are common.
@@ -82,6 +92,7 @@ from trellis.extract.memory_ingest_hook import (
 )
 from trellis.ingest_corpus.chunker import chunk_spans
 from trellis.ingest_corpus.handlers import handler_for, supported_extensions
+from trellis.ingest_corpus.handlers.markdown import RESERVED_FRONTMATTER_KEYS
 from trellis.ingest_corpus.models import (
     CorpusSyncReport,
     FileOutcome,
@@ -98,7 +109,9 @@ from trellis.llm.egress import (
     EGRESS_WITHHELD_REASON,
     may_reach_route,
 )
+from trellis.mutate.evidence_pointer_keys import DOCUMENT_POINTER_REFUSALS
 from trellis.retrieve.embed_ingest_hook import run_embed_on_ingest
+from trellis.retrieve.noise import NOISE_SIGNAL_QUALITY, SIGNAL_QUALITY_FACET
 from trellis.schemas.classification import (
     DATA_CLASSIFICATION_KEY,
     LIFECYCLE_KEY,
@@ -124,6 +137,15 @@ _PRUNE_PAGE_SIZE = 500
 #: read off the row by a gate (the read gate, the archived and superseded
 #: gates). Nothing else is carried; see the module docstring.
 _MOVE_CARRIED_KEYS = (DATA_CLASSIFICATION_KEY, LIFECYCLE_KEY)
+
+#: Metadata keys an operator ``--tag k=v`` may not set (#1456): the keys the
+#: frontmatter guard namespaces and the governed pointer keys every caller
+#: document door refuses, one roster, plus ``content_tags``. A ``k=v`` value is
+#: a string, so ``--tag content_tags=...`` can only replace the whole tag set,
+#: a noise demotion included, with something no reader parses.
+RESERVED_OPERATOR_TAG_KEYS: frozenset[str] = (
+    RESERVED_FRONTMATTER_KEYS | frozenset(DOCUMENT_POINTER_REFUSALS) | {"content_tags"}
+)
 
 
 def sync_corpus(
@@ -414,6 +436,15 @@ def sync_records(
             if outcome.moved_from is not None:
                 moved_from_ids.add(outcome.moved_from)
 
+            if dry_run and _plan_demotion_kept(
+                doc_store,
+                outcome,
+                handler_metadata=record.handler_metadata,
+                extra_metadata=extra_metadata or {},
+                source_system=source_system,
+                spans=spans,
+            ):
+                report.demotions_kept += 1
             if not dry_run and outcome.action != "skip":
                 _apply_record(
                     registry,
@@ -580,15 +611,15 @@ def _apply_record(
     doc_store = registry.knowledge.document_store
     vector_store = getattr(registry.knowledge, "vector_store", None)
 
-    metadata: dict[str, Any] = {
-        **extra_metadata,
-        **handler_metadata,
-        "source_system": source_system,
-        "source_path": outcome.relpath,
-    }
-    if spans:
-        metadata["chunk_count"] = len(spans)
+    metadata = _fresh_parent_metadata(
+        outcome,
+        handler_metadata=handler_metadata,
+        extra_metadata=extra_metadata,
+        source_system=source_system,
+        spans=spans,
+    )
 
+    prior_bag: dict[str, Any] = {}
     old_chunk_count = 0
     # An ``update`` whose stored parent already carries this text is a repair,
     # not an edit: the planner sends it here because chunk rows are missing or
@@ -602,11 +633,7 @@ def _apply_record(
         parent_content_unchanged = stored is not None and stored.get(
             "content_hash"
         ) == content_hash(text)
-        # Merge under the fresh metadata so keys this run does not own
-        # (enrichment tags, noise flags) survive the re-put.
-        metadata = {**_stored_metadata(stored), **metadata}
-        if not spans:
-            metadata.pop("chunk_count", None)
+        prior_bag = _stored_metadata(stored)
     elif outcome.action == "move" and outcome.moved_from is not None:
         # A move re-keys the same bytes, so the label and the lifecycle state
         # stored on the old row are still those of this text, and every gate
@@ -622,11 +649,8 @@ def _apply_record(
         # ``preserve_updated_at`` below stays ``False``: the new id is an insert,
         # where the flag is moot, so the moved row's clock starts at the move
         # as it always has. Carrying the old clock is a separate change.
-        stored_bag = _stored_metadata(doc_store.get(outcome.moved_from))
-        metadata = {
-            **{k: stored_bag[k] for k in _MOVE_CARRIED_KEYS if k in stored_bag},
-            **metadata,
-        }
+        prior_bag = _stored_metadata(doc_store.get(outcome.moved_from))
+    metadata = _merge_prior_metadata(outcome, metadata, prior_bag, spans=spans)
 
     # Classify-on-write: tag the FULL document once (not per chunk — a chunk in
     # isolation lacks the doc's structural cues, and StructuralClassifier would
@@ -651,6 +675,11 @@ def _apply_record(
                 prior_importance=float(metadata.get("auto_importance", 0.0) or 0.0),
             )
         )
+
+    # After the classifier, so its tags cannot lift the demotion either, and
+    # before the validation seam, so the kept set is validated like any other.
+    if _keep_stored_demotion(metadata, prior_bag):
+        report.demotions_kept += 1
 
     # The validation seam. Shape-preserving apart from the reconciled
     # `content_type` → `document_form` key; see trellis.schemas.document_metadata.
@@ -771,6 +800,119 @@ def _apply_record(
         )
         report.entities_extracted += entities
         report.edges_extracted += edges
+
+
+def _fresh_parent_metadata(
+    outcome: FileOutcome,
+    *,
+    handler_metadata: dict[str, Any],
+    extra_metadata: dict[str, Any],
+    source_system: str,
+    spans: list[ChunkSpan],
+) -> dict[str, Any]:
+    """This run's own parent metadata, before anything stored is merged in."""
+    metadata: dict[str, Any] = {
+        **extra_metadata,
+        **handler_metadata,
+        "source_system": source_system,
+        "source_path": outcome.relpath,
+    }
+    if spans:
+        metadata["chunk_count"] = len(spans)
+    return metadata
+
+
+def _merge_prior_metadata(
+    outcome: FileOutcome,
+    metadata: dict[str, Any],
+    prior_bag: dict[str, Any],
+    *,
+    spans: list[ChunkSpan],
+) -> dict[str, Any]:
+    """Merge the replaced row's stored metadata under this run's.
+
+    An update merges the whole stored bag under the fresh metadata, so keys
+    this run does not own (enrichment tags, noise flags) survive the re-put.
+    A move carries only :data:`_MOVE_CARRIED_KEYS` (see :func:`_apply_record`).
+    """
+    if outcome.action == "update":
+        merged = {**prior_bag, **metadata}
+        if not spans:
+            merged.pop("chunk_count", None)
+        return merged
+    if outcome.action == "move" and outcome.moved_from is not None:
+        return {
+            **{k: prior_bag[k] for k in _MOVE_CARRIED_KEYS if k in prior_bag},
+            **metadata,
+        }
+    return metadata
+
+
+def _keep_stored_demotion(metadata: dict[str, Any], prior_bag: dict[str, Any]) -> bool:
+    """Put a stored noise demotion back where this run's tags would lift it.
+
+    *prior_bag* is the stored metadata of the row this write replaces. When
+    its ``content_tags.signal_quality`` is ``"noise"`` and *metadata*'s is
+    not, *metadata*'s tag set gets ``signal_quality = "noise"`` and keeps every
+    other facet; a tag set that is not a mapping is replaced by one holding
+    only the demotion. Returns whether it changed *metadata*.
+
+    No stored record says who wrote the ``noise``: ``apply_noise_tags`` writes
+    the value and two freshness stamps the classifier refresh also writes, and
+    nothing else. So a note whose own frontmatter once declared it is kept the
+    same way (#1456). A write that lifts the value is untouched, since only a
+    stored ``noise`` is kept.
+    """
+    prior_tags = prior_bag.get("content_tags")
+    if not (
+        isinstance(prior_tags, dict)
+        and prior_tags.get(SIGNAL_QUALITY_FACET) == NOISE_SIGNAL_QUALITY
+    ):
+        return False
+    tags = metadata.get("content_tags")
+    if isinstance(tags, dict) and tags.get(SIGNAL_QUALITY_FACET) == NOISE_SIGNAL_QUALITY:
+        return False
+    metadata["content_tags"] = {
+        **(tags if isinstance(tags, dict) else {}),
+        SIGNAL_QUALITY_FACET: NOISE_SIGNAL_QUALITY,
+    }
+    return True
+
+
+def _plan_demotion_kept(
+    doc_store: DocumentStore,
+    outcome: FileOutcome,
+    *,
+    handler_metadata: dict[str, Any],
+    extra_metadata: dict[str, Any],
+    source_system: str,
+    spans: list[ChunkSpan],
+) -> bool:
+    """Whether :func:`_apply_record` would keep a stored demotion (dry run).
+
+    The same merge and the same check, without the classifier: it fills only
+    an absent tag set and never writes ``noise``, so it cannot change the
+    answer.
+    """
+    if outcome.action == "update":
+        prior_bag = _stored_metadata(doc_store.get(outcome.doc_id))
+    elif outcome.action == "move" and outcome.moved_from is not None:
+        prior_bag = _stored_metadata(doc_store.get(outcome.moved_from))
+    else:
+        return False
+    metadata = _merge_prior_metadata(
+        outcome,
+        _fresh_parent_metadata(
+            outcome,
+            handler_metadata=handler_metadata,
+            extra_metadata=extra_metadata,
+            source_system=source_system,
+            spans=spans,
+        ),
+        prior_bag,
+        spans=spans,
+    )
+    return _keep_stored_demotion(metadata, prior_bag)
 
 
 def _delete_surplus_chunks(

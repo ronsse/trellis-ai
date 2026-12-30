@@ -265,6 +265,9 @@ class CorpusSyncReport:
     #: Stored without a vector row because a store could not be asked for the
     #: label (``egress_unreadable``). A fault a later sync may clear.
     embed_skipped_egress_unreadable: int = 0
+    #: Parent rows whose stored ``signal_quality = "noise"`` this run's tags
+    #: would have lifted, and the write kept (on a dry run, would keep; #1456).
+    demotions_kept: int = 0
 
     def counts(self) -> dict[str, int]:
         by_action = {"new": 0, "update": 0, "skip": 0, "move": 0}
@@ -285,6 +288,7 @@ class CorpusSyncReport:
             "extraction_skipped_labelled": self.extraction_skipped_labelled,
             "embed_skipped_egress_withheld": self.embed_skipped_egress_withheld,
             "embed_skipped_egress_unreadable": self.embed_skipped_egress_unreadable,
+            "demotions_kept": self.demotions_kept,
             "warnings": len(self.warnings),
         }
 

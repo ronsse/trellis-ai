@@ -224,7 +224,7 @@ class TestOtherWriters:
         """A rewritten chunk takes the parent's tags, now the kept ones."""
         registry = _registry(tmp_path)
         sections = [
-            f"## Section {i}\n\n" + (f"All about {topic}. " * 120).strip()
+            f"## Section {i}\n\n" + (f"All about {topic}. The {topic} facts continue here. " * 80).strip()
             for i, topic in enumerate((INTENT, "wombats", "numbats"))
         ]
         head = "---\ncontent_tags:\n  domain: [orders-api]\n---\n"

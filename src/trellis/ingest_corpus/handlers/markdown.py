@@ -33,8 +33,10 @@ _WIKILINK = re.compile(r"\[\[([^\]\[|#\n]+)(?:[#|][^\]\[\n]*)?\]\]")
 #: already refuses (``DOCUMENT_POINTER_REFUSALS``): without this a note could
 #: archive or supersede itself, or name an evidence document, by frontmatter.
 #: Literals, not the constants, so this pure parser imports nothing; the
-#: handler tests pin that they agree.
-_RESERVED_KEYS = frozenset(
+#: handler tests pin that they agree. ``--tag`` on ``trellis ingest corpus`` /
+#: ``ingest conversations`` refuses these keys too
+#: (:data:`~trellis.ingest_corpus.sync.RESERVED_OPERATOR_TAG_KEYS`).
+RESERVED_FRONTMATTER_KEYS = frozenset(
     {
         "source_path",
         "source_system",
@@ -87,7 +89,7 @@ class MarkdownHandler:
             if isinstance(parsed, dict):
                 for key, value in parsed.items():
                     name = str(key)
-                    if name in _RESERVED_KEYS:
+                    if name in RESERVED_FRONTMATTER_KEYS:
                         name = f"frontmatter_{name}"
                     metadata[name] = _jsonify(value)
             elif parsed is not None:
