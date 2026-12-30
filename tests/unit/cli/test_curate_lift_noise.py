@@ -13,7 +13,10 @@ from tests.cli_output import plain
 from trellis.classify.feedback import apply_noise_tags
 from trellis.ingest_corpus.models import chunk_doc_id
 from trellis.mutate.commands import Operation
-from trellis.mutate.immutable_core import requires_admin_scope
+from trellis.mutate.immutable_core import (
+    DESTRUCTIVE_OPERATIONS,
+    requires_admin_scope,
+)
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 from trellis_cli import curate as curate_cli
@@ -206,4 +209,5 @@ class TestRefusals:
 
 
 def test_the_operation_needs_the_admin_scope_on_generic_surfaces() -> None:
+    assert Operation.CONTENT_TAGS_LIFT_NOISE in DESTRUCTIVE_OPERATIONS
     assert requires_admin_scope(Operation.CONTENT_TAGS_LIFT_NOISE)

@@ -378,23 +378,29 @@ class TestKeptDemotionKeepsItsStamps:
     ) -> None:
         """Exactly as stored: the classifier's fresh stamp does not stand in.
 
-        A ``noise`` written without stamps (a note that declared it) is as
+        A ``noise`` stored without stamps (a legacy or hand-written row) is as
         stale to the backfill after a classify-on move as it was before.
         """
         monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
         registry = _registry(tmp_path)
-        root = _vault(
-            tmp_path, "---\ncontent_tags:\n  signal_quality: noise\n---\n" + PLAIN
-        )
+        root = _vault(tmp_path, PLAIN)
         _sync(registry, root)
-        stored = _tags(registry, NOTE_ID)
-        assert stored["signal_quality"] == "noise"
-        assert not any(key in stored for key in STAMPS)
+        docs = registry.knowledge.document_store
+        row = docs.get(NOTE_ID)
+        put_document(
+            docs,
+            registry.knowledge.vector_store,
+            NOTE_ID,
+            row["content"],
+            {**row["metadata"], "content_tags": {"signal_quality": "noise"}},
+            preserve_updated_at=True,
+        )
 
         (root / "archive").mkdir()
         (root / NOTE).rename(root / MOVED)
         counts = _sync(registry, root)
         assert counts["moved"] == 1
+        assert counts["demotions_kept"] == 1
         tags = _tags(registry, MOVED_ID)
         assert tags["signal_quality"] == "noise"
         assert not any(key in tags for key in STAMPS)
