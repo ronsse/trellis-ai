@@ -261,6 +261,14 @@ class TestReplayReproducesTheWalk:
         report = pack_replay.replay_feedback_prior(log)
         assert report.unmodelled_reasons.get("pointer_repeat_withheld") == 1
 
+    def test_affinity_replay_refuses_a_withholding_pack(
+        self, log: SQLiteEventLog, tmp_path: Path
+    ) -> None:
+        _token_bound_withholding_pack(log, tmp_path)
+        report = pack_replay.replay_affinity(log, document_store=None)
+        assert report.unmodelled_reasons.get("pointer_repeat_withheld") == 1
+        assert report.replayed_packs == 0
+
 
 class _Fixed:
     """A strategy that returns the items it was last given."""
