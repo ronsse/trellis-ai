@@ -673,6 +673,70 @@ class TestReplay:
         assert result.exit_code == 2
         assert other[0] in plain(result.stdout)
 
+    def test_affinity_boost_reads_the_registry_document_store(
+        self, temp_stores: StoreRegistry
+    ) -> None:
+        from tests.unit.retrieve.replay_seeds import seed_affinity
+
+        seed_affinity(
+            temp_stores.operational.event_log, temp_stores.knowledge.document_store
+        )
+        result = runner.invoke(
+            app, ["analyze", "replay", "--affinity-boost", "--format", "json"]
+        )
+        assert result.exit_code == 0, result.stdout
+        data = json.loads(result.stdout.strip())
+        assert data["session_boost"] == 1.5
+        assert data["project_boost"] == 1.15
+        assert data["replayed_packs"] == 1
+        assert data["own_session_candidates"] == 1
+        assert data["own_session_cut_to_served"] == 1
+        assert data["own_project_cut_to_served"] == 2
+        assert data["newly_served"] == 2
+        assert data["baseline"]["helpful_items"] == 1
+        assert data["counterfactual"]["unjudged_items"] == 2
+
+        unit = runner.invoke(
+            app,
+            [
+                "analyze",
+                "replay",
+                "--affinity-boost",
+                "--session-boost",
+                "1",
+                "--project-boost",
+                "1",
+                "--format",
+                "json",
+            ],
+        )
+        assert json.loads(unit.stdout.strip())["packs_order_changed"] == 0
+
+        text = runner.invoke(app, ["analyze", "replay", "--affinity-boost"])
+        assert text.exit_code == 0
+        rendered = plain(text.stdout)
+        assert "Affinity Replay" in rendered
+        assert "own-session cut->served / served->cut: 1 / 0" in rendered
+
+    @pytest.mark.parametrize("fmt", ["text", "json"])
+    @pytest.mark.parametrize(
+        ("args", "named"),
+        [
+            (["--affinity-boost", "--feedback-prior"], "--feedback-prior"),
+            (["--affinity-boost", "--relevance-cutoff"], "--relevance-cutoff"),
+            (["--affinity-boost", "--body-items", "3"], "--body-items"),
+            (["--session-boost", "2"], "--affinity-boost"),
+            (["--affinity-boost", "--project-boost", "0"], "finite number above 0"),
+            (["--affinity-boost", "--session-boost", "nan"], "finite number above 0"),
+        ],
+    )
+    def test_affinity_boost_refusals_exit_two(
+        self, fmt: str, args: list[str], named: str
+    ) -> None:
+        result = runner.invoke(app, ["analyze", "replay", *args, "--format", fmt])
+        assert result.exit_code == 2
+        assert named in plain(result.stdout)
+
     @staticmethod
     def _seed_chunk_serving(registry: StoreRegistry) -> None:
         """One pack serving a chunk whose own row records no form, over a
