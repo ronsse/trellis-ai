@@ -110,8 +110,11 @@ class TestFrontmatter:
         ("lines", "expected"),
         [
             (
-                ["lifecycle: A", "frontmatter_lifecycle: B"]
-                + ["frontmatter_frontmatter_lifecycle: C"],
+                [
+                    "lifecycle: A",
+                    "frontmatter_lifecycle: B",
+                    "frontmatter_frontmatter_lifecycle: C",
+                ],
                 {
                     "frontmatter_lifecycle": "A",
                     "frontmatter_frontmatter_lifecycle": "B",
@@ -119,9 +122,12 @@ class TestFrontmatter:
                 },
             ),
             (
-                ["lifecycle: A", "frontmatter_lifecycle: B"]
-                + ["frontmatter_frontmatter_lifecycle: C"]
-                + ["frontmatter_frontmatter_frontmatter_lifecycle: D"],
+                [
+                    "lifecycle: A",
+                    "frontmatter_lifecycle: B",
+                    "frontmatter_frontmatter_lifecycle: C",
+                    "frontmatter_frontmatter_frontmatter_lifecycle: D",
+                ],
                 {
                     "frontmatter_lifecycle": "A",
                     "frontmatter_frontmatter_lifecycle": "B",

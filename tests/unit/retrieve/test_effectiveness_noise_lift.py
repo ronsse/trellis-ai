@@ -267,3 +267,62 @@ def test_apply_noise_tags_alone_is_unaffected_by_a_lift(
     )
     assert result.updated == 1
     assert _quality(registry, "item-n") == "noise"
+
+
+def test_the_latest_of_two_lifts_is_the_cut_off(registry: StoreRegistry) -> None:
+    _put(registry, "item-n")
+    for i in range(5):
+        _cite(registry, f"p{i}", ["item-n"], ["item-n"])
+    _run(registry)
+    _lift(registry, "item-n")
+    for i in range(2):
+        _cite(registry, f"q{i}", ["item-n"], ["item-n"])
+    assert _decision(_run(registry), "item-n").admitted
+    _lift(registry, "item-n")
+    again = _decision(_run(registry), "item-n")
+    assert not again.admitted
+    assert again.unhelpful_predate_noise_lift == 7
+    assert _quality(registry, "item-n") == "standard"
+
+
+def test_own_project_does_not_discount_a_foreign_pre_lift_citation_twice(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(CITATION_SCOPE_ENV, "own_project")
+
+    def record(project: str) -> dict[str, Any]:
+        return {"raw": project, "resolved": project, "how": "exact"}
+
+    _put(
+        registry,
+        "item-n",
+        {
+            "content_tags": {"signal_quality": "standard"},
+            "domain_resolution": record("alpha"),
+        },
+    )
+    for i in range(3):
+        for project in ("alpha", "beta"):
+            _cite(
+                registry,
+                f"{project}-{i}",
+                ["item-n"],
+                ["item-n"],
+                pack_extra={"domain_resolution": record(project)},
+            )
+    assert _decision(_run(registry), "item-n").admitted
+    _lift(registry, "item-n")
+    for i in range(2):
+        _cite(
+            registry,
+            f"after-{i}",
+            ["item-n"],
+            ["item-n"],
+            pack_extra={"domain_resolution": record("alpha")},
+        )
+    decision = _decision(_run(registry), "item-n")
+    assert decision.unhelpful_count == 8
+    assert decision.unhelpful_foreign_project == 3
+    assert decision.unhelpful_predate_noise_lift == 6
+    assert decision.unhelpful_counted == 2
+    assert decision.admitted

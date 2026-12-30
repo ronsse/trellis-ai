@@ -55,7 +55,7 @@ _NAMESPACE_PREFIX = "frontmatter_"
 
 
 def _reserved_depth(name: str) -> tuple[str, int] | None:
-    """``(reserved_key, depth)`` when ``name`` is ``frontmatter_`` × depth + key.
+    """``(reserved_key, depth)``: ``name`` is ``depth`` prefixes plus the key.
 
     ``lifecycle`` is ``("lifecycle", 0)``, ``frontmatter_frontmatter_lifecycle``
     is ``("lifecycle", 2)``; a name whose prefixes do not strip down to a
