@@ -77,10 +77,8 @@ from trellis.mcp.reconcile import (
 )
 from trellis.retrieve.lifecycle import declared_successor
 from trellis.schemas.classification import lifecycle_state_of
-from trellis_workers.session_capture.models import DeclinedClaim
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
 
     from trellis.llm import LLMClient
@@ -194,7 +192,6 @@ def adjudicate(
     hidden_doc_ids: AbstractSet[str] = frozenset(),
     swept_superseded: AbstractSet[str] = frozenset(),
     reput_doc_ids: AbstractSet[str] = frozenset(),
-    withdrawn_claims: Mapping[str, str] | None = None,
 ) -> list[CandidateMemory]:
     """Reconcile candidates against stored captures; return the survivors.
 
@@ -222,10 +219,6 @@ def adjudicate(
     ``swept_superseded`` serves the same end for the stamps: the captures this
     sweep stale-marked at an earlier checkpoint, still judged as the current
     rows they were when it began (:func:`_load_existing`).
-    ``withdrawn_claims`` maps a row whose stored claim an earlier checkpoint
-    declined and withdrew to the target it named: a later re-put of the row
-    reads that claim back, as from the row it was stored as, so withdrawing a
-    claim changes what is counted and never what a later checkpoint stamps.
 
     **A stored capture labelled above ``internal`` is never shown to the judge**
     unless the ``session_capture`` route is declared local
@@ -245,19 +238,15 @@ def adjudicate(
     Its stored parent already records what an earlier judge decided, so the
     candidate takes that verdict, its marker and the ids it names, and goes
     straight to the writer, which completes the chunk rows; the stale-mark is
-    then applied by :func:`apply_supersessions` like any other survivor's,
-    but only to a target that still reads as current when the candidate is
-    adjudicated (:func:`_decline_stale_stored_claim`). A claim on any other
-    target (archived, deprecated, superseded by another capture before the
-    sweep or in a run killed before this one, deleted, or tombstoned) is
-    never stamped, even if the same batch re-creates the target, and is
-    still recorded: refused on ``supersessions_refused`` and withdrawn under
-    ``stale_recheck``, or for a protected target failed on
-    ``supersessions_failed`` under ``target_protected``. A target this sweep
+    then applied by :func:`apply_supersessions` like any other survivor's, but
+    only to a target that still reads as current. An archived, deprecated,
+    superseded, tombstoned or deleted one is left alone, and the claim stays
+    on the row; the decline is counted, live runs only, and nothing else
+    changes (:func:`_drop_stale_stored_claim`, #1457). A target this sweep
     stamped at an earlier checkpoint is judged as the current row it was when
-    the sweep began (``swept_superseded``), so the candidate keeps its claim
-    and :func:`apply_supersessions` refuses it, as a single pass does (#1437).
-    A claim is never dropped unrecorded (#1457).
+    the sweep began (``swept_superseded``), so the
+    candidate keeps its claim and :func:`apply_supersessions` refuses it,
+    counted on ``supersessions_refused``, as a single pass does (#1437).
     Judging it again would be a second verdict on a record that already has one:
     a NOOP would drop it with its chunks still missing, and a run with no judge
     would stamp ``add`` over a stored ``supersede`` and never mark the target.
@@ -310,11 +299,11 @@ def adjudicate(
                 # Already in ``existing`` and ``index`` when it reads as
                 # current, which loaded it; a non-current one is not judged.
                 _take_stored_verdict(candidate, exact)
-                _settle_stored_claim(
+                _drop_stale_stored_claim(
                     doc_store,
                     candidate,
-                    (withdrawn_claims or {}).get(exact_id),
                     swept_superseded,
+                    report=None if dry_run else report,
                 )
                 survivors.append(candidate)
                 continue
@@ -375,98 +364,65 @@ def adjudicate(
     return survivors
 
 
-def _decline_stale_stored_claim(
+def _drop_stale_stored_claim(
     doc_store: DocumentStore,
     candidate: CandidateMemory,
     swept_superseded: AbstractSet[str],
+    *,
+    report: CaptureReport | None,
 ) -> None:
     """Take a stored claim off *candidate* when its target is not one to stamp.
 
-    Decided here, against the target as it reads when the candidate is
-    adjudicated, and never again after the write: a target that is gone now
-    but re-created by this same batch (its id is derived from its text) must
-    not be stamped just because it exists by the time
-    :func:`apply_supersessions` runs. The stamp rewrites the target's
-    lifecycle record, so it goes only to one that still reads as current, as
-    in :func:`_repair_supersession`. Kept on the candidate:
+    The stamp rewrites the target's lifecycle record, so it goes only to one
+    that still reads as current, as in :func:`_repair_supersession`. The row
+    keeps its stored claim; only the candidate loses it, so
+    :func:`apply_supersessions` never tries it. Kept on the candidate:
 
     * a claim on a current target;
-    * one on a target already stamped with this very row as its successor:
-      an earlier checkpoint applied it for a twin, and re-applying the same
-      link is what a single pass does (#1417);
+    * one on a target already stamped with this very row as its successor: an
+      earlier checkpoint applied it for a twin, and re-applying the same link
+      is what a single pass does (#1417);
     * one on a target this sweep stamped for another capture: it was current
       when the sweep began, so a single pass would carry the claim to
-      :func:`apply_supersessions` and refuse it there (#1437).
+      :func:`apply_supersessions` and refuse it there, counted and withdrawn,
+      rather than drop it here unrecorded (#1437).
 
-    Any other claim is taken off and recorded as :attr:`~trellis_workers.
-    session_capture.models.CandidateMemory.declined_claim`, which
-    :func:`apply_supersessions` counts and withdraws from the written row, so
-    it is never dropped unrecorded (#1457).
+    A claim dropped here is counted on *report* (``None`` on a dry run, which
+    applies no supersession and counts none) and warned about, and nothing
+    else: no row is written (#1457). A deleted target or one no longer current
+    is a refusal (:func:`_count_refusal`, ``target_state: "deleted"`` for a
+    deleted one); a redaction tombstone or a promoted precedent's row is a
+    ``supersede_target_protected`` failure. The claim stays on the row, so a
+    later sweep that re-puts the row declines and counts it again.
     """
     target_id = candidate.supersedes_doc_id
     if not target_id:
         return
     target = doc_store.get(target_id)
-    if target is None:
-        candidate.supersedes_doc_id = None
-        candidate.declined_claim = DeclinedClaim(target_id=target_id, state="deleted")
-        return
-    metadata = target.get("metadata")
-    holder = declared_successor(metadata)
-    if holder == candidate.doc_id or _judged_as_of_sweep_start(
-        target_id, metadata, swept_superseded
+    target_meta = target.get("metadata") if target else None
+    holder = declared_successor(target_meta)
+    if target is not None and (
+        _judged_as_of_sweep_start(target_id, target_meta, swept_superseded)
+        or holder == candidate.doc_id
     ):
         return
     candidate.supersedes_doc_id = None
-    candidate.declined_claim = DeclinedClaim(
-        target_id=target_id,
-        state=lifecycle_state_of(metadata),
-        holder=holder,
-        protected=is_redaction_tombstone(target)
-        or is_promoted_precedent_document(target_id),
-    )
-
-
-def _settle_stored_claim(
-    doc_store: DocumentStore,
-    candidate: CandidateMemory,
-    withdrawn: str | None,
-    swept_superseded: AbstractSet[str],
-) -> None:
-    """Keep or decline the claim a re-put candidate took from its stored row.
-
-    *withdrawn* is the target an earlier checkpoint withdrew from that row,
-    if any (:func:`_reread_withdrawn_claim`); otherwise the stored claim is
-    judged by :func:`_decline_stale_stored_claim`.
-    """
-    if withdrawn and not candidate.supersedes_doc_id:
-        _reread_withdrawn_claim(doc_store, candidate, withdrawn, swept_superseded)
+    if report is None:
+        return
+    if target is None:
+        _count_refusal(report, target_id, candidate.doc_id, "deleted", None)
+    elif is_redaction_tombstone(target) or is_promoted_precedent_document(target_id):
+        _record_supersede_failure(
+            report, "supersede_target_protected", target_id, candidate.doc_id
+        )
     else:
-        _decline_stale_stored_claim(doc_store, candidate, swept_superseded)
-
-
-def _reread_withdrawn_claim(
-    doc_store: DocumentStore,
-    candidate: CandidateMemory,
-    target_id: str,
-    swept_superseded: AbstractSet[str],
-) -> None:
-    """Judge a claim an earlier checkpoint withdrew as if the row still held it.
-
-    The row was stored claiming *target_id*; this sweep declined that claim,
-    counted it and withdrew it. Without the withdrawal a later re-put would
-    read the claim off the row and :func:`_decline_stale_stored_claim` would
-    judge it against the target as it reads now, which may be current again
-    (a deleted capture re-created by an earlier checkpoint, its id derived
-    from its text). So the same decision is made here. A claim kept goes back
-    on the candidate under the ``supersede`` marker it was stored with; one
-    declined again was already counted and stays withdrawn, uncounted.
-    """
-    candidate.supersedes_doc_id = target_id
-    _decline_stale_stored_claim(doc_store, candidate, swept_superseded)
-    if candidate.supersedes_doc_id:
-        candidate.reconciliation = ReconcileDecision.SUPERSEDE.value
-    candidate.declined_claim = None
+        _count_refusal(
+            report,
+            target_id,
+            candidate.doc_id,
+            lifecycle_state_of(target_meta),
+            holder,
+        )
 
 
 def _take_stored_verdict(candidate: CandidateMemory, stored: dict[str, Any]) -> None:
@@ -526,16 +482,13 @@ def apply_supersessions(
     *,
     vector_store: VectorStore | None,
     stamped: set[str] | None = None,
-    withdrawn: dict[str, str] | None = None,
 ) -> None:
     """Stale-mark every superseded doc, after the successors are persisted.
 
     The id of each target stamped is added to *stamped* as it lands, so one
     applied before a later raise is still recorded: the sweep keeps judging
     these as the current rows they were when it began
-    (:func:`_load_existing`'s ``swept_superseded``). Each declined stored
-    claim withdrawn is added to *withdrawn* (successor id to target id), which
-    :func:`adjudicate` reads back as ``withdrawn_claims``.
+    (:func:`_load_existing`'s ``swept_superseded``).
 
     ``vector_store`` is required rather than defaulted to ``None`` for the
     same reason :func:`~trellis.mcp.reconcile.mark_document_superseded` makes
@@ -580,12 +533,6 @@ def apply_supersessions(
       targets. Warned as ``supersede_target_not_current`` with
       ``target_state``.
 
-    A stored claim :func:`adjudicate` already declined
-    (``candidate.declined_claim``) is not tried at all: it is counted the
-    same way, with ``target_state: "deleted"`` for a target that was gone,
-    and withdrawn (:func:`_record_declined_claim`). A claim is counted once
-    per call however many twin re-puts of one capture carry it.
-
     Either way the successor's claim is withdrawn under ``stale_recheck``,
     which records that it was judged against a capture that is not the
     current one now; nothing re-judges it automatically (the re-judge sweep
@@ -599,25 +546,10 @@ def apply_supersessions(
     ``supersede_target_protected`` failure under ``target_protected`` (#994),
     not a refusal.
     """
-    #: ``(successor, target)`` pairs of kept claims handled in this call. Twin
-    #: re-puts of one capture in one batch carry the same claim, and it is
-    #: one claim: counted once, whatever the batch size (#1457).
-    handled: set[tuple[str, str]] = set()
     for candidate in written:
-        declined = candidate.declined_claim
-        if declined is not None and not candidate.supersedes_doc_id:
-            # A twin of a claim already recorded finds it withdrawn and is not
-            # counted again (_record_declined_claim).
-            _record_declined_claim(
-                doc_store, candidate.doc_id, declined, report, vector_store, withdrawn
-            )
-            continue
         match_id = candidate.supersedes_doc_id
         if not match_id:
             continue
-        if (candidate.doc_id, match_id) in handled:
-            continue
-        handled.add((candidate.doc_id, match_id))
         successor = doc_store.get(candidate.doc_id)
         if successor is None:
             # The successor never landed. Stale-marking now would point
@@ -649,76 +581,18 @@ def apply_supersessions(
                     vector_store=vector_store,
                 )
                 continue
-        if not _stamp_or_withdraw(
-            doc_store,
-            candidate.doc_id,
-            successor,
-            match_id,
-            report,
-            vector_store=vector_store,
-        ):
-            continue
-        if stamped is not None:
-            stamped.add(match_id)
-        if (successor.get("metadata") or {}).get(SUPERSEDES_DOC_KEY) != match_id:
-            # A claim an earlier checkpoint withdrew, read back and applied
-            # (_reread_withdrawn_claim): a re-put whose row is unchanged is not
-            # rewritten, so the successor gets its claim back here.
-            _restore_supersede_claim(
-                doc_store, candidate.doc_id, successor, match_id, vector_store
+        if (
+            _stamp_or_withdraw(
+                doc_store,
+                candidate.doc_id,
+                successor,
+                match_id,
+                report,
+                vector_store=vector_store,
             )
-
-
-def _record_declined_claim(
-    doc_store: DocumentStore,
-    successor_id: str,
-    declined: DeclinedClaim,
-    report: CaptureReport,
-    vector_store: VectorStore | None,
-    withdrawn: dict[str, str] | None,
-) -> None:
-    """Count and withdraw a stored claim :func:`adjudicate` declined.
-
-    Each claim withdrawn is added to *withdrawn*, successor id to target id.
-
-    Nothing is stamped: the decision was made against the target as it read
-    then. A protected target is a ``supersede_target_protected`` failure
-    withdrawn under ``target_protected``, as :func:`_stamp_or_withdraw`
-    records one; any other, a deleted one included, is a refusal withdrawn
-    under ``stale_recheck`` (:func:`_refuse_supersession`). A successor that
-    never landed, or whose row no longer carries the claim, has nothing to
-    withdraw and is not counted.
-    """
-    successor = doc_store.get(successor_id)
-    if successor is None:
-        return
-    metadata = successor.get("metadata") or {}
-    if metadata.get(SUPERSEDES_DOC_KEY) != declined.target_id:
-        return
-    if withdrawn is not None:
-        withdrawn[successor_id] = declined.target_id
-    if declined.protected:
-        _record_supersede_failure(
-            report, "supersede_target_protected", declined.target_id, successor_id
-        )
-        _withdraw_supersede_claim(
-            doc_store,
-            successor_id,
-            successor,
-            reason=ReconcileFallbackReason.TARGET_PROTECTED,
-            vector_store=vector_store,
-        )
-        return
-    _refuse_supersession(
-        doc_store,
-        report,
-        declined.target_id,
-        successor_id,
-        successor,
-        state=declined.state,
-        holder=declined.holder,
-        vector_store=vector_store,
-    )
+            and stamped is not None
+        ):
+            stamped.add(match_id)
 
 
 def _refuse_supersession(
@@ -732,10 +606,31 @@ def _refuse_supersession(
     holder: str | None,
     vector_store: VectorStore | None,
 ) -> None:
-    """Count, warn about and withdraw a claim on a target no longer current.
+    """Count, warn about and withdraw a claim on a target no longer current."""
+    _count_refusal(report, old_doc_id, new_doc_id, state, holder)
+    _withdraw_supersede_claim(
+        doc_store,
+        new_doc_id,
+        successor,
+        reason=ReconcileFallbackReason.STALE_RECHECK,
+        vector_store=vector_store,
+    )
 
-    Ids and the lifecycle state only, never text.
+
+def _count_refusal(
+    report: CaptureReport,
+    old_doc_id: str,
+    new_doc_id: str,
+    state: str,
+    holder: str | None,
+) -> None:
+    """Count and warn about a refused supersession; write nothing.
+
+    Ids and the lifecycle state only, never text. Counted once per
+    ``(successor, target)`` per sweep (:func:`_first_record_of_pair`).
     """
+    if not _first_record_of_pair(report, old_doc_id, new_doc_id):
+        return
     warning: dict[str, Any]
     if holder is not None:
         warning = {
@@ -754,12 +649,23 @@ def _refuse_supersession(
     logger.warning(warning["kind"], **{k: v for k, v in warning.items() if k != "kind"})
     report.supersessions_refused += 1
     report.warnings.append(warning)
-    _withdraw_supersede_claim(
-        doc_store,
-        new_doc_id,
-        successor,
-        reason=ReconcileFallbackReason.STALE_RECHECK,
-        vector_store=vector_store,
+
+
+def _first_record_of_pair(
+    report: CaptureReport, old_doc_id: str, new_doc_id: str
+) -> bool:
+    """Whether the sweep has not yet recorded a supersede outcome for this pair.
+
+    Twin re-puts of one capture carry one claim, and a claim left on its row
+    is read again by every later checkpoint that re-puts the row, so one
+    ``(successor, target)`` pair is counted once per sweep (*report* is the
+    sweep's), whatever ``checkpoint_every`` is (#1457).
+    """
+    return not any(
+        str(w.get("kind", "")).startswith("supersede_")
+        and w.get("old_doc_id") == old_doc_id
+        and w.get("new_doc_id") == new_doc_id
+        for w in report.warnings
     )
 
 
@@ -818,14 +724,14 @@ def _repair_supersession(
     a withdrawn claim leaves no key to act on a second time. Live runs only;
     the caller skips a dry run.
 
-    Stamps only a target that reads as current. One that is archived or
+    Acts only on a target that reads as current. One that is archived or
     superseded is left as it is, because the stamp rewrites the lifecycle record
-    and would return an archived document to packs. One that is gone is never
-    stamped either, and its claim is a counted refusal, withdrawn under
-    ``stale_recheck``, exactly as for an unlanded claimant whose stored claim
-    :func:`adjudicate` declines: ``supersessions_refused`` with
-    ``supersede_target_not_current`` and ``target_state: "deleted"``, not a
-    failure. A target an
+    and would return an archived document to packs. One that is gone is left
+    alone too: the supersession was good when it was applied, and a target
+    deleted afterwards is neither a failure nor a claim to strip. It is
+    counted and nothing else: a refusal on ``supersessions_refused``
+    (``supersede_target_not_current``, ``target_state: "deleted"``), the
+    claim kept on the row (#1457). A target an
     operator restored (``state == "current"``) reads the same as one never
     stamped, so a re-sweep supersedes it again; the store cannot tell the two
     apart and this does not try to.
@@ -837,16 +743,7 @@ def _repair_supersession(
     doc_store = registry.knowledge.document_store
     target = doc_store.get(match_id)
     if target is None:
-        _refuse_supersession(
-            doc_store,
-            report,
-            match_id,
-            str(stored.get("doc_id", "")),
-            stored,
-            state="deleted",
-            holder=None,
-            vector_store=resolve_vector_store(registry),
-        )
+        _count_refusal(report, match_id, str(stored.get("doc_id", "")), "deleted", None)
         return
     if lifecycle_state_of(target.get("metadata")) != "current":
         return
@@ -863,31 +760,16 @@ def _repair_supersession(
 def _record_supersede_failure(
     report: CaptureReport, kind: str, old_doc_id: str, new_doc_id: str
 ) -> None:
-    """Count and describe one supersession that could not be applied."""
+    """Count and describe one supersession that could not be applied.
+
+    Counted once per ``(successor, target)`` per sweep
+    (:func:`_first_record_of_pair`).
+    """
+    if not _first_record_of_pair(report, old_doc_id, new_doc_id):
+        return
     report.supersessions_failed += 1
     report.warnings.append(
         {"kind": kind, "old_doc_id": old_doc_id, "new_doc_id": new_doc_id}
-    )
-
-
-def _restore_supersede_claim(
-    doc_store: DocumentStore,
-    doc_id: str,
-    stored: dict[str, Any],
-    target_id: str,
-    vector_store: VectorStore | None,
-) -> None:
-    """Put a stamped supersession's claim back on its successor, metadata-only."""
-    metadata = dict(stored.get("metadata") or {})
-    metadata[SUPERSEDES_DOC_KEY] = target_id
-    metadata[RECONCILIATION_KEY] = ReconcileDecision.SUPERSEDE.value
-    put_document(
-        doc_store,
-        vector_store,
-        doc_id,
-        stored["content"],
-        metadata,
-        preserve_updated_at=True,
     )
 
 

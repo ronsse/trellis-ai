@@ -173,12 +173,6 @@ class _SweepWrites:
     #: judges these, as the current rows they were when the sweep began; see
     #: :func:`reconcile_pass.adjudicate`.
     superseded_doc_ids: set[str] = field(default_factory=set)
-    #: Successor id -> target id of each stored claim a checkpoint declined,
-    #: counted and withdrew (#1457). A later re-put of that row in this sweep
-    #: still reads the claim it was stored with, so withdrawing it changes
-    #: what is counted, never what a later checkpoint stamps; see
-    #: :func:`reconcile_pass.adjudicate`.
-    withdrawn_claims: dict[str, str] = field(default_factory=dict)
     #: Session ids with at least one memory that landed.
     memory_sessions: set[str] = field(default_factory=set)
     #: One near-duplicate index across every write pass, so the warnings are the
@@ -521,7 +515,6 @@ def run_capture(
                         hidden_doc_ids=writes.created_doc_ids,
                         reput_doc_ids=writes.reput_doc_ids,
                         swept_superseded=writes.superseded_doc_ids,
-                        withdrawn_claims=writes.withdrawn_claims,
                         judge_system_prompt=judge_system_prompt,
                         judge_completion_tokens=judge_completion_tokens,
                         prior_context=plan.prior_context,
@@ -1219,7 +1212,6 @@ def _capture_session(
     hidden_doc_ids: AbstractSet[str] = frozenset(),
     reput_doc_ids: AbstractSet[str] = frozenset(),
     swept_superseded: AbstractSet[str] = frozenset(),
-    withdrawn_claims: Mapping[str, str] | None = None,
     judge_system_prompt: str | None = None,
     judge_completion_tokens: int | None = None,
     prior_context: str | None = None,
@@ -1319,7 +1311,6 @@ def _capture_session(
             hidden_doc_ids=hidden_doc_ids,
             reput_doc_ids=reput_doc_ids,
             swept_superseded=swept_superseded,
-            withdrawn_claims=withdrawn_claims,
         )
     for candidate in survivors:
         candidate.reconciliation = MARKER_PENDING
@@ -1622,7 +1613,6 @@ def _advance(
             report,
             vector_store=resolve_vector_store(registry),
             stamped=writes.superseded_doc_ids,
-            withdrawn=writes.withdrawn_claims,
         )
     except Exception as exc:
         for session in complete:

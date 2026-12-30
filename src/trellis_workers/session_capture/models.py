@@ -378,25 +378,6 @@ class SessionDigest:
         return "\n".join(render_turn(t) for t in self.turns)
 
 
-@dataclass(frozen=True)
-class DeclinedClaim:
-    """A stored supersede claim adjudication declined, to be recorded after the write.
-
-    Set by :func:`~trellis_workers.session_capture.reconcile_pass.adjudicate`
-    when a re-put capture's stored claim names a target that was gone or no
-    longer current when the candidate was adjudicated. The claim is never
-    stamped; :func:`~trellis_workers.session_capture.reconcile_pass.
-    apply_supersessions` counts it and withdraws it from the written row.
-    ``state`` is the target's lifecycle state then, ``"deleted"`` for a row
-    that was gone; ``holder`` is the successor it already named, if any.
-    """
-
-    target_id: str
-    state: str
-    holder: str | None = None
-    protected: bool = False
-
-
 @dataclass
 class CandidateMemory:
     """One distilled memory the local model proposes for a session.
@@ -430,9 +411,6 @@ class CandidateMemory:
     reconciliation: str = ""
     updates_doc_id: str | None = None
     supersedes_doc_id: str | None = None
-    #: A stored claim adjudication declined (:class:`DeclinedClaim`); never
-    #: written as a claim, only counted and withdrawn after the write.
-    declined_claim: DeclinedClaim | None = None
     #: The label this memory is written under because of what its session was
     #: served: the strictest one above ``internal`` among the documents of the
     #: session's packs. ``None`` stamps nothing: nothing served was labelled above
@@ -644,17 +622,23 @@ class CaptureReport:
     #: complement of ``candidates_reconciled_supersede``, since a reused
     #: stored verdict can be refused without being counted there, and a
     #: candidate whose record write failed never reaches the apply step.
+    #: Also a re-put capture's stored claim on a redaction tombstone or a
+    #: precedent's row, declined at adjudication (#1457). Like
+    #: ``supersessions_refused``, counted once per ``(successor, target)`` per
+    #: sweep.
     supersessions_failed: int = 0
     #: SUPERSEDE verdicts declined because the target was no longer current
     #: when they were applied: it already names a different successor (never
     #: re-pointed, #1411), usually because two candidates of one sweep claimed
     #: the same stored capture and the first holds it, or it was archived or
-    #: deprecated after the judge saw it (never un-archived). Also a re-put
-    #: capture's stored claim on a target that was archived, deprecated,
-    #: superseded by another capture or deleted when it was adjudicated
-    #: (``target_state: "deleted"``), counted once per claim at any
-    #: ``checkpoint_every`` (#1457). An ordinary outcome, not a defect, so kept
-    #: apart from ``supersessions_failed``.
+    #: deprecated after the judge saw it (never un-archived). Also a stored
+    #: claim a re-put capture declines at adjudication because its target is
+    #: archived, deprecated, superseded by another capture or deleted
+    #: (``target_state: "deleted"``), and a landed capture's claim on a target
+    #: deleted since; those claims stay on the row, so a later sweep counts
+    #: them again (#1457). Counted once per ``(successor, target)`` per sweep,
+    #: whatever ``checkpoint_every`` is. An ordinary outcome, not a defect, so
+    #: kept apart from ``supersessions_failed``.
     supersessions_refused: int = 0
     memories_written: int = 0
     memories_skipped_unchanged: int = 0

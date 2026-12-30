@@ -746,7 +746,7 @@ def _print_capture_coverage(capture: CaptureCoverageReport) -> None:
         if funnel.supersessions_refused:
             console.print(
                 f"    supersessions: {funnel.supersessions_refused} refused "
-                "(target no longer current; claim withdrawn as stale_recheck)"
+                "(target no longer current or deleted; counted per sweep)"
             )
         if funnel.memories_label_inherited:
             levels = ", ".join(
