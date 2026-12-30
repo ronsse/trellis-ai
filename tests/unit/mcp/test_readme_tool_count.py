@@ -1,11 +1,11 @@
-"""The README's and the operations guide's MCP tool lists are the registered tools.
+"""The reference page and operations guide list exactly the registered MCP tools.
 
-The count sits in the README's architecture diagram and again in its MCP
+The count sits in the reference page's architecture diagram and again in its MCP
 paragraph, and a tool added or retired changes neither on its own. Deprecated
 tools stay registered (and callable), so the docs count them and so does this
 test: the registrations are the source, not a second hand-kept number. The
 operations guide states a count and a split (#1326) over three tables, and
-the README keeps one table; each table must name exactly the registered tools.
+the reference page keeps one table; each table must name exactly the registered tools.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 from trellis.mcp.auth import set_auth_enforced
 from trellis.mcp.server import mcp
 
-README = Path(__file__).resolve().parents[3] / "README.md"
+REFERENCE = Path(__file__).resolve().parents[3] / "docs" / "reference.md"
 OPERATIONS = (
     Path(__file__).resolve().parents[3] / "docs" / "agent-guide" / "operations.md"
 )
@@ -81,14 +81,14 @@ def _operations_mcp_section() -> str:
 
 
 async def test_the_architecture_diagram_names_the_registered_count() -> None:
-    claimed = re.findall(r"MCP Server<br/>(\d+) tools", README.read_text())
+    claimed = re.findall(r"MCP Server<br/>(\d+) tools", REFERENCE.read_text())
     assert [int(n) for n in claimed] == [await _registered_tool_count()]
 
 
 async def test_the_mcp_paragraph_names_the_registered_count() -> None:
     count = await _registered_tool_count()
     assert count in _WORDS, f"extend _WORDS to spell {count}"
-    claimed = re.findall(r"\b(\w+) macro tools\.", README.read_text())
+    claimed = re.findall(r"\b(\w+) macro tools\.", REFERENCE.read_text())
     assert [w.lower() for w in claimed] == [_WORDS[count]]
 
 
@@ -117,8 +117,8 @@ async def test_the_operations_guide_tables_name_exactly_the_registered_tools() -
     assert set(listed) == await _registered_tool_names()
 
 
-async def test_the_readme_table_names_exactly_the_registered_tools() -> None:
-    text = README.read_text()
+async def test_the_reference_table_names_exactly_the_registered_tools() -> None:
+    text = REFERENCE.read_text()
     section = text[text.index("**MCP server**") :]
     listed = _table_tools(section, "**MCP server**")
     assert len(listed) == len(set(listed))

@@ -38,7 +38,7 @@ trellis admin init
 }
 ```
 
-4. Restart OpenClaw. Your agent now has Trellis's 16 macro tools for structured memory.
+4. Restart OpenClaw. Your agent now has Trellis's 20 macro tools for structured memory.
 
 ## Alternative: ClawHub Install
 
@@ -50,7 +50,7 @@ This installs the skill and configures the MCP server automatically.
 
 ## What Your Agent Gets
 
-16 macro tools. The eleven below (8 core tools plus 3 sectioned-context tools) return markdown, not raw JSON; [operations.md](../../../docs/agent-guide/operations.md#mcp-macro-tools) lists the other five.
+20 macro tools. The eleven below (8 core tools plus 3 sectioned-context tools) return markdown, not raw JSON; [operations.md](../../../docs/agent-guide/operations.md#mcp-macro-tools) lists the other five.
 
 | Tool | Purpose |
 |------|---------|

@@ -33,7 +33,7 @@ Structured institutional memory for AI agents. Record traces of your work, build
 
 ## Available Tools
 
-Trellis exposes 16 macro tools. The eleven below return markdown (not raw JSON): eight cover the most common write-and-read workflow, and three more provide sectioned context for richer multi-step retrieval. The other five are `get_items`, `get_file_context`, `record_observation`, `query_observations` and `execute_mutation`.
+Trellis exposes 20 macro tools. The eleven below return markdown (not raw JSON): eight cover the most common write-and-read workflow, and three more provide sectioned context for richer multi-step retrieval. The other five are `get_items`, `get_file_context`, `record_observation`, `query_observations` and `execute_mutation`.
 
 **Core tools**
 

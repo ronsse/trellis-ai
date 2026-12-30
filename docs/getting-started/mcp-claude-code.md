@@ -1,8 +1,8 @@
 # MCP Setup — Claude Code
 
-Trellis ships an MCP server (`trellis-mcp`) that exposes 16 macro tools to Claude Code:
+Trellis ships an MCP server (`trellis-mcp`) that exposes 20 tools to Claude Code:
 
-- **Core (10):** `get_context`, `save_experience`, `save_knowledge`, `save_memory`, `get_lessons`, `get_graph`, `get_items`, `get_file_context`, `record_feedback`, `search`.
+- **Core (14):** `get_context`, `save_experience`, `save_knowledge`, `save_memory`, `get_lessons`, `get_graph`, `find_entity`, `get_items`, `get_file_context`, `record_feedback`, `propose_correction`, `search`, `list_api_keys`, `revoke_api_key`.
 - **Sectioned context (3):** `get_objective_context`, `get_task_context`, `get_sectioned_context`.
 - **Structured (3):** `record_observation`, `query_observations`, `execute_mutation` — these return JSON rather than markdown.
 

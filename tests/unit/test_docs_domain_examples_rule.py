@@ -20,7 +20,7 @@ from tests.ast_rules import assert_hand_read_floor
 ROOT = Path(__file__).resolve().parents[2]
 
 PAGES = (
-    "README.md",
+    "docs/reference.md",
     "docs/agent-guide/trace-format.md",
     "docs/agent-guide/schemas.md",
     "docs/agent-guide/playbooks.md",
@@ -55,7 +55,7 @@ _TICKED = re.compile(r"`([^`\n]+)`")
 #: (2026-12-29). A floor, not an equality, so a new example is ordinary; a
 #: scan that stops seeing a page's examples fails here.
 FLOORS = {
-    "README.md": 3,
+    "docs/reference.md": 2,
     "docs/agent-guide/trace-format.md": 6,
     "docs/agent-guide/schemas.md": 3,
     "docs/agent-guide/playbooks.md": 10,
