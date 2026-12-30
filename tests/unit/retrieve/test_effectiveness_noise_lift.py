@@ -1,0 +1,269 @@
+"""A lifted noise demotion is not re-demoted on the evidence it overrode (#1456).
+
+The demotion gate ignores, for an item, every unhelpful citation dated at or
+before that item's latest ``CONTENT_TAGS_NOISE_LIFTED`` event; citations after
+the lift count as any other.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import trellis.retrieve.effectiveness as eff_mod
+from trellis.classify.demotion_gate import (
+    CITATION_SCOPE_ENV,
+    REFUSED_PREDATE_NOISE_LIFT,
+)
+from trellis.classify.feedback import apply_noise_tags
+from trellis.core.pack_holdout import HOLDOUT_KEY
+from trellis.ingest_corpus.models import chunk_doc_id
+from trellis.mutate import build_curate_executor
+from trellis.mutate.commands import Command, CommandStatus, Operation
+from trellis.retrieve.effectiveness import (
+    analyze_effectiveness,
+    read_noise_lifts,
+    run_effectiveness_feedback,
+)
+from trellis.stores.base.event_log import EventType
+from trellis.stores.registry import StoreRegistry
+
+
+@pytest.fixture(autouse=True)
+def _no_scope_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(CITATION_SCOPE_ENV, raising=False)
+
+
+@pytest.fixture
+def registry(tmp_path: Path) -> StoreRegistry:
+    stores = tmp_path / "stores"
+    stores.mkdir()
+    return StoreRegistry(stores_dir=stores)
+
+
+def _put(reg: StoreRegistry, doc_id: str, meta: dict[str, Any] | None = None) -> None:
+    metadata = meta or {"content_tags": {"signal_quality": "standard"}}
+    reg.knowledge.document_store.put(doc_id, f"content of {doc_id}", metadata)
+
+
+def _quality(reg: StoreRegistry, doc_id: str) -> Any:
+    row = reg.knowledge.document_store.get(doc_id)
+    assert row is not None
+    return (row["metadata"].get("content_tags") or {}).get("signal_quality")
+
+
+def _cite(
+    reg: StoreRegistry,
+    pack_id: str,
+    items: list[str],
+    unhelpful: list[str],
+    *,
+    pack_extra: dict[str, Any] | None = None,
+) -> None:
+    log = reg.operational.event_log
+    log.emit(
+        EventType.PACK_ASSEMBLED,
+        source="test",
+        entity_id=pack_id,
+        entity_type="pack",
+        payload={"injected_item_ids": items, **(pack_extra or {})},
+    )
+    log.emit(
+        EventType.FEEDBACK_RECORDED,
+        source="test",
+        entity_id=pack_id,
+        entity_type="pack",
+        payload={"pack_id": pack_id, "success": False, "unhelpful_item_ids": unhelpful},
+    )
+
+
+def _lift(reg: StoreRegistry, doc_id: str) -> None:
+    result = build_curate_executor(reg, clearance="restricted").execute(
+        Command(
+            operation=Operation.CONTENT_TAGS_LIFT_NOISE,
+            args={"doc_id": doc_id, "reason": "operator reviewed"},
+            requested_by="test",
+        )
+    )
+    assert result.status is CommandStatus.SUCCESS, result.message
+
+
+def _run(reg: StoreRegistry) -> Any:
+    return run_effectiveness_feedback(
+        reg.operational.event_log,
+        reg.knowledge.document_store,
+        days=30,
+        min_appearances=2,
+        vector_store=reg.knowledge.vector_store,
+    )
+
+
+def _decision(report: Any, item_id: str) -> Any:
+    screen = report.demotion_screen
+    assert screen is not None
+    (decision,) = [d for d in screen.decisions if d.item_id == item_id]
+    return decision
+
+
+def test_the_next_run_does_not_redemote_on_the_same_evidence(
+    registry: StoreRegistry,
+) -> None:
+    """The reviewer's repro: demote, lift, run again on the same citations."""
+    _put(registry, "item-n")
+    for i in range(5):
+        _cite(registry, f"p{i}", ["item-n"], ["item-n"])
+    first = _run(registry)
+    assert first.noise_tags_written == 1
+    assert _quality(registry, "item-n") == "noise"
+    _lift(registry, "item-n")
+
+    second = _run(registry)
+    assert _quality(registry, "item-n") == "standard"
+    assert second.noise_tags_written == 0
+    assert second.noise_lifts_read == 1
+    assert second.demotion_screen is not None
+    assert second.demotion_screen.refused_by_reason == {REFUSED_PREDATE_NOISE_LIFT: 1}
+    decision = _decision(second, "item-n")
+    assert decision.unhelpful_count == 5
+    assert decision.unhelpful_predate_noise_lift == 5
+    assert decision.unhelpful_counted == 0
+    comparison = second.demotion_screen.scope_comparison
+    assert comparison.unhelpful_predate_noise_lift == 5
+    assert comparison.demoted_under_all == comparison.demoted_under_own_project == []
+
+
+def test_new_evidence_after_the_lift_demotes_again(registry: StoreRegistry) -> None:
+    _put(registry, "item-n")
+    for i in range(5):
+        _cite(registry, f"p{i}", ["item-n"], ["item-n"])
+    _run(registry)
+    _lift(registry, "item-n")
+    _cite(registry, "after-0", ["item-n"], ["item-n"])
+    one_after = _run(registry)
+    assert _quality(registry, "item-n") == "standard"
+    # One post-lift citation is below the floor of two; with the pre-lift ones
+    # counted the item would be admitted, so the refusal names the lift.
+    assert _decision(one_after, "item-n").reason == REFUSED_PREDATE_NOISE_LIFT
+    _cite(registry, "after-1", ["item-n"], ["item-n"])
+    two_after = _run(registry)
+    decision = _decision(two_after, "item-n")
+    assert decision.admitted
+    assert decision.unhelpful_counted == 2
+    assert decision.unhelpful_predate_noise_lift == 5
+    assert _quality(registry, "item-n") == "noise"
+
+
+def test_a_chunk_lift_cuts_that_chunk_and_a_parent_lift_its_listed_chunks(
+    registry: StoreRegistry,
+) -> None:
+    parent = "doc-p"
+    chunks = [chunk_doc_id(parent, i) for i in range(2)]
+    _put(registry, parent, {"chunk_count": 2})
+    for chunk in chunks:
+        _put(registry, chunk, {"parent_doc_id": parent})
+    served = [parent, *chunks]
+    for i in range(5):
+        _cite(registry, f"p{i}", served, served)
+    _run(registry)
+    assert [_quality(registry, i) for i in served] == ["noise"] * 3
+
+    _lift(registry, chunks[0])
+    after_chunk = _run(registry)
+    assert [_decision(after_chunk, i).admitted for i in served] == [True, False, True]
+    assert _quality(registry, chunks[0]) == "standard"
+
+    # The parent and its one still-noise chunk; chunk 0 is already lifted and
+    # so is not listed, but its own earlier lift still cuts its citations.
+    _lift(registry, parent)
+    after_parent = _run(registry)
+    assert [_decision(after_parent, i).admitted for i in served] == [False] * 3
+    assert [_quality(registry, i) for i in served] == ["standard"] * 3
+
+
+def test_a_lift_that_failed_part_way_cuts_only_what_it_lifted(
+    registry: StoreRegistry,
+) -> None:
+    log = registry.operational.event_log
+    for i in range(3):
+        _cite(registry, f"p{i}", ["doc-p", "doc-p#chunk-0"], ["doc-p", "doc-p#chunk-0"])
+    log.emit(
+        EventType.CONTENT_TAGS_NOISE_LIFTED,
+        source="test",
+        entity_id="cmd-1",
+        entity_type="content_tags_lift",
+        payload={
+            "doc_id": "doc-p",
+            "doc_lifted": False,
+            "lifted_chunk_ids": [],
+            "unfinished_ids": ["doc-p", "doc-p#chunk-0"],
+            "error": "RuntimeError",
+        },
+    )
+    assert read_noise_lifts(log, since=_epoch()).lifted_at == {}
+
+
+def _epoch() -> Any:
+    from datetime import UTC, datetime
+
+    return datetime(2000, 1, 1, tzinfo=UTC)
+
+
+def test_a_truncated_lift_read_is_reported(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = registry.operational.event_log
+    for i in range(3):
+        log.emit(
+            EventType.CONTENT_TAGS_NOISE_LIFTED,
+            source="test",
+            entity_id=f"cmd-{i}",
+            entity_type="content_tags_lift",
+            payload={"doc_id": f"doc-{i}", "doc_lifted": True, "lifted_chunk_ids": []},
+        )
+    capped = read_noise_lifts(log, since=_epoch(), limit=2)
+    assert capped.truncated is True
+    assert capped.covered_since
+    # Newest-first: the oldest lift is the one the cap drops.
+    assert sorted(capped.lifted_at) == ["doc-1", "doc-2"]
+    whole = read_noise_lifts(log, since=_epoch())
+    assert whole.truncated is False
+    assert sorted(whole.lifted_at) == ["doc-0", "doc-1", "doc-2"]
+
+    monkeypatch.setattr(eff_mod, "NOISE_LIFT_SCAN_LIMIT", 2)
+    report = analyze_effectiveness(log, days=30)
+    assert report.noise_lift_scan_truncated is True
+    assert report.noise_lift_scan_covered_since == capped.covered_since
+    assert report.noise_lifts_read == 2
+
+
+def test_held_out_packs_stay_dropped_with_a_lift_present(
+    registry: StoreRegistry,
+) -> None:
+    """A held-out pack's citations count neither before nor after a lift."""
+    _put(registry, "item-n")
+    for i in range(5):
+        _cite(registry, f"p{i}", ["item-n"], ["item-n"])
+    _run(registry)
+    _lift(registry, "item-n")
+    for i in range(3):
+        _cite(registry, f"h{i}", ["item-n"], ["item-n"], pack_extra={HOLDOUT_KEY: True})
+    report = _run(registry)
+    decision = _decision(report, "item-n")
+    assert decision.unhelpful_count == 5
+    assert not decision.admitted
+    assert _quality(registry, "item-n") == "standard"
+
+
+def test_apply_noise_tags_alone_is_unaffected_by_a_lift(
+    registry: StoreRegistry,
+) -> None:
+    """The writer stays dumb: a deliberate manual demotion after a lift lands."""
+    _put(registry, "item-n", {"content_tags": {"signal_quality": "noise"}})
+    _lift(registry, "item-n")
+    result = apply_noise_tags(
+        ["item-n"], registry.knowledge.document_store, registry.knowledge.vector_store
+    )
+    assert result.updated == 1
+    assert _quality(registry, "item-n") == "noise"

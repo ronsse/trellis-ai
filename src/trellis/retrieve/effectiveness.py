@@ -300,8 +300,10 @@ def _split_unhelpful_by_project(
     pack_unhelpful: Mapping[str, set[str]],
     pack_payloads: Mapping[str, Mapping[str, Any]],
     document_store: DocumentStore | None,
-) -> tuple[dict[str, tuple[int, int]], int]:
-    """``item_id -> (foreign_project, unknown_side)`` unhelpful citations.
+    pack_unhelpful_at: Mapping[str, datetime] | None = None,
+    lifted_at: Mapping[str, datetime] | None = None,
+) -> tuple[dict[str, tuple[int, int, int, int]], int]:
+    """``item_id -> (foreign, unknown, predate_lift, predate_lift_foreign)``.
 
     Walks exactly the citations :func:`_score_items` counts as
     ``unhelpful_count`` (same packs, same per-item iteration), so for every
@@ -311,12 +313,19 @@ def _split_unhelpful_by_project(
     share no spelling (:func:`_project_keys`); either side missing is
     *unknown*.
 
+    A citation is also *pre-lift* when the item has a noise lift in
+    ``lifted_at`` and the feedback event that carried the citation
+    (``pack_unhelpful_at``) is dated at or before it; the fourth count is the
+    pre-lift citations that are also foreign. Neither changes the first two.
+
     Also returns how many item reads failed (each read once per item, and
     each failure reads as unknown).
     """
     item_projects: dict[str, frozenset[str] | None] = {}
     reads_failed = 0
     split: dict[str, list[int]] = {}
+    cited_at = pack_unhelpful_at or {}
+    lifts = lifted_at or {}
     for pack_id, items in pack_items.items():
         if pack_id not in pack_feedback:
             continue
@@ -329,7 +338,12 @@ def _split_unhelpful_by_project(
         for item_id in items:
             if item_id not in unhelpful:
                 continue
-            row = split.setdefault(item_id, [0, 0])
+            row = split.setdefault(item_id, [0, 0, 0, 0])
+            lift = lifts.get(item_id)
+            when = cited_at.get(pack_id)
+            predates = lift is not None and when is not None and when <= lift
+            if predates:
+                row[2] += 1
             if pack_project is None:
                 row[1] += 1
                 continue
@@ -343,28 +357,111 @@ def _split_unhelpful_by_project(
                 row[1] += 1
             elif item_project.isdisjoint(pack_project):
                 row[0] += 1
-    split_out = {item_id: (row[0], row[1]) for item_id, row in split.items()}
+                if predates:
+                    row[3] += 1
+    split_out = {
+        item_id: (row[0], row[1], row[2], row[3]) for item_id, row in split.items()
+    }
     return split_out, reads_failed
 
 
 def _scoped_evidence(
     item_scores: list[dict[str, Any]],
-    split: Mapping[str, tuple[int, int]],
+    split: Mapping[str, tuple[int, int, int, int]],
 ) -> list[DemotionEvidence]:
     """Gate evidence from ``item_scores`` with each item's citation split."""
     evidence: list[DemotionEvidence] = []
     for row in item_scores:
         record = DemotionEvidence.from_score_row(row)
-        foreign, unknown = split.get(record.item_id, (0, 0))
-        if foreign or unknown:
+        foreign, unknown, predate, predate_foreign = split.get(
+            record.item_id, (0, 0, 0, 0)
+        )
+        if foreign or unknown or predate:
             record = record.model_copy(
                 update={
                     "unhelpful_foreign_project": foreign,
                     "unhelpful_unknown_side": unknown,
+                    "unhelpful_predate_noise_lift": predate,
+                    "unhelpful_predate_foreign_project": predate_foreign,
                 }
             )
         evidence.append(record)
     return evidence
+
+
+def _utc(moment: datetime) -> datetime:
+    """A stored timestamp as aware UTC (SQLite hands back naive UTC)."""
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class NoiseLiftRead:
+    """Each item's latest ``CONTENT_TAGS_NOISE_LIFTED`` time in a window."""
+
+    lifted_at: dict[str, datetime]
+    events_read: int
+    #: The scan came back full, so lifts older than ``covered_since`` may be
+    #: missing and their items' pre-lift citations counted.
+    truncated: bool
+    covered_since: str
+
+
+#: The cap on the ``CONTENT_TAGS_NOISE_LIFTED`` read (one per operator lift).
+NOISE_LIFT_SCAN_LIMIT = DEFAULT_SCAN_LIMIT
+
+
+def read_noise_lifts(
+    event_log: EventLog,
+    *,
+    since: datetime,
+    limit: int | None = None,
+) -> NoiseLiftRead:
+    """Each lifted item's latest lift time, from ``since`` on.
+
+    A lift before ``since`` predates every citation the window can hold, so
+    it cuts nothing and is not read. A parent's event lifts the parent when
+    ``doc_lifted`` is not ``False`` and each id in ``lifted_chunk_ids``; a
+    chunk-id lift names the chunk as ``doc_id``. ``unfinished_ids`` (a lift
+    that failed part-way) were not lifted and are not cut. The read is capped
+    and newest-first (:func:`scan_events`): a truncated read is reported, not
+    hidden.
+    """
+    cap = NOISE_LIFT_SCAN_LIMIT if limit is None else limit
+    scan = scan_events(
+        event_log,
+        event_type=EventType.CONTENT_TAGS_NOISE_LIFTED,
+        since=since,
+        limit=cap,
+    )
+    lifted_at: dict[str, datetime] = {}
+    for event in scan.events:
+        payload = event.payload or {}
+        ids: list[Any] = []
+        if payload.get("doc_lifted") is not False:
+            ids.append(payload.get("doc_id"))
+        chunks = payload.get("lifted_chunk_ids")
+        if isinstance(chunks, list):
+            ids.extend(chunks)
+        when = _utc(event.occurred_at)
+        for item_id in ids:
+            if isinstance(item_id, str) and item_id:
+                prior = lifted_at.get(item_id)
+                if prior is None or when > prior:
+                    lifted_at[item_id] = when
+    if scan.coverage.truncated:
+        logger.warning(
+            "effectiveness.noise_lift_scan_truncated",
+            limit=cap,
+            covered_since=scan.coverage.covered_since,
+        )
+    return NoiseLiftRead(
+        lifted_at=lifted_at,
+        events_read=scan.coverage.scanned,
+        truncated=scan.coverage.truncated,
+        covered_since=scan.coverage.covered_since,
+    )
 
 
 class EffectivenessReport(TrellisModel):
@@ -415,6 +512,16 @@ class EffectivenessReport(TrellisModel):
     #: stored records would have. ``0`` when nothing failed or no document
     #: store was passed.
     citation_scope_reads_degraded: int = 0
+    #: ``CONTENT_TAGS_NOISE_LIFTED`` events read for the window (#1456). Each
+    #: lifted item's unhelpful citations dated at or before its latest lift
+    #: are not counted by the demotion gate.
+    noise_lifts_read: int = 0
+    #: The lift read hit its cap (:data:`NOISE_LIFT_SCAN_LIMIT`), so a lift older
+    #: than :attr:`noise_lift_scan_covered_since` may be missing and its
+    #: item's pre-lift citations were counted. ``False`` when nothing capped.
+    noise_lift_scan_truncated: bool = False
+    #: The oldest lift the read could see, set only when truncated.
+    noise_lift_scan_covered_since: str = ""
 
 
 def analyze_effectiveness(
@@ -518,6 +625,9 @@ def analyze_effectiveness(
     pack_feedback: dict[str, bool] = {}
     pack_helpful: dict[str, set[str]] = {}
     pack_unhelpful: dict[str, set[str]] = {}
+    # When the citations kept in ``pack_unhelpful`` were recorded, for the
+    # noise-lift cut-off (#1456).
+    pack_unhelpful_at: dict[str, datetime] = {}
     for event in feedback_events:
         pack_id = event_pack_id(event)
         if not pack_id or pack_id not in pack_items:
@@ -532,6 +642,7 @@ def analyze_effectiveness(
         unhelpful_raw = event.payload.get("unhelpful_item_ids")
         if unhelpful_raw:
             pack_unhelpful[pack_id] = set(unhelpful_raw)
+            pack_unhelpful_at[pack_id] = _utc(event.occurred_at)
 
     item_scores, noise_candidates = _score_items(
         pack_items=pack_items,
@@ -558,12 +669,15 @@ def analyze_effectiveness(
         demotion_settings
     )
     citation_scope = resolve_citation_scope(demotion_settings)
+    lifts = read_noise_lifts(event_log, since=since)
     split, reads_degraded = _split_unhelpful_by_project(
         pack_items=pack_items,
         pack_feedback=pack_feedback,
         pack_unhelpful=pack_unhelpful,
         pack_payloads=pack_payloads,
         document_store=document_store,
+        pack_unhelpful_at=pack_unhelpful_at,
+        lifted_at=lifts.lifted_at,
     )
 
     return EffectivenessReport(
@@ -574,6 +688,9 @@ def analyze_effectiveness(
         noise_candidates=noise_candidates,
         attributed_packs=attributed_packs,
         citation_scope_reads_degraded=reads_degraded,
+        noise_lifts_read=lifts.events_read,
+        noise_lift_scan_truncated=lifts.truncated,
+        noise_lift_scan_covered_since=lifts.covered_since,
         demotion_screen=screen_noise_candidates(
             noise_candidates,
             _scoped_evidence(item_scores, split),

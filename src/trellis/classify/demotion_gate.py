@@ -74,6 +74,15 @@ every screen carries both scopes' outcomes
 (:class:`CitationScopeComparison`), so switching can be priced first.
 Nothing here un-tags an item already demoted.
 
+**A lifted demotion is not re-demoted on the same evidence** (#1456). An
+operator's ``content_tags.lift_noise`` overrides the loop's verdict, so every
+unhelpful citation of an item dated at or before that item's latest
+``CONTENT_TAGS_NOISE_LIFTED`` event is not counted
+(:attr:`DemotionEvidence.unhelpful_predate_noise_lift`). Citations after the
+lift count as any other, so new evidence can demote it again. Like the scope,
+the cut-off only ever lowers the counted figure; an item refused only because
+of it reads :data:`REFUSED_PREDATE_NOISE_LIFT`.
+
 Demotion remains a **penalty, not an exclusion**, and remains reversible:
 an admitted item is tagged ``signal_quality="noise"`` and dropped from
 packs by default, and ``retention.restore`` can undo the archival that
@@ -239,6 +248,11 @@ REFUSED_NO_UNHELPFUL = "no_unhelpful_citation"
 #: unhelpful at all. Never produced under ``all``, which discounts nothing.
 REFUSED_ALL_DISCOUNTED = "all_unhelpful_citations_discounted"
 REFUSED_INSUFFICIENT = "insufficient_unhelpful_citations"
+#: Refused only because unhelpful citations dated at or before the item's
+#: latest ``CONTENT_TAGS_NOISE_LIFTED`` event are not counted: with them
+#: counted, the same scope would have admitted it (or every unhelpful
+#: citation predates the lift). Never produced when no lift names the item.
+REFUSED_PREDATE_NOISE_LIFT = "citations_predate_noise_lift"
 REFUSED_CONTESTED = "contested_by_helpful_citations"
 
 
@@ -259,6 +273,12 @@ class DemotionEvidence(TrellisModel):
     #: Of ``unhelpful_count``: citations where either side names no project.
     #: Counted under both scopes.
     unhelpful_unknown_side: int = 0
+    #: Of ``unhelpful_count``: citations dated at or before the item's latest
+    #: ``CONTENT_TAGS_NOISE_LIFTED`` event. Never counted, under either scope.
+    unhelpful_predate_noise_lift: int = 0
+    #: Of ``unhelpful_predate_noise_lift``: those also foreign-project, so
+    #: ``own_project`` does not discount them a second time.
+    unhelpful_predate_foreign_project: int = 0
 
     @classmethod
     def from_score_row(cls, row: Mapping[str, Any]) -> DemotionEvidence:
@@ -295,6 +315,9 @@ class DemotionDecision(TrellisModel):
     unhelpful_foreign_project: int = 0
     #: Unhelpful citations with an unknown side; counted under both scopes.
     unhelpful_unknown_side: int = 0
+    #: Unhelpful citations dated at or before the item's latest noise lift;
+    #: never counted.
+    unhelpful_predate_noise_lift: int = 0
 
 
 class CitationScopeComparison(TrellisModel):
@@ -316,6 +339,9 @@ class CitationScopeComparison(TrellisModel):
     unhelpful_same_project: int = 0
     unhelpful_foreign_project: int = 0
     unhelpful_unknown_side: int = 0
+    #: Of ``unhelpful_citations``: dated at or before the item's latest noise
+    #: lift, so counted under neither scope. Overlaps the three splits above.
+    unhelpful_predate_noise_lift: int = 0
 
 
 class NoiseDemotionScreen(TrellisModel):
@@ -355,10 +381,18 @@ class NoiseDemotionScreen(TrellisModel):
 
 
 def _counted_unhelpful(evidence: DemotionEvidence, citation_scope: str) -> int:
-    """Unhelpful citations the scope counts: all of them, or all but foreign."""
+    """Unhelpful citations the scope counts: all of them, or all but foreign.
+
+    Less, under either scope, those dated at or before the item's latest
+    noise lift (a foreign one among them is not subtracted twice).
+    """
+    after_lift = evidence.unhelpful_count - evidence.unhelpful_predate_noise_lift
     if citation_scope == CITATION_SCOPE_OWN_PROJECT:
-        return evidence.unhelpful_count - evidence.unhelpful_foreign_project
-    return evidence.unhelpful_count
+        return after_lift - (
+            evidence.unhelpful_foreign_project
+            - evidence.unhelpful_predate_foreign_project
+        )
+    return after_lift
 
 
 def _counts(
@@ -385,6 +419,7 @@ def _counts(
         "unhelpful_counted": _counted_unhelpful(evidence, citation_scope),
         "unhelpful_foreign_project": evidence.unhelpful_foreign_project,
         "unhelpful_unknown_side": evidence.unhelpful_unknown_side,
+        "unhelpful_predate_noise_lift": evidence.unhelpful_predate_noise_lift,
     }
 
 
@@ -395,7 +430,49 @@ def _judge(
     min_unhelpful_citations: int,
     citation_scope: str = CITATION_SCOPE_ALL,
 ) -> DemotionDecision:
-    """Decide one candidate. Pure; the only place the rule is written."""
+    """Decide one candidate. Pure; the only place the rule is written.
+
+    A refusal the noise-lift cut-off alone caused (the same evidence with its
+    pre-lift citations counted would be admitted) reads
+    :data:`REFUSED_PREDATE_NOISE_LIFT` rather than the rule it tripped.
+    """
+    decision = _judge_counted(
+        evidence,
+        item_id,
+        min_unhelpful_citations=min_unhelpful_citations,
+        citation_scope=citation_scope,
+    )
+    if (
+        decision.admitted
+        or evidence is None
+        or evidence.unhelpful_predate_noise_lift <= 0
+        or decision.reason == REFUSED_PREDATE_NOISE_LIFT
+    ):
+        return decision
+    uncut = evidence.model_copy(
+        update={
+            "unhelpful_predate_noise_lift": 0,
+            "unhelpful_predate_foreign_project": 0,
+        }
+    )
+    if _judge_counted(
+        uncut,
+        item_id,
+        min_unhelpful_citations=min_unhelpful_citations,
+        citation_scope=citation_scope,
+    ).admitted:
+        return decision.model_copy(update={"reason": REFUSED_PREDATE_NOISE_LIFT})
+    return decision
+
+
+def _judge_counted(
+    evidence: DemotionEvidence | None,
+    item_id: str,
+    *,
+    min_unhelpful_citations: int,
+    citation_scope: str,
+) -> DemotionDecision:
+    """:func:`_judge` on the counted figure alone."""
     if evidence is None:
         return DemotionDecision(
             item_id=item_id, admitted=False, reason=REFUSED_NO_EVIDENCE
@@ -413,9 +490,7 @@ def _judge(
         )
 
     if unhelpful <= 0:
-        if evidence.unhelpful_count > 0:
-            return verdict(admitted=False, reason=REFUSED_ALL_DISCOUNTED)
-        return verdict(admitted=False, reason=REFUSED_NO_UNHELPFUL)
+        return verdict(admitted=False, reason=_nothing_counted_reason(evidence))
     if unhelpful < min_unhelpful_citations:
         return verdict(admitted=False, reason=REFUSED_INSUFFICIENT)
     if helpful >= unhelpful:
@@ -423,6 +498,15 @@ def _judge(
         # leave it alone, not a tiebreak in favour of removal.
         return verdict(admitted=False, reason=REFUSED_CONTESTED)
     return verdict(admitted=True, reason="")
+
+
+def _nothing_counted_reason(evidence: DemotionEvidence) -> str:
+    """Why no unhelpful citation was counted: none, all pre-lift, or scoped out."""
+    if evidence.unhelpful_count <= 0:
+        return REFUSED_NO_UNHELPFUL
+    if evidence.unhelpful_count <= evidence.unhelpful_predate_noise_lift:
+        return REFUSED_PREDATE_NOISE_LIFT
+    return REFUSED_ALL_DISCOUNTED
 
 
 def screen_noise_candidates(
@@ -590,7 +674,7 @@ def _compare_scopes(
     under_all = by_scope[CITATION_SCOPE_ALL]
     under_own = by_scope[CITATION_SCOPE_OWN_PROJECT]
     own_set, all_set = set(under_own), set(under_all)
-    total = foreign = unknown = 0
+    total = foreign = unknown = predate = 0
     for i in ids:
         ev = evidence_by_id.get(i)
         if ev is None:
@@ -598,6 +682,7 @@ def _compare_scopes(
         total += ev.unhelpful_count
         foreign += ev.unhelpful_foreign_project
         unknown += ev.unhelpful_unknown_side
+        predate += ev.unhelpful_predate_noise_lift
     return CitationScopeComparison(
         demoted_under_all=under_all,
         demoted_under_own_project=under_own,
@@ -607,4 +692,5 @@ def _compare_scopes(
         unhelpful_same_project=total - foreign - unknown,
         unhelpful_foreign_project=foreign,
         unhelpful_unknown_side=unknown,
+        unhelpful_predate_noise_lift=predate,
     )
