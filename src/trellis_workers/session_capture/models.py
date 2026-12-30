@@ -378,6 +378,25 @@ class SessionDigest:
         return "\n".join(render_turn(t) for t in self.turns)
 
 
+@dataclass(frozen=True)
+class DeclinedClaim:
+    """A stored supersede claim adjudication declined, to be recorded after the write.
+
+    Set by :func:`~trellis_workers.session_capture.reconcile_pass.adjudicate`
+    when a re-put capture's stored claim names a target that was gone or no
+    longer current when the candidate was adjudicated. The claim is never
+    stamped; :func:`~trellis_workers.session_capture.reconcile_pass.
+    apply_supersessions` counts it and withdraws it from the written row.
+    ``state`` is the target's lifecycle state then, ``"deleted"`` for a row
+    that was gone; ``holder`` is the successor it already named, if any.
+    """
+
+    target_id: str
+    state: str
+    holder: str | None = None
+    protected: bool = False
+
+
 @dataclass
 class CandidateMemory:
     """One distilled memory the local model proposes for a session.
@@ -411,6 +430,9 @@ class CandidateMemory:
     reconciliation: str = ""
     updates_doc_id: str | None = None
     supersedes_doc_id: str | None = None
+    #: A stored claim adjudication declined (:class:`DeclinedClaim`); never
+    #: written as a claim, only counted and withdrawn after the write.
+    declined_claim: DeclinedClaim | None = None
     #: The label this memory is written under because of what its session was
     #: served: the strictest one above ``internal`` among the documents of the
     #: session's packs. ``None`` stamps nothing: nothing served was labelled above

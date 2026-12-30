@@ -1226,9 +1226,14 @@ class TestRepairLeavesATargetAlone:
 
         assert self._OLD not in self._pack(registry, "starts")
 
-    def test_a_target_deleted_after_a_good_supersession_is_not_a_failure(
+    def test_a_target_deleted_after_a_good_supersession_is_a_counted_refusal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A landed claimant's deleted target is refused and withdrawn, not failed.
+
+        The same outcome as an unlanded claimant's (#1457): a counted refusal,
+        never a stamp, and the claim names nothing any more.
+        """
         registry, root, wm, _ = self._first(tmp_path, monkeypatch)
         doc = _doc_of_session(registry, "sess-a")
         assert doc["metadata"]["supersedes_doc_id"] == self._OLD
@@ -1238,8 +1243,14 @@ class TestRepairLeavesATargetAlone:
 
         after = registry.knowledge.document_store.get(doc["doc_id"])["metadata"]
         assert report.supersessions_failed == 0
-        assert after["supersedes_doc_id"] == self._OLD
-        assert after["reconciliation"] == "supersede"
+        assert report.supersessions_refused == 1
+        refusals = [w for w in report.warnings if "supersede" in str(w.get("kind"))]
+        assert [(w["kind"], w["target_state"]) for w in refusals] == [
+            ("supersede_target_not_current", "deleted")
+        ]
+        assert "supersedes_doc_id" not in after
+        assert after["reconciliation"] == "stale_recheck"
+        assert registry.knowledge.document_store.get(self._OLD) is None
 
     def test_dry_run_stamps_nothing_then_live_repairs_and_keeps_the_clock(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1498,14 +1509,14 @@ class TestAnUnlandedRecordKeepsItsVerdict:
             ("supersede_target_already_superseded", third)
         ]
 
-    def test_the_bypass_counts_a_failure_for_a_target_deleted_since(
+    def test_the_bypass_counts_a_refusal_for_a_target_deleted_since(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The claim was never applied (run 1 died first), so it names nothing.
 
-        It goes to :func:`apply_supersessions` like any other claim on a
-        vanished target: counted on ``supersessions_failed`` and withdrawn,
-        not kept unrecorded (#1457).
+        Declined when the candidate is adjudicated and recorded after the
+        write: a refusal with ``target_state: "deleted"``, withdrawn, as for a
+        landed claimant (#1457). Not a failure, so not the red line.
         """
         registry, parent, report = self._retry_with_the_target_changed(
             tmp_path,
@@ -1513,10 +1524,12 @@ class TestAnUnlandedRecordKeepsItsVerdict:
             lambda registry: registry.knowledge.document_store.delete(self._NEIGHBOUR),
         )
 
-        assert report.supersessions_failed == 1
-        assert report.supersessions_refused == 0
-        kinds = [w["kind"] for w in report.warnings if "supersede" in str(w["kind"])]
-        assert kinds == ["supersede_target_missing"]
+        assert report.supersessions_failed == 0
+        assert report.supersessions_refused == 1
+        refusals = [w for w in report.warnings if "supersede" in str(w["kind"])]
+        assert [(w["kind"], w["target_state"]) for w in refusals] == [
+            ("supersede_target_not_current", "deleted")
+        ]
         stored = registry.knowledge.document_store.get(parent["doc_id"])["metadata"]
         assert "supersedes_doc_id" not in stored
         assert stored["reconciliation"] == "stale_recheck"
@@ -2145,8 +2158,8 @@ _PRE_STATES: dict[str, tuple[Any, str, str, str]] = {
     ),
     "deleted": (
         _delete_target,
-        "supersessions_failed",
-        "supersede_target_missing",
+        "supersessions_refused",
+        "supersede_target_not_current",
         "stale_recheck",
     ),
     "tombstone": (
@@ -2201,9 +2214,9 @@ def test_a_re_put_claim_on_a_target_not_current_before_the_sweep_is_recorded(
     """R's stored claim on a T that was not current is refused or failed, never dropped.
 
     Before #1457 adjudication stripped the claim off the candidate: nothing
-    was counted, and R's stored row went on claiming T. Now the claim reaches
-    :func:`apply_supersessions`, which stamps nothing (T keeps its lifecycle
-    record) and records the claim, withdrawn.
+    was counted, and R's stored row went on claiming T. It is still declined
+    there, so nothing stamps T (T keeps its lifecycle record), but
+    :func:`apply_supersessions` now records the claim, withdrawn.
     """
     monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
     change, counter, kind, marker = _PRE_STATES[pre_state]
@@ -2225,7 +2238,9 @@ def test_a_re_put_claim_on_a_target_not_current_before_the_sweep_is_recorded(
     assert once["event"][0] == once["report"]["supersessions_refused"]
     assert once["event"][1] == once["report"]["supersessions_failed"]
     assert once["event"][2][kind] == 1
-    assert (once["r_id"], _T_ID) in once["written"]
+    # Declined at adjudication, so the candidate is written without the claim
+    # and the stored one is withdrawn after the write.
+    assert (once["r_id"], None) in once["written"]
     assert once["r_claim"] == (marker, None)
     # Nothing stamped T: the lifecycle it was given before the sweep stands.
     if pre_state == "deleted":
