@@ -3387,19 +3387,29 @@ that reads `noise`, because a re-sync rewrites only a chunk whose bytes
 changed; naming a chunk id lifts that chunk alone. After a lift the next
 re-sync leaves the document lifted (the stored value is no longer `noise`),
 unless the note's own frontmatter declares `signal_quality: noise`. The
-feedback loop may demote it again on new evidence.
+feedback loop does not demote it again on the citations it had when lifted:
+the demotion gate ignores every unhelpful citation of a lifted item dated at or
+before its latest lift (see [`trellis analyze context-effectiveness`](#trellis-analyze-context-effectiveness)),
+and may demote it again on new evidence after the lift. A parent that no longer
+reads `noise` but still has `noise` chunks has those lifted, so naming the
+parent again finishes a lift that failed part-way.
 
-Refused with exit `2` in either format and nothing written: a document that
-is not `noise` (`lift_noise_not_noise`, so a second lift is refused), a
-missing document or one above the caller's clearance (`lift_noise_not_found`,
-indistinguishable), an empty or over-long reason, and a `null` event log.
+Refused with exit `2` in either format and nothing written: a document where
+neither it nor any of its chunks reads `noise` (`lift_noise_not_noise`, so a
+second lift is refused), a redaction tombstone (`lift_noise_redacted`: there is
+nothing to serve; a tombstoned chunk is skipped), a missing document or one
+above the caller's clearance (`lift_noise_not_found`, indistinguishable), an
+empty or over-long reason, and a `null` event log.
 Emits `CONTENT_TAGS_NOISE_LIFTED` (payload `doc_id`, `reason`, `command_id`,
-`requested_by`, `previous_signal_quality`, `signal_quality`,
-`lifted_chunk_ids`, `vector_mirror`, `vector_mirror_failed_ids`); a vector row
-that could not be updated is named in `warnings`. The JSON carries `status`,
-`command_id`, `doc_id`, `message`, `warnings`, `signal_quality`,
-`lifted_chunk_ids` and `vector_mirror`, the last three `null` when no event
-records them. Destructive: the generic surfaces (`execute_mutation`,
+`requested_by`, `previous_signal_quality`, `signal_quality`, `doc_lifted`,
+`lifted_chunk_ids`, `vector_mirror` (the named document's, `null` when it was
+not written), `vector_mirror_failed_ids`); a vector row that could not be
+updated is named in `warnings`. A write that raises part-way leaves what it
+wrote, still emits the event with `unfinished_ids` (what was not lifted) and
+`error` (the exception's class name), and the command then fails. The JSON
+carries `status`, `command_id`, `doc_id`, `message`, `warnings`,
+`signal_quality`, `doc_lifted`, `lifted_chunk_ids`, `vector_mirror` and
+`unfinished_ids`, each event key `null` when no event records it. Destructive: the generic surfaces (`execute_mutation`,
 `POST /commands/batch`) require the `admin` scope, so an agent cannot lift the
 verdict on its own content.
 
@@ -4858,6 +4868,27 @@ read (once per item); each reads as an unknown side, so it counts under both
 scopes, and the text output prints the count when it is not zero. An unrecognised
 env or stored value resolves to `all` with a warning naming the variable or
 setting, never the value; `trellis admin settings set` refuses one.
+
+**A lifted demotion is not re-demoted on the same evidence**
+([#1456](https://github.com/ronsse/trellis-ai/issues/1456)). For an item named by
+a `CONTENT_TAGS_NOISE_LIFTED` event ([`trellis curate lift-noise`](#trellis-curate-lift-noise)),
+every unhelpful citation whose feedback event is dated at or before the item's
+latest lift is not counted, under either scope; citations after the lift count
+as any other, so new evidence can demote it again. A parent's lift covers the
+parent (unless its `doc_lifted` is `false`) and each id in its
+`lifted_chunk_ids`; a chunk-id lift covers that chunk; a lift's `unfinished_ids`
+are not covered. Held-out packs are dropped as before. The cut-off only ever
+lowers the counted figure. Each decision carries `unhelpful_predate_noise_lift`
+and `scope_comparison` its total; an item refused only because of the cut-off
+(counting its pre-lift citations would have admitted it under the same scope,
+or every unhelpful citation predates the lift) reads
+`citations_predate_noise_lift` in `refused_by_reason`. The report's
+`noise_lifts_read` counts the lift events read for the window, and
+`noise_lift_scan_truncated` / `noise_lift_scan_covered_since` say when that read
+hit its cap (5,000, newest first), in which case a lift before
+`covered_since` may be missing and its item's earlier citations were counted;
+the text output says so. With no lift event in the log the admitted list, the
+writes and every pre-existing report field are what they were before.
 
 Switching to `own_project` noise-tags fewer items from then on, so more are
 served. It never un-tags an item already tagged `signal_quality="noise"`:
