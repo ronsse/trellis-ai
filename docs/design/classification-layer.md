@@ -358,12 +358,12 @@ The key change to `PackBuilder` and search strategies: accept tag filters and ap
 
 ```python
 # Current: search everything, score, budget-trim
-pack = builder.build(intent="deploy checklist", domain="platform")
+pack = builder.build(intent="deploy checklist", domain="orders-api")
 
 # Proposed: narrow by tags first, then score within that subset
 pack = builder.build(
     intent="deploy checklist",
-    domain="platform",
+    domain="orders-api",
     tag_filters={
         "domain": ["infrastructure", "observability"],
         "content_type": ["procedure", "constraint"],
@@ -599,7 +599,7 @@ The flat faceted approach is validated by multiple production systems at scale:
 
 **Datadog Unified Service Tagging** uses flat `key:value` pairs with three mandatory facets (`env`, `service`, `version`) plus recommended facets like `team` and `region`. This is the closest production analog to our `domain`/`content_type`/`scope`/`signal_quality` structure. Their documented failure modes — vocabulary drift, high cardinality explosion, inconsistent naming — are addressed in our design by controlled vocabularies enforced at write time through the governed mutation pipeline.
 
-**Obsidian + Dataview** implements exactly the flat faceted pattern for knowledge management: YAML frontmatter with `type`, `domain`, `status`, `scope` fields, queried via `TABLE FROM "notes" WHERE type = "meeting-notes" AND domain = "data-platform"`. This is the personal knowledge management version of what we're building for agents.
+**Obsidian + Dataview** implements exactly the flat faceted pattern for knowledge management: YAML frontmatter with `type`, `domain`, `status`, `scope` fields, queried via `TABLE FROM "notes" WHERE type = "meeting-notes" AND domain = "orders-api"`. This is the personal knowledge management version of what we're building for agents.
 
 **Honeycomb** provides the counterpoint: arbitrarily wide structured events with 100+ dimensions, no controlled vocabulary. This works when you have a columnar query engine optimized for high cardinality. We don't — our SQLite/Postgres stores need bounded facets for efficient `WHERE` clauses.
 
