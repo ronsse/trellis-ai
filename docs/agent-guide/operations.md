@@ -1778,7 +1778,11 @@ and `frontmatter_lifecycle`) keeps both, in either order: the reserved key's
 value is at `frontmatter_lifecycle`, the literal one at
 `frontmatter_frontmatter_lifecycle`, and the report carries a
 `frontmatter_key_collision` warning
-([#1456](https://github.com/ronsse/trellis-ai/issues/1456)).
+([#1456](https://github.com/ronsse/trellis-ai/issues/1456)). The same holds at
+any depth: the declared names `lifecycle`, `frontmatter_lifecycle`, ... up to the
+first depth the note does not declare each move one level out, a deeper one keeps
+its own name, so no value is lost and the stored keys and warnings do not depend
+on the order of the lines.
 A re-sync merges the stored metadata under the new, so a top-level key a row
 stored before a key was reserved stays until the row is rewritten without it.
 **A sync never lifts a noise demotion** ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)):

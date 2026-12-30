@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from trellis.ingest_corpus.handlers import handler_for, supported_extensions
@@ -103,6 +105,62 @@ class TestFrontmatter:
         assert metadata["frontmatter_lifecycle"] == "from-reserved"
         assert metadata["frontmatter_frontmatter_lifecycle"] == "from-literal"
         assert [w["kind"] for w in warnings] == ["frontmatter_key_collision"]
+
+    @pytest.mark.parametrize(
+        ("lines", "expected"),
+        [
+            (
+                ["lifecycle: A", "frontmatter_lifecycle: B"]
+                + ["frontmatter_frontmatter_lifecycle: C"],
+                {
+                    "frontmatter_lifecycle": "A",
+                    "frontmatter_frontmatter_lifecycle": "B",
+                    "frontmatter_frontmatter_frontmatter_lifecycle": "C",
+                },
+            ),
+            (
+                ["lifecycle: A", "frontmatter_lifecycle: B"]
+                + ["frontmatter_frontmatter_lifecycle: C"]
+                + ["frontmatter_frontmatter_frontmatter_lifecycle: D"],
+                {
+                    "frontmatter_lifecycle": "A",
+                    "frontmatter_frontmatter_lifecycle": "B",
+                    "frontmatter_frontmatter_frontmatter_lifecycle": "C",
+                    "frontmatter_frontmatter_frontmatter_frontmatter_lifecycle": "D",
+                },
+            ),
+            (
+                # A gap at depth 1: depth 2 keeps its own slot.
+                ["lifecycle: A", "frontmatter_frontmatter_lifecycle: C"],
+                {
+                    "frontmatter_lifecycle": "A",
+                    "frontmatter_frontmatter_lifecycle": "C",
+                },
+            ),
+            (
+                # No reserved key declared: nothing moves.
+                ["frontmatter_lifecycle: B", "frontmatter_frontmatter_lifecycle: C"],
+                {
+                    "frontmatter_lifecycle": "B",
+                    "frontmatter_frontmatter_lifecycle": "C",
+                },
+            ),
+        ],
+    )
+    def test_any_depth_of_namespaced_keys_loses_nothing_in_any_order(
+        self, lines: list[str], expected: dict[str, str]
+    ):
+        """Every value survives under its own key, the same for every line order."""
+        outcomes = set()
+        for perm in itertools.permutations(lines):
+            metadata, warnings = HANDLER.parse(
+                "note.md", "---\n" + "\n".join(perm) + "\n---\nBody.\n"
+            )
+            assert metadata == expected
+            outcomes.add(
+                (tuple(sorted(metadata.items())), tuple(w["detail"] for w in warnings))
+            )
+        assert len(outcomes) == 1
 
     def test_a_literal_namespaced_key_alone_is_stored_as_written(self):
         metadata, warnings = HANDLER.parse(

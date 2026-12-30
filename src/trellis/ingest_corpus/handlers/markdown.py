@@ -51,23 +51,45 @@ RESERVED_FRONTMATTER_KEYS = frozenset(
 )
 
 
+_NAMESPACE_PREFIX = "frontmatter_"
+
+
+def _reserved_depth(name: str) -> tuple[str, int] | None:
+    """``(reserved_key, depth)`` when ``name`` is ``frontmatter_`` × depth + key.
+
+    ``lifecycle`` is ``("lifecycle", 0)``, ``frontmatter_frontmatter_lifecycle``
+    is ``("lifecycle", 2)``; a name whose prefixes do not strip down to a
+    reserved key is ``None``.
+    """
+    depth = 0
+    inner = name
+    while inner not in RESERVED_FRONTMATTER_KEYS:
+        if not inner.startswith(_NAMESPACE_PREFIX):
+            return None
+        inner = inner[len(_NAMESPACE_PREFIX) :]
+        depth += 1
+    return inner, depth
+
+
 def _stored_name(name: str, declared: set[str]) -> str:
     """The metadata key a frontmatter key is stored under.
 
-    A reserved key goes under ``frontmatter_<key>``. A note that also declares
-    that namespaced name literally keeps it one level further out
-    (``frontmatter_frontmatter_<key>``) rather than having one value overwrite
-    the other: which survived used to depend on the order of the two lines
-    (#1456). Decided from the declared names, not the order, so the reserved
-    key's value is always at ``frontmatter_<key>``.
+    A reserved key goes under ``frontmatter_<key>``, which may be a name the
+    note also declares literally, and so on outwards. For one reserved key the
+    declared depths ``0, 1, ..., m-1`` (``lifecycle``,
+    ``frontmatter_lifecycle``, ...) up to the first depth ``m`` the note does
+    not declare each move one level out, into the slot the next one vacated,
+    and slot ``m`` is free; a deeper declared name keeps its own slot. Every
+    value survives under a distinct key at any depth, and the outcome is
+    decided from the declared names, never from the order of the lines
+    (#1456): the reserved key's value is always at ``frontmatter_<key>``.
     """
-    if name in RESERVED_FRONTMATTER_KEYS:
-        return f"frontmatter_{name}"
-    prefix = "frontmatter_"
-    if name.startswith(prefix):
-        inner = name[len(prefix) :]
-        if inner in RESERVED_FRONTMATTER_KEYS and inner in declared:
-            return prefix + name
+    family = _reserved_depth(name)
+    if family is None:
+        return name
+    key, depth = family
+    if all(_NAMESPACE_PREFIX * d + key in declared for d in range(depth)):
+        return _NAMESPACE_PREFIX + name
     return name
 
 
@@ -108,17 +130,21 @@ class MarkdownHandler:
                 )
             if isinstance(parsed, dict):
                 declared = {str(key) for key in parsed}
+                moved: list[tuple[str, str]] = []
                 for key, value in parsed.items():
                     name = _stored_name(str(key), declared)
                     if name != str(key) and str(key) not in RESERVED_FRONTMATTER_KEYS:
-                        warnings.append(
-                            {
-                                "kind": "frontmatter_key_collision",
-                                "path": relpath,
-                                "detail": f"{key} stored as {name}",
-                            }
-                        )
+                        moved.append((str(key), name))
                     metadata[name] = _jsonify(value)
+                # Sorted, so the warnings do not depend on line order either.
+                warnings.extend(
+                    {
+                        "kind": "frontmatter_key_collision",
+                        "path": relpath,
+                        "detail": f"{key} stored as {name}",
+                    }
+                    for key, name in sorted(moved)
+                )
             elif parsed is not None:
                 warnings.append(
                     {
