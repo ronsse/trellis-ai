@@ -3258,9 +3258,7 @@ def test_bodies_made_pointers_over_session_deduped_packs_err_either_way(
     log = SQLiteEventLog(tmp_path / "served.db")
     real_log = SQLiteEventLog(tmp_path / "real.db")
     try:
-        _session_packs(
-            log, body_items=served_bodies, session="sess-a", docs=6, packs=3
-        )
+        _session_packs(log, body_items=served_bodies, session="sess-a", docs=6, packs=3)
         report = replay_pack_value(
             log, policy=ReplayPolicy(body_items=policy_bodies, refill=False)
         )
