@@ -106,3 +106,11 @@ def test_the_cut_off_only_ever_narrows() -> None:
                     uncut = _ev(unhelpful_count=total, helpful_count=helpful)
                     if _screen(cut, scope).admitted:
                         assert _screen(uncut, scope).admitted
+
+
+def test_all_pre_lift_reads_as_the_lift_even_when_too_few_to_admit() -> None:
+    """One unhelpful citation, before the lift: not ``all_..._discounted`` under all."""
+    (decision,) = _screen(
+        _ev(unhelpful_count=1, unhelpful_predate_noise_lift=1)
+    ).decisions
+    assert decision.reason == REFUSED_PREDATE_NOISE_LIFT
