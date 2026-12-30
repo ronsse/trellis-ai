@@ -25,6 +25,7 @@ import pytest
 
 from trellis.classify.feedback import apply_noise_tags
 from trellis.classify.ingest import CLASSIFY_ON_INGEST_FLAG
+from trellis.classify.refresh import reclassify_stale
 from trellis.core.document_write import put_document
 from trellis.ingest_corpus.models import chunk_doc_id, corpus_doc_id
 from trellis.ingest_corpus.sync import sync_corpus
@@ -299,3 +300,186 @@ class TestDeliberateLifts:
         _sync(registry, root)
         (root / NOTE).write_text(noisy + PLAIN + "More.\n", encoding="utf-8")
         assert _sync(registry, root)["demotions_kept"] == 0
+
+
+#: The freshness stamps ``apply_noise_tags`` writes beside the demotion.
+STAMPS = ("classified_at", "importance_scored_at")
+
+
+def _tags(registry: StoreRegistry, doc_id: str) -> Any:
+    row = registry.knowledge.document_store.get(doc_id)
+    assert row is not None, doc_id
+    return row["metadata"].get("content_tags")
+
+
+def _backfill(registry: StoreRegistry) -> Any:
+    return reclassify_stale(
+        pipeline=registry.build_ingestion_pipeline(),
+        document_store=registry.knowledge.document_store,
+        max_age_days=30,
+        vector_store=registry.knowledge.vector_store,
+    )
+
+
+class TestKeptDemotionKeepsItsStamps:
+    """A kept demotion carries the stored freshness stamps exactly (round 2).
+
+    Without them ``classify backfill`` read the kept row as never classified
+    (or as classified at the move) and re-tagged it, lifting the demotion the
+    sync had just kept. Each path is checked against the stamps
+    ``apply_noise_tags`` stored, then against the backfill itself.
+    """
+
+    def _assert_kept_with_stamps(
+        self, registry: StoreRegistry, doc_id: str, demoted: dict[str, Any]
+    ) -> None:
+        tags = _tags(registry, doc_id)
+        assert tags["signal_quality"] == "noise"
+        for key in STAMPS:
+            assert tags[key] == demoted[key], key
+        result = _backfill(registry)
+        assert doc_id not in result.item_ids_refreshed
+        assert result.refreshed == 0
+        assert _quality(registry, doc_id) == "noise"
+
+    def test_a_frontmatter_edit_keeps_the_stamps(self, tmp_path: Path) -> None:
+        registry = _registry(tmp_path)
+        root = _vault(tmp_path, TAGGED)
+        _sync(registry, root)
+        _demote(registry, NOTE_ID)
+        demoted = dict(_tags(registry, NOTE_ID))
+        assert all(demoted.get(key) for key in STAMPS)
+
+        (root / NOTE).write_text(TAGGED_EDITED, encoding="utf-8")
+        assert _sync(registry, root)["demotions_kept"] == 1
+        self._assert_kept_with_stamps(registry, NOTE_ID, demoted)
+
+    @pytest.mark.parametrize("classify", [False, True])
+    def test_a_move_keeps_the_stamps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, classify: bool
+    ) -> None:
+        if classify:
+            monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
+        registry = _registry(tmp_path)
+        root = _vault(tmp_path, PLAIN)
+        _sync(registry, root)
+        _demote(registry, NOTE_ID)
+        demoted = dict(_tags(registry, NOTE_ID))
+
+        (root / "archive").mkdir()
+        (root / NOTE).rename(root / MOVED)
+        assert _sync(registry, root)["demotions_kept"] == 1
+        self._assert_kept_with_stamps(registry, MOVED_ID, demoted)
+
+    def test_a_stored_demotion_without_stamps_stays_without(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Exactly as stored: the classifier's fresh stamp does not stand in.
+
+        A ``noise`` written without stamps (a note that declared it) is as
+        stale to the backfill after a classify-on move as it was before.
+        """
+        monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
+        registry = _registry(tmp_path)
+        root = _vault(
+            tmp_path, "---\ncontent_tags:\n  signal_quality: noise\n---\n" + PLAIN
+        )
+        _sync(registry, root)
+        stored = _tags(registry, NOTE_ID)
+        assert stored["signal_quality"] == "noise"
+        assert not any(key in stored for key in STAMPS)
+
+        (root / "archive").mkdir()
+        (root / NOTE).rename(root / MOVED)
+        counts = _sync(registry, root)
+        assert counts["moved"] == 1
+        tags = _tags(registry, MOVED_ID)
+        assert tags["signal_quality"] == "noise"
+        assert not any(key in tags for key in STAMPS)
+
+    def test_a_classify_on_move_keeps_the_classifiers_other_facets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The keep runs after the classifier, so only the demotion is put back.
+
+        The other facets on the moved row are the ones the classifier gives a
+        fresh ingest of the same note at the same path.
+        """
+        monkeypatch.setenv(CLASSIFY_ON_INGEST_FLAG, "1")
+        (tmp_path / "fresh").mkdir()
+        fresh_registry = _registry(tmp_path / "fresh")
+        fresh_root = tmp_path / "fresh" / "vault"
+        (fresh_root / "archive").mkdir(parents=True)
+        (fresh_root / MOVED).write_text(PLAIN, encoding="utf-8")
+        _sync(fresh_registry, fresh_root)
+        expected = {
+            k: v
+            for k, v in _tags(fresh_registry, MOVED_ID).items()
+            if k not in (*STAMPS, "signal_quality")
+        }
+        assert expected  # the classifier gives this note facets of its own
+
+        registry = _registry(tmp_path)
+        root = _vault(tmp_path, PLAIN)
+        _sync(registry, root)
+        _demote(registry, NOTE_ID)
+        (root / "archive").mkdir()
+        (root / NOTE).rename(root / MOVED)
+        _sync(registry, root)
+        tags = _tags(registry, MOVED_ID)
+        assert tags["signal_quality"] == "noise"
+        assert {
+            k: v for k, v in tags.items() if k not in (*STAMPS, "signal_quality")
+        } == expected
+
+
+class TestOnlyNoiseIsKept:
+    @pytest.mark.parametrize("stored", ["low", "high", "standard"])
+    def test_a_stored_non_noise_value_is_this_runs_to_set(
+        self, tmp_path: Path, stored: str
+    ) -> None:
+        """A stored ``low`` / ``high`` is no demotion: the frontmatter set wins."""
+        registry = _registry(tmp_path)
+        root = _vault(tmp_path, TAGGED)
+        _sync(registry, root)
+        docs = registry.knowledge.document_store
+        row = docs.get(NOTE_ID)
+        put_document(
+            docs,
+            registry.knowledge.vector_store,
+            NOTE_ID,
+            row["content"],
+            {
+                **row["metadata"],
+                "content_tags": {
+                    **row["metadata"]["content_tags"],
+                    "signal_quality": stored,
+                },
+            },
+            preserve_updated_at=True,
+        )
+
+        (root / NOTE).write_text(TAGGED_EDITED, encoding="utf-8")
+        counts = _sync(registry, root)
+        assert counts["demotions_kept"] == 0
+        assert _tags(registry, NOTE_ID) == {"domain": ["orders-api"]}
+
+    def test_a_tag_set_that_is_not_a_mapping_becomes_the_demotion_alone(
+        self, tmp_path: Path
+    ) -> None:
+        """Frontmatter ``content_tags`` as a scalar: only the kept demotion stays."""
+        registry = _registry(tmp_path)
+        root = _vault(tmp_path, PLAIN)
+        _sync(registry, root)
+        _demote(registry, NOTE_ID)
+        demoted = dict(_tags(registry, NOTE_ID))
+
+        (root / NOTE).write_text(
+            "---\ncontent_tags: orders-api\n---\n" + PLAIN, encoding="utf-8"
+        )
+        counts = _sync(registry, root)
+        assert counts["demotions_kept"] == 1
+        assert _tags(registry, NOTE_ID) == {
+            "signal_quality": "noise",
+            **{key: demoted[key] for key in STAMPS},
+        }

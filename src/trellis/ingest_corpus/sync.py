@@ -35,8 +35,11 @@ Write semantics (ADR §4), applied per record:
 * **A noise demotion is never lifted by a sync** (#1456). When the parent row
   this record replaces (its own row on an update, the old row on a move)
   carries ``content_tags.signal_quality = "noise"``, the row written keeps
-  that value whatever this run's tags say; the rest of the tag set is this
-  run's. ``apply_noise_tags`` is the writer of that value, and frontmatter
+  that value, and the stored ``classified_at`` / ``importance_scored_at``
+  exactly, whatever this run's tags say; the rest of the tag set is this
+  run's. A stored ``noise`` wins over frontmatter ``signal_quality:
+  standard`` too; ``trellis curate lift-noise`` is the governed way to
+  lift one. ``apply_noise_tags`` is the writer of that value, and frontmatter
   ``content_tags``, a move or the classifier is no evidence the item became
   helpful. Counted as ``demotions_kept``, on a dry run as the plan. A chunk
   whose bytes change still takes its parent's tags, and a moved chunk is
@@ -137,6 +140,11 @@ _PRUNE_PAGE_SIZE = 500
 #: read off the row by a gate (the read gate, the archived and superseded
 #: gates). Nothing else is carried; see the module docstring.
 _MOVE_CARRIED_KEYS = (DATA_CLASSIFICATION_KEY, LIFECYCLE_KEY)
+
+#: The freshness stamps ``apply_noise_tags`` writes beside a demotion. A kept
+#: demotion keeps them as stored, so ``classify backfill`` ages the kept row
+#: exactly as it would the untouched one (#1456).
+_DEMOTION_STAMP_KEYS = ("classified_at", "importance_scored_at")
 
 #: Metadata keys an operator ``--tag k=v`` may not set (#1456): the keys the
 #: frontmatter guard namespaces and the governed pointer keys every caller
@@ -853,9 +861,11 @@ def _keep_stored_demotion(metadata: dict[str, Any], prior_bag: dict[str, Any]) -
 
     *prior_bag* is the stored metadata of the row this write replaces. When
     its ``content_tags.signal_quality`` is ``"noise"`` and *metadata*'s is
-    not, *metadata*'s tag set gets ``signal_quality = "noise"`` and keeps every
-    other facet; a tag set that is not a mapping is replaced by one holding
-    only the demotion. Returns whether it changed *metadata*.
+    not, *metadata*'s tag set gets ``signal_quality = "noise"`` and the stored
+    :data:`_DEMOTION_STAMP_KEYS` exactly as stored (absent when absent), and
+    keeps every other facet; a tag set that is not a mapping is replaced by
+    one holding only the demotion and its stamps. Returns whether it changed
+    *metadata*.
 
     No stored record says who wrote the ``noise``: ``apply_noise_tags`` writes
     the value and two freshness stamps the classifier refresh also writes, and
@@ -875,10 +885,21 @@ def _keep_stored_demotion(metadata: dict[str, Any], prior_bag: dict[str, Any]) -
         and tags.get(SIGNAL_QUALITY_FACET) == NOISE_SIGNAL_QUALITY
     ):
         return False
-    metadata["content_tags"] = {
+    kept: dict[str, Any] = {
         **(tags if isinstance(tags, dict) else {}),
         SIGNAL_QUALITY_FACET: NOISE_SIGNAL_QUALITY,
     }
+    # The stored stamps travel with the value, exactly: present or absent.
+    # ``classify backfill`` reads a missing or new ``classified_at`` as the
+    # row's freshness, so a dropped stamp (frontmatter tags, a move without
+    # the classifier) made the kept row stale at once, and the classifier's
+    # own stamp on a move would date the demotion to the move.
+    for key in _DEMOTION_STAMP_KEYS:
+        if key in prior_tags:
+            kept[key] = prior_tags[key]
+        else:
+            kept.pop(key, None)
+    metadata["content_tags"] = kept
     return True
 
 
