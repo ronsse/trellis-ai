@@ -109,7 +109,9 @@ class TestOperation:
         # /commands/batch cannot mint, revoke or update a key)
         # + RETENTION_ARCHIVE (archive one named document, clearing any
         # superseded stamp that names it as successor, #1358)
-        assert len(Operation) == 37
+        # + CONTENT_TAGS_LIFT_NOISE (an operator lifts one document's noise
+        # demotion, #1456; admin-only on the generic surfaces)
+        assert len(Operation) == 38
 
 
 class TestCommand:

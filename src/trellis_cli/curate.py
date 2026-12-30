@@ -735,6 +735,72 @@ def archive(
         raise typer.Exit(code=refusal_exit_code(result))
 
 
+@curate_app.command("lift-noise")
+def lift_noise(
+    doc_id: str = typer.Argument(..., help="Id of the demoted document."),
+    reason: str = typer.Option(
+        ..., "--reason", help="Audit-trail justification (required, non-empty)"
+    ),
+    requested_by: str = typer.Option(
+        "cli:lift-noise", "--by", help="Audit-trail identifier for the caller."
+    ),
+    output_format: str = typer.Option("text", "--format", help="Output format"),
+) -> None:
+    """Lift one document's noise demotion via the governed mutation pipeline.
+
+    Sets ``content_tags.signal_quality`` from ``noise`` to ``standard`` and
+    stamps ``classified_at`` / ``importance_scored_at``, metadata-only (the
+    row's ``updated_at`` is kept), on the document and on its vector row; a
+    parent's chunk rows that read ``noise`` are lifted with it. A corpus
+    re-sync never lifts a demotion itself (#1456), and frontmatter
+    ``signal_quality: standard`` does not override a stored ``noise``; this is
+    the way out. A document that is not ``noise`` is refused and nothing is
+    written. The JSON carries ``lifted_chunk_ids`` and ``vector_mirror`` from
+    the CONTENT_TAGS_NOISE_LIFTED event, each ``null`` when no event records it.
+    """
+    registry = _get_registry()
+    cmd = Command(
+        operation=Operation.CONTENT_TAGS_LIFT_NOISE,
+        args={"doc_id": doc_id, "reason": reason},
+        target_id=doc_id,
+        target_type="document",
+        requested_by=requested_by,
+    )
+    result = build_curate_executor(
+        registry,
+        clearance="restricted",  # trusted: operator CLI
+    ).execute(cmd)
+
+    refused = result.status in (CommandStatus.FAILED, CommandStatus.REJECTED)
+    if output_format == "json":
+        record = _event_record(
+            registry, EventType.CONTENT_TAGS_NOISE_LIFTED, result.command_id
+        )
+        emit_json(
+            {
+                "status": result.status.value,
+                "command_id": result.command_id,
+                "doc_id": doc_id,
+                "message": result.message,
+                "warnings": list(result.warnings),
+                **_record_keys(record, _LIFT_NOISE_KEYS),
+            }
+        )
+    elif refused:
+        console.print(f"[red]{escape(result.message)}[/red]", soft_wrap=True)
+        _print_warnings(result.warnings)
+    else:
+        console.print(f"[green]✓[/green] {escape(result.message)}", soft_wrap=True)
+        _print_warnings(result.warnings)
+    if refused:
+        raise typer.Exit(code=refusal_exit_code(result))
+
+
+#: The ``CONTENT_TAGS_NOISE_LIFTED`` payload keys ``curate lift-noise --format
+#: json`` reports.
+_LIFT_NOISE_KEYS = ("signal_quality", "lifted_chunk_ids", "vector_mirror")
+
+
 #: The ``RETENTION_RESTORED`` payload keys ``curate restore --format json``
 #: reports.
 _RESTAMP_KEYS = ("restamped", "restamp_skipped", "restamp_notes")

@@ -19,6 +19,7 @@ from trellis.mutate.handlers.classify_rules import (
     ClassifyRuleApplyHandler,
     ClassifyRuleRevokeHandler,
 )
+from trellis.mutate.handlers.content_tags import ContentTagsLiftNoiseHandler
 from trellis.mutate.handlers.corrections import (
     CorrectionApplyStartHandler,
     CorrectionProposeHandler,
@@ -66,7 +67,8 @@ def create_curate_handlers(
     ``clearance`` is the caller's document clearance; the handlers that decide
     a document's label (``evidence.ingest``, ``classification.set``) refuse
     against it, ``retention.archive`` reads the document it names and every
-    row it un-supersedes at it, ``retention.restore`` reads every target it
+    row it un-supersedes at it, ``content_tags.lift_noise`` reads the document
+    it names and its chunk rows at it, ``retention.restore`` reads every target it
     re-stamps at it, and the graph writers that keep an
     ``evidence_ref`` (``entity.create``, ``entity.update``,
     ``observation.record``) read the document it names at that clearance. The
@@ -106,6 +108,9 @@ def create_curate_handlers(
             registry, clearance=clearance
         ),
         Operation.RETENTION_ARCHIVE: RetentionArchiveHandler(
+            registry, clearance=clearance
+        ),
+        Operation.CONTENT_TAGS_LIFT_NOISE: ContentTagsLiftNoiseHandler(
             registry, clearance=clearance
         ),
     }

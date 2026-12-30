@@ -29,6 +29,8 @@ from trellis.classify.refresh import reclassify_stale
 from trellis.core.document_write import put_document
 from trellis.ingest_corpus.models import chunk_doc_id, corpus_doc_id
 from trellis.ingest_corpus.sync import sync_corpus
+from trellis.mutate import build_curate_executor
+from trellis.mutate.commands import Command, CommandStatus, Operation
 from trellis.retrieve.builder_factory import build_pack_builder
 from trellis.retrieve.embed_ingest_hook import EMBED_ON_INGEST_FLAG
 from trellis.stores.registry import StoreRegistry
@@ -483,3 +485,62 @@ class TestOnlyNoiseIsKept:
             "signal_quality": "noise",
             **{key: demoted[key] for key in STAMPS},
         }
+
+
+def _lift(registry: StoreRegistry, doc_id: str) -> None:
+    result = build_curate_executor(registry, clearance="restricted").execute(
+        Command(
+            operation=Operation.CONTENT_TAGS_LIFT_NOISE,
+            args={"doc_id": doc_id, "reason": "the author reviewed it"},
+            requested_by="test",
+        )
+    )
+    assert result.status is CommandStatus.SUCCESS, result.message
+
+
+class TestGovernedLift:
+    """``content_tags.lift_noise`` is the way out, and a re-sync respects it."""
+
+    def test_frontmatter_standard_does_not_lift_but_the_command_does(
+        self, tmp_path: Path, semantic: None
+    ) -> None:
+        registry = _registry(tmp_path)
+        noisy = "---\ncontent_tags:\n  signal_quality: noise\n---\n" + PLAIN
+        standard = "---\ncontent_tags:\n  signal_quality: standard\n---\n" + PLAIN
+        root = _vault(tmp_path, noisy)
+        _sync(registry, root)
+        (root / NOTE).write_text(standard, encoding="utf-8")
+        assert _sync(registry, root)["demotions_kept"] == 1
+        assert _quality(registry, NOTE_ID) == "noise"  # pinned: frontmatter loses
+
+        _lift(registry, NOTE_ID)
+        assert _quality(registry, NOTE_ID) == "standard"
+        assert _vector_quality(registry, NOTE_ID) == "standard"
+        served, _ = _pack(registry)
+        assert NOTE_ID in served
+
+        (root / NOTE).write_text(standard + "More.\n", encoding="utf-8")
+        counts = _sync(registry, root)
+        assert counts["updated"] == 1
+        assert counts["demotions_kept"] == 0
+        assert _quality(registry, NOTE_ID) == "standard"
+
+        # The note's own frontmatter can still demote it.
+        (root / NOTE).write_text(noisy + "Again.\n", encoding="utf-8")
+        _sync(registry, root)
+        assert _quality(registry, NOTE_ID) == "noise"
+
+    def test_a_lifted_loop_demotion_stays_lifted_across_a_move(
+        self, tmp_path: Path
+    ) -> None:
+        registry = _registry(tmp_path)
+        root = _vault(tmp_path, PLAIN)
+        _sync(registry, root)
+        _demote(registry, NOTE_ID)
+        _lift(registry, NOTE_ID)
+        (root / "archive").mkdir()
+        (root / NOTE).rename(root / MOVED)
+        counts = _sync(registry, root)
+        assert counts["moved"] == 1
+        assert counts["demotions_kept"] == 0
+        assert _quality(registry, MOVED_ID) != "noise"
