@@ -131,6 +131,47 @@ def test_a_session_boost_too_small_to_cross_moves_nothing(
     assert report.newly_served == 0
 
 
+def test_session_alone_lifts_only_the_own_session_capture(
+    stores: tuple[SQLiteEventLog, SQLiteDocumentStore],
+) -> None:
+    """Project boost 1: OWN (x1.5) crosses k1; OTHER stays cut."""
+    log, docs = stores
+    seed_affinity(log, docs)
+    report = replay_affinity(log, document_store=docs, project_boost=1.0)
+    assert report.own_session_cut_to_served == 1
+    # OWN is also own-project; OTHER, own-project only, is not lifted.
+    assert report.own_project_cut_to_served == 1
+    assert report.newly_served == 1
+    # OWN, k1, k2 served; k3 cut. OWN was never shown, so it is unjudged.
+    assert report.counterfactual.unjudged_items == 1
+    assert report.counterfactual.unhelpful_items == 1
+
+
+def test_a_cited_pointer_counts_in_items_not_in_helpful_tokens(
+    stores: tuple[SQLiteEventLog, SQLiteDocumentStore],
+) -> None:
+    """One body, then pointers: ``k2`` (unhelpful) is a pointer as built."""
+    from trellis.retrieve.disclosure import DisclosureConfig
+
+    log, docs = stores
+    seed_affinity(
+        log, docs, disclosure=DisclosureConfig(mode="graduated", body_items=1)
+    )
+    report = replay_affinity(log, document_store=docs)
+    assert report.replayed_packs == 1, report.unmodelled_reasons
+    base = report.baseline
+    assert (base.body_items, base.pointer_items) == (1, 2)
+    assert base.unhelpful_items == 1
+    assert base.unhelpful_tokens == 0
+    assert base.helpful_tokens == 100
+    assert base.unjudged_tokens == base.tokens - 100
+    # OWN becomes the one body; k1 (helpful) falls to a pointer.
+    cf = report.counterfactual
+    assert cf.helpful_items == 1
+    assert cf.helpful_tokens == 0
+    assert report.body_to_pointer == 1
+
+
 def test_unit_boosts_reproduce_the_baseline(
     stores: tuple[SQLiteEventLog, SQLiteDocumentStore],
 ) -> None:

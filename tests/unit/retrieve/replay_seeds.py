@@ -430,6 +430,7 @@ def seed_affinity(
     session_id: str | None = "sess-own",
     project: str | None = "widget",
     store_captures: bool = True,
+    disclosure: Any = None,
     **builder_kwargs: Any,
 ) -> str:
     """One real flat pack whose budget cuts every session capture; graded.
@@ -470,7 +471,7 @@ def seed_affinity(
         strategies=[strategy],
         reranker=RRFReranker(),
         content_floor=ContentFloorConfig(mode="off"),
-        disclosure=DISCLOSURE_OFF,
+        disclosure=DISCLOSURE_OFF if disclosure is None else disclosure,
         event_log=log,
         project=project,
         **builder_kwargs,
