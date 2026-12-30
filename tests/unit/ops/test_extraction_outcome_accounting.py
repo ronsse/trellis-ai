@@ -479,3 +479,45 @@ def test_a_shared_exception_instance_does_not_hide_a_later_document(
     assert [r["failure_kind"] for r in _failure_rows(registry, "doc-second")] == [
         "extractor_raised"
     ]
+
+
+@pytest.mark.parametrize("tier", [None, "", "quantum"])
+def test_an_extractor_with_no_known_tier_is_recorded_as_llm(
+    registry: StoreRegistry, tier: str | None
+) -> None:
+    """The row's tier falls back to ``llm`` when the extractor names none known."""
+
+    class _Untiered(_RaisingExtractor):
+        pass
+
+    extractor = _Untiered()
+    if tier is None:
+        extractor.tier = None  # type: ignore[assignment]
+    else:
+        extractor.tier = tier
+
+    run_memory_extraction(registry, extractor, "doc-untiered", "t", requested_by="t")
+
+    (row,) = _failure_rows(registry, "doc-untiered")
+    assert (row["failure_kind"], row["extractor_tier"]) == ("extractor_raised", "llm")
+
+
+def test_emit_reports_no_append_without_an_event_log(registry: StoreRegistry) -> None:
+    """``False`` with no event log, ``True`` once a row was appended."""
+    from trellis.extract.telemetry import emit_extraction_failure
+
+    fields: dict[str, Any] = {
+        "extractor_id": "fake",
+        "extractor_tier": "llm",
+        "failure_kind": "extractor_raised",
+        "error_class": "ValueError",
+        "error_excerpt": "fixed text",
+        "document_id": "doc-emit",
+    }
+    assert emit_extraction_failure(event_log=None, **fields) is False
+    assert _failure_rows(registry, "doc-emit") == []
+    assert (
+        emit_extraction_failure(event_log=registry.operational.event_log, **fields)
+        is True
+    )
+    assert len(_failure_rows(registry, "doc-emit")) == 1
