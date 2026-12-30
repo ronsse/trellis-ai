@@ -397,3 +397,100 @@ def copy_with_dedup_rows(source: Any, target: Any) -> None:
             entity_type=event.entity_type,
             payload=payload,
         )
+
+
+#: Session captures for :func:`seed_affinity`: ``(doc_id, session, project)``.
+AFFINITY_CAPTURES = (
+    ("capture:claude-code:00000000000000a1", "sess-own", "widget"),
+    ("capture:claude-code:00000000000000b2", "sess-other", "widget"),
+    ("capture:claude-code:00000000000000c3", "sess-third", "gadget"),
+)
+
+
+def affinity_capture_row(session: str, project: str | None) -> dict[str, Any]:
+    """The metadata the sweep writes on a capture row, project record included."""
+    row: dict[str, Any] = {
+        "session_id": session,
+        "source_system": "claude-code",
+        "source_path": f"session/{session}#0",
+    }
+    if project is not None:
+        row["domain_resolution"] = {
+            "raw": project,
+            "resolved": project,
+            "how": "exact",
+        }
+    return row
+
+
+def seed_affinity(
+    log: Any,
+    docs: Any,
+    *,
+    session_id: str | None = "sess-own",
+    project: str | None = "widget",
+    store_captures: bool = True,
+    disclosure: Any = None,
+    **builder_kwargs: Any,
+) -> str:
+    """One real flat pack whose budget cuts every session capture; graded.
+
+    One keyword list ranks ``k1``, ``k2``, ``k3`` above the three captures of
+    :data:`AFFINITY_CAPTURES`, each item the same size, and the budget fits
+    three. ``k1`` is cited helpful and ``k2`` unhelpful. Returns the pack id.
+    """
+    from unittest.mock import MagicMock
+
+    from trellis.retrieve.disclosure import DISCLOSURE_OFF
+    from trellis.retrieve.excerpts import ContentFloorConfig
+    from trellis.retrieve.pack_builder import PackBuilder
+    from trellis.retrieve.rerankers.rrf import RRFReranker
+    from trellis.retrieve.strategies import SearchStrategy
+    from trellis.schemas.pack import PackBudget, PackItem
+
+    if store_captures:
+        for doc_id, session, doc_project in AFFINITY_CAPTURES:
+            docs.put(
+                doc_id, "a captured memory", affinity_capture_row(session, doc_project)
+            )
+    ids = ["k1", "k2", "k3", *(doc_id for doc_id, _, _ in AFFINITY_CAPTURES)]
+    items = [
+        PackItem(
+            item_id=item_id,
+            item_type="document",
+            excerpt="x" * 396,
+            relevance_score=1.0 - n / 10,
+            strategy_source="keyword",
+        )
+        for n, item_id in enumerate(ids)
+    ]
+    strategy = MagicMock(spec=SearchStrategy)
+    strategy.name = "keyword"
+    strategy.search.return_value = items
+    pack = PackBuilder(
+        strategies=[strategy],
+        reranker=RRFReranker(),
+        content_floor=ContentFloorConfig(mode="off"),
+        disclosure=DISCLOSURE_OFF if disclosure is None else disclosure,
+        event_log=log,
+        project=project,
+        **builder_kwargs,
+    ).build(
+        "q",
+        budget=PackBudget(max_items=50, max_tokens=330),
+        session_id=session_id,
+        clearance="restricted",
+    )
+    log.emit(
+        EventType.FEEDBACK_RECORDED,
+        source="mcp",
+        entity_id=pack.pack_id,
+        payload={
+            "pack_id": pack.pack_id,
+            "helpful_item_ids": ["k1"],
+            "unhelpful_item_ids": ["k2"],
+            "rating": 0.5,
+            "success": True,
+        },
+    )
+    return pack.pack_id

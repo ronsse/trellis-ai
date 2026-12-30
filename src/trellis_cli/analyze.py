@@ -1462,6 +1462,28 @@ def replay(  # noqa: PLR0911, PLR0912, PLR0915 - one flag per arm, dispatched he
             "moves, body/served changes for cited items and the token effect."
         ),
     ),
+    affinity_boost: bool = typer.Option(
+        False,
+        "--affinity-boost",
+        help=(
+            "Report-only: re-rank each pack's recorded candidates with session "
+            "captures from the pack's own session_id scored x--session-boost "
+            "and from its own project x--project-boost, and re-run the walk "
+            "and graduated disclosure: reports coverage on both sides, "
+            "baseline vs counterfactual items and tokens by verdict, and "
+            "own-session/own-project captures moved between cut and served."
+        ),
+    ),
+    session_boost: float | None = typer.Option(
+        None,
+        "--session-boost",
+        help="With --affinity-boost: own-session multiplier (default 1.5).",
+    ),
+    project_boost: float | None = typer.Option(
+        None,
+        "--project-boost",
+        help="With --affinity-boost: own-project multiplier (default 1.15).",
+    ),
     output_format: str = typer.Option("text", "--format", help="Output format"),
     no_meta_trace: bool = typer.Option(
         False,
@@ -1523,8 +1545,16 @@ def replay(  # noqa: PLR0911, PLR0912, PLR0915 - one flag per arm, dispatched he
     ``trellis.retrieve.pack_replay.replay_feedback_prior``. It combines with
     no other option.
 
+    ``--affinity-boost`` is report-only (no serving flag exists): it re-ranks
+    every recorded candidate, lifting session captures whose session or
+    project matches the pack's, as each side's record names it; see
+    ``trellis.retrieve.pack_replay.replay_affinity``. It combines with no
+    other option but ``--session-boost`` and ``--project-boost``.
+
     Examples::
 
+        trellis analyze replay --affinity-boost
+        trellis analyze replay --affinity-boost --session-boost 2 --project-boost 1
         trellis analyze replay --authority-rank
         trellis analyze replay --feedback-prior
         trellis analyze replay --body-items 12
@@ -1536,6 +1566,47 @@ def replay(  # noqa: PLR0911, PLR0912, PLR0915 - one flag per arm, dispatched he
         trellis analyze replay --entity-requires-description
         trellis analyze replay --min-distinct-words 5 --class-prior
     """
+    if affinity_boost or session_boost is not None or project_boost is not None:
+        affinity_refusal = _affinity_refusal(
+            affinity_boost=affinity_boost,
+            boosts={"--session-boost": session_boost, "--project-boost": project_boost},
+            conflicts=[
+                flag
+                for flag, given in (
+                    ("--relevance-cutoff", relevance_cutoff),
+                    ("--semantic-min", semantic_min is not None),
+                    ("--semantic-ratio", semantic_ratio is not None),
+                    ("--evidence-exempt", evidence_exempt),
+                    ("--feedback-prior", feedback_prior),
+                    ("--authority-rank", authority_rank),
+                    ("--class-prior", class_prior),
+                    ("--graph-selection", graph_selection is not None),
+                    ("--excerpt-max-chars", excerpt_max_chars is not None),
+                    ("--body-items", body_items is not None),
+                    ("--max-items", max_items is not None),
+                    ("--no-refill", no_refill),
+                    ("--entity-requires-description", entity_requires_description),
+                    ("--min-distinct-words", min_distinct_words is not None),
+                )
+                if given
+            ],
+        )
+        # The exit sits below the format branch
+        # (``tests/unit/test_format_exit_parity_rule.py``).
+        if affinity_refusal is not None:
+            if output_format == "json":
+                emit_json({"status": "error", "message": affinity_refusal})
+            else:
+                console.print(f"[red]{affinity_refusal}[/red]", soft_wrap=True)
+            raise typer.Exit(code=2)
+        _replay_affinity_command(
+            session_boost=session_boost,
+            project_boost=project_boost,
+            days=days,
+            output_format=output_format,
+            no_meta_trace=no_meta_trace,
+        )
+        return
     if (
         relevance_cutoff
         or semantic_min is not None
@@ -2027,6 +2098,127 @@ def _replay_authority_rank_command(
         print(json.dumps(report.model_dump()))
         return
     _render_authority_rank_replay(report)
+
+
+def _affinity_refusal(
+    *,
+    affinity_boost: bool,
+    boosts: dict[str, float | None],
+    conflicts: list[str],
+) -> str | None:
+    """Why an ``--affinity-boost`` invocation is refused, or ``None``."""
+    if not affinity_boost:
+        return "--session-boost and --project-boost need --affinity-boost"
+    if conflicts:
+        return (
+            f"--affinity-boost cannot be combined with {escape(', '.join(conflicts))}"
+        )
+    for flag, value in boosts.items():
+        if value is not None and not (math.isfinite(value) and value > 0):
+            return f"{flag} must be a finite number above 0"
+    return None
+
+
+def _replay_affinity_command(
+    *,
+    session_boost: float | None,
+    project_boost: float | None,
+    days: int,
+    output_format: str,
+    no_meta_trace: bool,
+) -> None:
+    """The ``--affinity-boost`` arm of ``analyze replay``, already validated."""
+    from trellis.retrieve.pack_replay import (  # noqa: PLC0415
+        DEFAULT_PROJECT_BOOST,
+        DEFAULT_SESSION_BOOST,
+        replay_affinity,
+    )
+
+    event_log = get_event_log()
+    with wrap_cli_meta_analysis(
+        agent_suffix="analyze",
+        analyzer_name="cli.analyze.replay-affinity",
+        disabled=no_meta_trace,
+    ) as _meta_record:
+        report = replay_affinity(
+            event_log,
+            document_store=_get_registry().knowledge.document_store,
+            days=days,
+            session_boost=(
+                DEFAULT_SESSION_BOOST if session_boost is None else session_boost
+            ),
+            project_boost=(
+                DEFAULT_PROJECT_BOOST if project_boost is None else project_boost
+            ),
+        )
+        if _meta_record.enabled and report.attributed_packs > 0:
+            _meta_record.produced_finding(
+                f"pack-replay-affinity-report-d{days}",
+                finding_type="AffinityReplayReport",
+            )
+    if output_format == "json":
+        print(json.dumps(report.model_dump()))
+        return
+    _render_affinity_replay(report)
+
+
+def _render_affinity_replay(report: Any) -> None:
+    """Render an AffinityReplayReport."""
+    console.print(
+        f"[bold]Affinity Replay[/bold] (last {report.window_days} days, "
+        f"n={report.attributed_packs} attributed packs, session x"
+        f"{report.session_boost}, project x{report.project_boost}; report-only)"
+    )
+    console.print(
+        f"  replayed: {report.replayed_packs}   "
+        f"not re-runnable: {report.unmodelled_packs}"
+    )
+    console.print(
+        f"  packs with session / project: {report.packs_with_session} / "
+        f"{report.packs_with_project} (domain_resolution "
+        f"{report.packs_project_from_domain_resolution}, stamp "
+        f"{report.packs_project_from_stamp})"
+    )
+    console.print(
+        f"  candidates: {report.candidates}   captures: "
+        f"{report.capture_candidates} (session known "
+        f"{report.capture_candidates_with_session}, project known "
+        f"{report.capture_candidates_with_project}, unresolved "
+        f"{report.capture_candidates_unresolved})"
+    )
+    console.print(
+        f"  own-session / own-project candidates: "
+        f"{report.own_session_candidates} / {report.own_project_candidates} "
+        f"in {report.packs_with_match} pack(s)"
+    )
+    for label, arm in (
+        ("baseline", report.baseline),
+        ("counterfactual", report.counterfactual),
+    ):
+        console.print(
+            f"  {label + ':':<16}{arm.items} items ({arm.body_items} bodies), "
+            f"{arm.tokens:,} tokens; helpful {arm.helpful_items}/"
+            f"{arm.helpful_tokens:,}, unhelpful {arm.unhelpful_items}/"
+            f"{arm.unhelpful_tokens:,}, unjudged {arm.unjudged_items}/"
+            f"{arm.unjudged_tokens:,} (items/tokens)"
+        )
+    console.print(
+        f"  own-session cut->served / served->cut: "
+        f"{report.own_session_cut_to_served} / {report.own_session_served_to_cut}"
+    )
+    console.print(
+        f"  own-project cut->served / served->cut: "
+        f"{report.own_project_cut_to_served} / {report.own_project_served_to_cut}"
+    )
+    console.print(
+        f"  packs re-ordered: {report.packs_order_changed}   newly served: "
+        f"{report.newly_served} [dim](never judged: unjudged, not a gain)[/dim]"
+    )
+    if report.notes:
+        console.print()
+        for note in report.notes:
+            console.print(f"  [dim]{escape(note)}[/dim]")
+    _print_session_dedup_note(report)
 
 
 def _replay_feedback_prior_command(

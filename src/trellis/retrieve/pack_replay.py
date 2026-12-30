@@ -68,13 +68,16 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from pydantic import Field
 
+from trellis.classify.domain_resolution import normalise_domain
 from trellis.core.base import TrellisModel
+from trellis.core.reserved_doc_ids import is_capture_doc_id, is_sweep_shaped_capture
 from trellis.feedback.attribution import is_sectioned_payload
 from trellis.feedback.pack_rows import has_served_rows, served_rows_from_payload
 from trellis.learning.pack_observations import (
     join_pack_events_with_coverage,
     join_pack_feedback,
 )
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.authority_rank import (
     AUTHORITY_BOOST_KEY,
     AuthorityRankConfig,
@@ -91,6 +94,7 @@ from trellis.retrieve.disclosure import (
     POINTER_LABEL_MAX_CHARS,
     SESSION_DEDUP_POINTER_REPEAT_REASON,
 )
+from trellis.retrieve.effectiveness import _project_keys
 from trellis.retrieve.excerpts import (
     DEFAULT_FLOOR_EXEMPT_ITEM_TYPES,
     EXCERPT_MAX_CHARS,
@@ -3329,8 +3333,543 @@ def replay_feedback_prior(
     return report
 
 
+#: Default multiplier for a capture from the pack's own session: the feedback
+#: prior's ceiling (``1 + strength`` at its code default), the largest factor
+#: any shipped ranking prior applies, so the arm prices an affinity prior no
+#: stronger than one the code already carries.
+DEFAULT_SESSION_BOOST = 1.5
+#: Default multiplier for a capture from the pack's own project: one plus the
+#: authority boost's default weight, the smaller of the two shipped priors,
+#: because a project is a far coarser match than a session.
+DEFAULT_PROJECT_BOOST = 1.15
+
+
+class AffinityArm(TrellisModel):
+    """One side of the affinity replay, summed over the replayed packs.
+
+    Counts are servings per ``(pack_id, item_id)``. Tokens are estimates: a
+    body at its walk charge, a pointer at its recorded or label cost. As in
+    :class:`ReplayArm`, a pointer delivers an id and no substance, so a
+    cited item served as a pointer adds to its verdict's count but its
+    tokens count under ``unjudged_tokens``, never ``helpful_tokens``.
+    """
+
+    items: int = 0
+    body_items: int = 0
+    pointer_items: int = 0
+    tokens: int = 0
+    helpful_items: int = 0
+    helpful_tokens: int = 0
+    unhelpful_items: int = 0
+    unhelpful_tokens: int = 0
+    unjudged_items: int = 0
+    unjudged_tokens: int = 0
+
+
+class AffinityReplayReport(TrellisModel):
+    """What ranking a caller's own-session and own-project captures higher would serve.
+
+    Report-only: no serving flag exists for this. Same population, unit and
+    reproduction checks as :class:`FeedbackPriorReplayReport`: flat,
+    attributed, non-holdout packs, every recorded candidate (served, cut by
+    the token walk or by ``max_items``) re-scored and the two-stage budget
+    and graduated disclosure re-run.
+
+    **Where each side comes from.** The pack's session is its recorded
+    ``session_id``, which the *caller* chose (MCP ``get_context(session_id=)``
+    and its REST and SDK twins); nothing records the Claude Code session the
+    caller ran in, so a match is a plain string equality that holds only for
+    callers who pass that id. The pack's project is the project its
+    ``domain_resolution`` record names, else its ``project`` stamp (stdio MCP
+    only). A capture's session is ``metadata.session_id``, trusted only on a
+    row :func:`~trellis.core.reserved_doc_ids.is_sweep_shaped_capture`
+    accepts, and its project the one its ``domain_resolution`` record names.
+    Both are read from the document store **as it is now**: the store keeps
+    no history and ``rejected_items`` records no metadata. Unknown on either
+    side never counts as a match.
+    """
+
+    window_days: int
+    session_boost: float
+    project_boost: float
+    attributed_packs: int = 0
+    replayed_packs: int = 0
+    unmodelled_packs: int = 0
+    unmodelled_reasons: dict[str, int] = Field(default_factory=dict)
+
+    #: Coverage, over replayed packs. Pack side.
+    packs_with_session: int = 0
+    packs_with_project: int = 0
+    packs_project_from_domain_resolution: int = 0
+    packs_project_from_stamp: int = 0
+    #: Candidate side: every recorded candidate of a replayed pack.
+    candidates: int = 0
+    capture_candidates: int = 0
+    #: Captures whose own row named a session / a project. A capture whose
+    #: row is gone, fails the sweep-shape check or could not be read names
+    #: neither and counts in ``capture_candidates_unresolved``.
+    capture_candidates_with_session: int = 0
+    capture_candidates_with_project: int = 0
+    capture_candidates_unresolved: int = 0
+    #: Candidates known on both sides and equal (each counts once per pack).
+    own_session_candidates: int = 0
+    own_project_candidates: int = 0
+    #: Replayed packs with at least one own-session or own-project candidate.
+    packs_with_match: int = 0
+
+    baseline: AffinityArm = Field(default_factory=AffinityArm)
+    counterfactual: AffinityArm = Field(default_factory=AffinityArm)
+    packs_order_changed: int = 0
+    #: Own-session / own-project captures the re-run admits that the pack cut
+    #: (``cut_to_served``) and the reverse. A capture matching both counts in
+    #: both pairs. A newly admitted capture was never shown, so it is unjudged.
+    own_session_cut_to_served: int = 0
+    own_session_served_to_cut: int = 0
+    own_project_cut_to_served: int = 0
+    own_project_served_to_cut: int = 0
+    #: Candidates the re-run admits that were never served, so never judged.
+    newly_served: int = 0
+    #: Servings that cross the body/pointer line, any verdict.
+    body_to_pointer: int = 0
+    pointer_to_body: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+    #: See :attr:`ReplayReport.session_dedup_note`.
+    session_dedup_note: str = ""
+
+
+@dataclass(frozen=True)
+class _CaptureAffinity:
+    """A capture candidate's own session and project, as its row records them."""
+
+    session_id: str | None
+    project: frozenset[str] | None
+
+
+class _CaptureAffinityLookup:
+    """Read each capture candidate's session and project, once per parent id.
+
+    Only ``capture:`` ids are read; any other item is not a session capture
+    and gets no factor. A chunk resolves to its parent through its id, the
+    fallback :func:`~trellis.retrieve.concentration.parent_id_of` takes, so
+    its own row is never read. A store that raises is caught whole and the
+    capture counts as unresolved, never as a match.
+    """
+
+    def __init__(self, document_store: DocumentStore | None) -> None:
+        self._store = document_store
+        self._by_parent: dict[str, _CaptureAffinity | None] = {}
+
+    @staticmethod
+    def parent_of(item_id: str) -> str | None:
+        """The capture parent id ``item_id`` serves, or ``None`` if not a capture."""
+        parent = parent_id_of(item_id, None) if _is_chunk_id(item_id) else item_id
+        return parent if is_capture_doc_id(parent) else None
+
+    def lookup(self, parent_id: str) -> _CaptureAffinity | None:
+        """The capture's affinity, or ``None`` when its row cannot say."""
+        if parent_id not in self._by_parent:
+            self._by_parent[parent_id] = self._resolve(parent_id)
+        return self._by_parent[parent_id]
+
+    def _resolve(self, parent_id: str) -> _CaptureAffinity | None:
+        if self._store is None:
+            return None
+        try:
+            doc = self._store.get(parent_id)
+        except Exception:  # advisory; one unreadable row must not abort a replay
+            logger.warning("affinity_replay_capture_read_failed")
+            return None
+        metadata = doc.get("metadata") if isinstance(doc, Mapping) else None
+        if not isinstance(metadata, Mapping):
+            return None
+        session = (
+            metadata.get("session_id")
+            if is_sweep_shaped_capture(parent_id, metadata)
+            else None
+        )
+        return _CaptureAffinity(
+            session_id=session if isinstance(session, str) and session else None,
+            project=_project_keys(metadata.get(DOMAIN_RESOLUTION_KEY)),
+        )
+
+
+def _pack_project(payload: Mapping[str, Any]) -> tuple[frozenset[str] | None, str]:
+    """The pack's project keys and where they came from (``""`` when unknown)."""
+    keys = _project_keys(payload.get(DOMAIN_RESOLUTION_KEY))
+    if keys is not None:
+        return keys, "domain_resolution"
+    stamp = payload.get("project")
+    if isinstance(stamp, str) and normalise_domain(stamp):
+        return frozenset({normalise_domain(stamp)}), "stamp"
+    return None, ""
+
+
+def _tally_arm(
+    arm: dict[str, int], by_id: Mapping[str, _Candidate], states: Mapping[str, int]
+) -> None:
+    for item_id, state in states.items():
+        candidate = by_id[item_id]
+        tokens = _state_tokens(candidate, state)
+        body = state == _BODY
+        arm["items"] = arm.get("items", 0) + 1
+        arm["body_items" if body else "pointer_items"] = (
+            arm.get("body_items" if body else "pointer_items", 0) + 1
+        )
+        arm["tokens"] = arm.get("tokens", 0) + tokens
+        verdict = candidate.verdict
+        arm[f"{verdict}_items"] = arm.get(f"{verdict}_items", 0) + 1
+        bucket = verdict if body else "unjudged"
+        arm[f"{bucket}_tokens"] = arm.get(f"{bucket}_tokens", 0) + tokens
+
+
+@dataclass
+class _AffinityTally:
+    replayed: int = 0
+    unmodelled_reasons: dict[str, int] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    baseline: dict[str, int] = field(default_factory=dict)
+    counterfactual: dict[str, int] = field(default_factory=dict)
+
+    def unmodelled(self, reason: str) -> None:
+        self.unmodelled_reasons[reason] = self.unmodelled_reasons.get(reason, 0) + 1
+
+    def add(self, key: str, n: int = 1) -> None:
+        self.counts[key] = self.counts.get(key, 0) + n
+
+
+def _replay_affinity_pack(  # noqa: PLR0911, PLR0912, PLR0915 - one guard per refusal
+    payload: Mapping[str, Any],
+    rows: list[Mapping[str, Any]],
+    verdicts: tuple[set[str], set[str]],
+    lookup: _CaptureAffinityLookup,
+    boosts: tuple[float, float],
+    tally: _AffinityTally,
+) -> None:
+    if _is_index_pack(payload):
+        tally.unmodelled("index_pack")
+        return
+    if _adjusted_on_build(payload, rows):
+        tally.unmodelled("already_adjusted")
+        return
+    rejected_rows = [
+        r for r in (payload.get("rejected_items") or []) if isinstance(r, Mapping)
+    ]
+    plan = _plan_refill(payload, rejected_rows, set(), verdicts)
+    if isinstance(plan, str):
+        tally.unmodelled(plan)
+        return
+    if any(c.withheld_after_walk for c in plan.candidates):
+        tally.unmodelled("pointer_repeat_withheld")
+        return
+    row_by_id = {r["item_id"]: r for r in rows if isinstance(r.get("item_id"), str)}
+    rejected_score = {
+        r["item_id"]: r.get("relevance_score")
+        for r in rejected_rows
+        if isinstance(r.get("item_id"), str)
+        and r.get("reason") in ("token_budget", "max_items")
+    }
+    pool = [*plan.candidates, *plan.cut]
+    base: dict[str, float] = {}
+    for candidate in pool:
+        row = row_by_id.get(candidate.item_id) if candidate.included else None
+        if row is not None:
+            score = _served_base_score(row)
+            if score is None:
+                tally.unmodelled("no_rrf_score")
+                return
+        else:
+            raw = rejected_score.get(candidate.item_id)
+            if not isinstance(raw, int | float) or not math.isfinite(raw):
+                tally.unmodelled("candidate_unscored")
+                return
+            score = float(raw)
+        base[candidate.item_id] = score
+
+    recorded = [c.item_id for c in pool]
+    if sorted(recorded, key=lambda i: -base[i]) != recorded:
+        tally.unmodelled("order_not_reproduced")
+        return
+    body_items = _body_items(payload)
+    old_admitted = {c.item_id for c in plan.candidates if c.included}
+    pointers = _served_pointer_ids(payload)
+    old_order_admitted = [i for i in recorded if i in old_admitted]
+    exempt = {
+        item_id
+        for position, item_id in enumerate(old_order_admitted)
+        if body_items is not None and position >= body_items and item_id not in pointers
+    }
+    old_states = _states(recorded, old_admitted, body_items, exempt)
+    if {i for i, s in old_states.items() if s == _POINTER} != set(pointers):
+        tally.unmodelled("pointers_not_reproduced")
+        return
+
+    tally.replayed += 1
+    raw_session = payload.get("session_id")
+    pack_session = raw_session if isinstance(raw_session, str) and raw_session else None
+    pack_project, project_source = _pack_project(payload)
+    if pack_session is not None:
+        tally.add("packs_with_session")
+    if pack_project is not None:
+        tally.add("packs_with_project")
+        tally.add(f"packs_project_from_{project_source}")
+
+    session_boost, project_boost = boosts
+    own_session: set[str] = set()
+    own_project: set[str] = set()
+    tally.add("candidates", len(recorded))
+    for item_id in recorded:
+        parent = lookup.parent_of(item_id)
+        if parent is None:
+            continue
+        tally.add("capture_candidates")
+        affinity = lookup.lookup(parent)
+        if affinity is None:
+            tally.add("capture_candidates_unresolved")
+            continue
+        if affinity.session_id is not None:
+            tally.add("capture_candidates_with_session")
+            if affinity.session_id == pack_session:
+                own_session.add(item_id)
+        if affinity.project is not None:
+            tally.add("capture_candidates_with_project")
+            if pack_project is not None and not affinity.project.isdisjoint(
+                pack_project
+            ):
+                own_project.add(item_id)
+    tally.add("own_session_candidates", len(own_session))
+    tally.add("own_project_candidates", len(own_project))
+    if own_session or own_project:
+        tally.add("packs_with_match")
+
+    def factor(item_id: str) -> float:
+        # Serving's rule for every shipped prior: a score not above 0 is
+        # never scaled.
+        if base[item_id] <= 0:
+            return 1.0
+        out = 1.0
+        if item_id in own_session:
+            out *= session_boost
+        if item_id in own_project:
+            out *= project_boost
+        return out
+
+    by_id = {c.item_id: c for c in pool}
+    new_order = sorted(recorded, key=lambda i: -(base[i] * factor(i)))
+    new_admitted = _walk([by_id[i] for i in new_order], plan.budget, plan.max_items)
+    new_states = _states(new_order, new_admitted, body_items, exempt)
+    if [i for i in new_order if i in new_admitted] != old_order_admitted:
+        tally.add("order_changed")
+    tally.add("newly_served", len(new_admitted - old_admitted))
+    _tally_arm(tally.baseline, by_id, old_states)
+    _tally_arm(tally.counterfactual, by_id, new_states)
+    for label, matched in (("own_session", own_session), ("own_project", own_project)):
+        for item_id in matched:
+            was, now = item_id in old_admitted, item_id in new_admitted
+            if now and not was:
+                tally.add(f"{label}_cut_to_served")
+            elif was and not now:
+                tally.add(f"{label}_served_to_cut")
+    for item_id, old in old_states.items():
+        new = new_states.get(item_id, _DROPPED)
+        if new in (old, _DROPPED):
+            continue
+        tally.add("body_to_pointer" if old == _BODY else "pointer_to_body")
+
+
+def _affinity_notes(
+    *,
+    attributed_packs: int,
+    tally: _AffinityTally,
+    session_boost: float,
+    project_boost: float,
+    store_read: bool,
+) -> list[str]:
+    c = tally.counts
+    notes = [
+        (
+            "Counterfactual over the SAME packs and the SAME citations: a "
+            "session capture from the pack's own session is scored x"
+            f"{session_boost}, one from its own project x{project_boost}, "
+            "both when both hold. No serving flag exists for this; it is "
+            "report-only."
+        ),
+        (
+            "The pack's session is the session_id its caller passed, not the "
+            "Claude Code session it ran in, which no event records: a capture "
+            "matches only when a caller passed that same id. Unknown on either "
+            "side never counts as a match."
+        ),
+        (
+            "A capture's session and project are read from its document row "
+            "as it is now (the store keeps no history; rejected_items records "
+            "no metadata). Only candidates the walk or the max_items cut saw "
+            "are in the pool: one withheld earlier (session dedup, noise, "
+            "archived, superseded, class prior) cannot be replayed."
+        ),
+        (
+            f"{c.get('newly_served', 0)} newly served candidate(s) were never "
+            "shown, so nobody judged them: they are unjudged in the "
+            "counterfactual, which is not a gain."
+        ),
+    ]
+    if not store_read:
+        notes.append(
+            "No document store was given, so no capture's session or project "
+            "is known and nothing can match."
+        )
+    if attributed_packs < MIN_ATTRIBUTED_PACKS:
+        notes.append(
+            f"{attributed_packs} attributed pack(s) is below the "
+            f"{MIN_ATTRIBUTED_PACKS}-pack minimum every other ratio in "
+            "`analyze value` is held to; read these counts as raw tallies."
+        )
+    for reason, count in sorted(tally.unmodelled_reasons.items()):
+        notes.append(
+            f"{count} pack(s) {_FEEDBACK_PRIOR_UNMODELLED.get(reason, reason)}; "
+            "they are not re-run and count as unmodelled."
+        )
+    return notes
+
+
+def replay_affinity(
+    event_log: EventLog,
+    *,
+    document_store: DocumentStore | None,
+    days: int = 30,
+    limit: int = _DEFAULT_EVENT_LIMIT,
+    session_boost: float = DEFAULT_SESSION_BOOST,
+    project_boost: float = DEFAULT_PROJECT_BOOST,
+) -> AffinityReplayReport:
+    """Price ranking own-session and own-project session captures higher.
+
+    Args:
+        event_log: Operational log holding ``PACK_ASSEMBLED`` and
+            ``FEEDBACK_RECORDED``. Read only; holdout packs and the feedback
+            naming them are dropped by the join.
+        document_store: Where each capture candidate's session and project
+            are read. Read only. ``None`` reads nothing and matches nothing.
+        days: Look-back window, matching ``trellis analyze value``.
+        limit: Per-event-type scan limit.
+        session_boost: Multiplier for an own-session capture.
+        project_boost: Multiplier for an own-project capture.
+
+    Returns:
+        An :class:`AffinityReplayReport`; its ``notes`` say what this arm
+        cannot measure.
+
+    Raises:
+        ValueError: when a boost is not a finite number above 0.
+    """
+    for name, value in (
+        ("session_boost", session_boost),
+        ("project_boost", project_boost),
+    ):
+        if not (math.isfinite(value) and value > 0):
+            msg = f"{name} must be a finite number above 0, got {value!r}"
+            raise ValueError(msg)
+    since = datetime.now(tz=UTC) - timedelta(days=days)
+    feedback_events, pack_payloads, _ = join_pack_feedback(
+        event_log, since=since, limit=limit
+    )
+    flat_packs = {
+        pack_id: payload
+        for pack_id, payload in pack_payloads.items()
+        if has_served_rows(payload) and not is_sectioned_payload(payload)
+    }
+    verdicts = collect_pack_verdicts(feedback_events, flat_packs)
+    helpful_by_pack = verdicts["helpful"]
+    unhelpful_by_pack = verdicts["unhelpful"]
+    attributed = sorted(set(helpful_by_pack) | set(unhelpful_by_pack))
+
+    lookup = _CaptureAffinityLookup(document_store)
+    tally = _AffinityTally()
+    dedup_packs = 0
+    for pack_id in attributed:
+        payload = flat_packs[pack_id]
+        rows = [
+            served.row
+            for served in served_rows_from_payload(
+                pack_id, payload, include_sectioned=False, include_holdout=True
+            )
+            if served.item_id is not None
+        ]
+        replayed_before = tally.replayed
+        _replay_affinity_pack(
+            payload,
+            rows,
+            (
+                helpful_by_pack.get(pack_id, set()),
+                unhelpful_by_pack.get(pack_id, set()),
+            ),
+            lookup,
+            (session_boost, project_boost),
+            tally,
+        )
+        if tally.replayed > replayed_before and _has_session_dedup(payload):
+            dedup_packs += 1
+
+    c = tally.counts
+    report = AffinityReplayReport(
+        window_days=days,
+        session_boost=session_boost,
+        project_boost=project_boost,
+        attributed_packs=len(attributed),
+        replayed_packs=tally.replayed,
+        unmodelled_packs=sum(tally.unmodelled_reasons.values()),
+        unmodelled_reasons=dict(sorted(tally.unmodelled_reasons.items())),
+        packs_with_session=c.get("packs_with_session", 0),
+        packs_with_project=c.get("packs_with_project", 0),
+        packs_project_from_domain_resolution=c.get(
+            "packs_project_from_domain_resolution", 0
+        ),
+        packs_project_from_stamp=c.get("packs_project_from_stamp", 0),
+        candidates=c.get("candidates", 0),
+        capture_candidates=c.get("capture_candidates", 0),
+        capture_candidates_with_session=c.get("capture_candidates_with_session", 0),
+        capture_candidates_with_project=c.get("capture_candidates_with_project", 0),
+        capture_candidates_unresolved=c.get("capture_candidates_unresolved", 0),
+        own_session_candidates=c.get("own_session_candidates", 0),
+        own_project_candidates=c.get("own_project_candidates", 0),
+        packs_with_match=c.get("packs_with_match", 0),
+        baseline=AffinityArm(**tally.baseline),
+        counterfactual=AffinityArm(**tally.counterfactual),
+        packs_order_changed=c.get("order_changed", 0),
+        own_session_cut_to_served=c.get("own_session_cut_to_served", 0),
+        own_session_served_to_cut=c.get("own_session_served_to_cut", 0),
+        own_project_cut_to_served=c.get("own_project_cut_to_served", 0),
+        own_project_served_to_cut=c.get("own_project_served_to_cut", 0),
+        newly_served=c.get("newly_served", 0),
+        body_to_pointer=c.get("body_to_pointer", 0),
+        pointer_to_body=c.get("pointer_to_body", 0),
+        notes=_affinity_notes(
+            attributed_packs=len(attributed),
+            tally=tally,
+            session_boost=session_boost,
+            project_boost=project_boost,
+            store_read=document_store is not None,
+        ),
+        session_dedup_note=_session_dedup_note(
+            dedup_packs=dedup_packs,
+            newly_pointer=c.get("body_to_pointer", 0),
+            newly_body=c.get("pointer_to_body", 0),
+        ),
+    )
+    logger.debug(
+        "pack_value_affinity_replayed",
+        window_days=days,
+        attributed_packs=report.attributed_packs,
+        replayed_packs=report.replayed_packs,
+    )
+    return report
+
+
 __all__ = [
+    "DEFAULT_PROJECT_BOOST",
+    "DEFAULT_SESSION_BOOST",
     "EXCERPT_MAX_CHARS",
+    "AffinityArm",
+    "AffinityReplayReport",
     "AuthorityRankReplayReport",
     "SUBSTANCE_BASIS_AS_SERVED",
     "SUBSTANCE_BASIS_CURRENT_STATE",
@@ -3342,6 +3881,7 @@ __all__ = [
     "ReplayReport",
     "SubstanceReplayReport",
     "SubstanceTally",
+    "replay_affinity",
     "replay_authority_rank",
     "replay_class_prior",
     "replay_feedback_prior",
