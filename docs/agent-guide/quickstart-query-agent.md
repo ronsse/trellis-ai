@@ -45,7 +45,7 @@ Loading demo data...
   + 3 precedents
   + 20 cold-start entities (20 edges) via extractor path
 
-Done! Loaded 106 items into the knowledge graph.
+Done! Loaded 66 items into the knowledge graph.
 ```
 
 Two layers of demo data land:

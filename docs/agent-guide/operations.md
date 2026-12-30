@@ -9053,7 +9053,7 @@ Or install via ClawHub:
 clawhub install trellis-ai
 ```
 
-After restarting OpenClaw, the agent has access to all 16 macro tools above. See [`examples/integrations/openclaw/`](../../examples/integrations/openclaw/) for the full setup guide and skill definition.
+After restarting OpenClaw, the agent has access to all 20 macro tools above. See [`examples/integrations/openclaw/`](../../examples/integrations/openclaw/) for the full setup guide and skill definition.
 
 ---
 

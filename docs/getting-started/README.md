@@ -29,14 +29,14 @@ A **structured experience store for AI agents**. Three jobs:
 2. **Build a knowledge graph** of typed entities and relationships.
 3. **Retrieve token-budgeted context packs** before the agent starts new work.
 
-Agents use it via an MCP server (16 macro tools), a REST API, a Python SDK, or a CLI. Same data underneath, four interfaces on top.
+Agents use it via an MCP server (20 tools), a REST API, a Python SDK, or a CLI. Same data underneath, four interfaces on top.
 
 ## 60-second quickstart
 
 ```bash
 pip install -e ".[dev]"        # or: pip install trellis-ai
 trellis admin init             # creates ~/.trellis/config.yaml + SQLite stores
-trellis demo load              # seeds 106 realistic items (optional but recommended)
+trellis demo load              # seeds 66 realistic items (optional but recommended)
 trellis admin stats            # confirm everything wired up
 ```
 

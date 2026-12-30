@@ -261,8 +261,9 @@ pass "exit 0, config, data_dir and stores_dir present"
 QUICKSTART_HOME="${HOME}"
 
 # --------------------------------------------------------- README sequence
-# README.md "Quickstart": init, demo load, serve (see the server step), then the
-# four retrieve commands, here with --format json where the command takes it.
+# README.md "Try it": init, demo load, retrieve pack, serve (see the server step).
+# The other three retrieve commands run on the same demo store, with --format json
+# where the command takes it.
 step "readme: admin init"
 fresh_home readme
 run "${TRELLIS}" admin init --format json
