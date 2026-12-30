@@ -17,6 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tests.cli_output import plain
+from trellis.classify.feedback import apply_noise_tags
 from trellis.ingest_corpus.handlers.markdown import RESERVED_FRONTMATTER_KEYS
 from trellis.ingest_corpus.models import corpus_doc_id
 from trellis.ingest_corpus.sync import RESERVED_OPERATOR_TAG_KEYS
@@ -148,3 +149,27 @@ def test_the_dry_run_json_carries_the_demotion_count(vault: Path) -> None:
     )
     assert result.exit_code == 0
     assert json.loads(result.stdout.strip())["counts"]["demotions_kept"] == 0
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_text_output_names_a_kept_demotion(vault: Path, dry_run: bool) -> None:
+    (vault / "note.md").write_text(
+        "---\ncontent_tags:\n  domain: [orders-api]\n---\nBody about pangolins.\n"
+    )
+    assert runner.invoke(app, _args(vault, "json")).exit_code == 0
+    _reset_registry()
+    registry = _get_registry()
+    doc_id = corpus_doc_id("corpus", "note.md")
+    apply_noise_tags(
+        [doc_id], registry.knowledge.document_store, registry.knowledge.vector_store
+    )
+    (vault / "note.md").write_text(
+        "---\ncontent_tags:\n  domain: [orders-api]\n---\nBody, edited.\n"
+    )
+    _reset_registry()
+    result = runner.invoke(
+        app, ["ingest", "corpus", str(vault), *(["--dry-run"] if dry_run else [])]
+    )
+    assert result.exit_code == 0, result.output
+    verb = "would keep" if dry_run else "kept"
+    assert f"demotions {verb} 1" in " ".join(plain(result.output).split())

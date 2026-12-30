@@ -1749,7 +1749,7 @@ trellis ingest corpus <path> [--source-system corpus] [--domain X] \
 | `path` | — | Directory (or single file) to ingest |
 | `--source-system` | `corpus` | Corpus namespace — part of every `doc_id` (`corpus:<source_system>:<sha1(relpath)>`); the classification layer keys on it (e.g. `obsidian`) |
 | `--domain` | — | Domain tag applied to every written document |
-| `--tag k=v` | — | Extra metadata (repeatable) |
+| `--tag k=v` | — | Extra metadata (repeatable). A reserved key is refused with exit `2` in either `--format`, and nothing is written: the frontmatter-reserved keys below, the governed pointer keys (`lifecycle`, `evidence_ref`, `correction_proposal_id`, `correction_of`, `correction_evidence_uri`, `domain_resolution`) and `content_tags` ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)); the JSON names them in `refused` |
 | `--include` | all files | Glob filter over relative paths (repeatable) |
 | `--dry-run` | off | Report the full plan (files, chunk counts, skips) without writing |
 | `--prune` | off | Delete documents whose source file is gone; one it cannot check is kept and the run exits `5` (see *Pruning fails closed*) |
@@ -1775,6 +1775,16 @@ So a note cannot archive or supersede itself or name an evidence document by
 frontmatter, and a re-sync keeps a `lifecycle` a governed path stored on the row.
 A re-sync merges the stored metadata under the new, so a top-level key a row
 stored before a key was reserved stays until the row is rewritten without it.
+**A sync never lifts a noise demotion** ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)):
+when the parent row a file replaces (its own on an edit, the old path's on a
+move) stores `content_tags.signal_quality = "noise"`, the new row keeps it
+whatever the frontmatter `content_tags`, the classifier or a move would have
+written; the other facets are this run's. No stored record tells a demotion
+`analyze apply-noise-tags` wrote from one a note's frontmatter once declared, so
+both are kept. A write that changes the stored value away from `noise` is not
+undone. `counts.demotions_kept` reports how many parent rows a run kept (on
+`--dry-run`, would keep). A chunk whose bytes change still takes its parent's
+tags, and a moved file's chunks are rebuilt from the parent.
 Cross-file near-duplicates are warned about in the report, never
 skipped. Every new/changed file emits `MEMORY_STORED`; each run emits a
 `CORPUS_SYNCED` summary event.
@@ -1854,7 +1864,7 @@ trellis ingest conversations <path> [--source-system claude-ai] \
 |--------|---------|-------------|
 | `path` | — | A `conversations.json`, the `.zip` export containing it, or a directory holding it |
 | `--source-system` | `claude-ai` | Corpus namespace — part of every `doc_id` |
-| `--domain` / `--tag k=v` | — | Metadata applied to every written document |
+| `--domain` / `--tag k=v` | — | Metadata applied to every written document; `--tag` refuses the reserved keys `ingest corpus` refuses, exit `2` |
 | `--dry-run` | off | Report the plan without writing |
 | `--prune` | off | Delete conversations no longer present in the export. If the export was not read whole, ones it cannot check are kept and listed as withheld, and the run exits `5` (see `ingest corpus`) |
 | `--extract` | off | Mine entities/edges from conversation prose into the graph (double-gated with `TRELLIS_ENABLE_MEMORY_EXTRACTION`; see `ingest corpus`) |
