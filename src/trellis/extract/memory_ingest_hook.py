@@ -397,7 +397,7 @@ def _emit_extractor_raised(
             failure_already_recorded,
         )
 
-        if failure_already_recorded(exc):
+        if failure_already_recorded(exc, doc_id):
             return
         tier = str(getattr(extractor, "tier", "") or "")
         name = getattr(extractor, "name", None)

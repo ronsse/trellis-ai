@@ -328,7 +328,7 @@ def test_a_raise_in_the_draft_policy_writes_extractor_raised(
     assert _PLANTED_WORD not in json.dumps(row)
 
 
-@pytest.mark.parametrize("wrapped", ["failure_error", "marked"])
+@pytest.mark.parametrize("wrapped", ["failure_error", "marked", "marked_context"])
 def test_a_raise_already_recorded_writes_no_second_row(
     registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, wrapped: str
 ) -> None:
@@ -347,8 +347,15 @@ def test_a_raise_already_recorded_writes_no_second_row(
                 )
             else:
                 inner = ConnectionError("down")
-                mark_failure_recorded(inner)
+                mark_failure_recorded(inner, "doc-wrapped")
             msg = "wrapper"
+            if wrapped == "marked_context":
+                # Re-raised while handling it, with no ``from``: the mark is
+                # reached through ``__context__`` alone.
+                try:
+                    raise inner
+                except ConnectionError:
+                    raise RuntimeError(msg)  # noqa: B904
             raise RuntimeError(msg) from inner
 
     run_memory_extraction(registry, _Wrapper(), "doc-wrapped", "t", requested_by="t")
@@ -395,3 +402,78 @@ def test_a_repair_of_an_extractor_raise_reports_it_by_its_row(
     ]
     (row,) = _failure_rows(registry, "mem-r")
     assert row["extractor_id"] == "raising-fake"
+
+
+def test_a_model_error_row_that_did_not_land_leaves_the_fallback_row(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The raise is marked only once its ``model_error`` row was appended.
+
+    The event log refuses the first ``extraction.failed`` append, the
+    ``model_error`` row; the seam's ``extractor_raised`` row is then the
+    pass's only record, so the raise is not left with none.
+    """
+    log = registry.operational.event_log
+    real_emit = log.emit
+    refused: list[str] = []
+
+    def emit(event_type: Any, *args: Any, **kwargs: Any) -> Any:
+        if event_type is EventType.EXTRACTION_FAILED and not refused:
+            refused.append(kwargs["payload"]["failure_kind"])
+            msg = "event log down"
+            raise OSError(msg)
+        return real_emit(event_type, *args, **kwargs)
+
+    monkeypatch.setattr(log, "emit", emit)
+    monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+    llm = _RaisingLLM()
+    monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
+    extractor = build_memory_extractor(registry, opt_in=True)
+
+    run_memory_extraction(registry, extractor, "doc-lost-row", "a note", requested_by="t")
+
+    assert refused == ["model_error"]
+    rows = _failure_rows(registry, "doc-lost-row")
+    assert [(r["failure_kind"], r["error_class"]) for r in rows] == [
+        ("extractor_raised", "ConnectionError")
+    ]
+
+
+def test_a_shared_exception_instance_does_not_hide_a_later_document(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mark names the document it was written for, not just the exception.
+
+    One exception instance, reused: raised by the LLM call for the first
+    document (``model_error``, marked), then by an extractor outside any LLM
+    call for the second, which must still get its ``extractor_raised`` row.
+    """
+    shared = ConnectionError("upstream unavailable")
+
+    class _SharedRaisingLLM:
+        async def generate(self, **kwargs: Any) -> LLMResponse:
+            raise shared
+
+    class _SharedRaisingExtractor:
+        name = "shared-fake"
+        tier = "deterministic"
+
+        async def extract(self, raw: Any, *, source_hint: Any, context: Any) -> Any:
+            raise shared
+
+    monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+    llm = _SharedRaisingLLM()
+    monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
+    extractor = build_memory_extractor(registry, opt_in=True)
+
+    run_memory_extraction(registry, extractor, "doc-first", "a note", requested_by="t")
+    run_memory_extraction(
+        registry, _SharedRaisingExtractor(), "doc-second", "t", requested_by="t"
+    )
+
+    assert [r["failure_kind"] for r in _failure_rows(registry, "doc-first")] == [
+        "model_error"
+    ]
+    assert [r["failure_kind"] for r in _failure_rows(registry, "doc-second")] == [
+        "extractor_raised"
+    ]
