@@ -49,6 +49,7 @@ KNOWN_REJECTION_REASONS = (
     "max_items",
     "token_budget",
     "session_dedup",
+    "session_dedup_pointer_repeat",
     "semantic_dedup",
     "content_floor",
     "malformed_metadata",

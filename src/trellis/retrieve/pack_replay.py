@@ -60,7 +60,7 @@ pointer cost.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -87,7 +87,10 @@ from trellis.retrieve.class_prior import (
     ClassPriorConfig,
 )
 from trellis.retrieve.concentration import parent_id_of
-from trellis.retrieve.disclosure import POINTER_LABEL_MAX_CHARS
+from trellis.retrieve.disclosure import (
+    POINTER_LABEL_MAX_CHARS,
+    SESSION_DEDUP_POINTER_REPEAT_REASON,
+)
 from trellis.retrieve.excerpts import (
     DEFAULT_FLOOR_EXEMPT_ITEM_TYPES,
     EXCERPT_MAX_CHARS,
@@ -361,15 +364,35 @@ def _session_dedup_note(
 ) -> str:
     """The caveat for a form-changing policy over session-deduped packs.
 
-    Whether a later pack in a session withholds an item depends on the form
-    an earlier pack in that session served it in: which hash it recorded,
-    and whether it was a pointer. A policy that moves a served body into a
-    pointer, or a served pointer into a body, changes those forms, and the
-    replay re-prices each pack against what the session actually served, so
-    it cannot say what a later pack would have withheld. The error has no
-    fixed sign: a later pack can withhold what the replay counts as served,
-    or serve what it withheld. A serving the policy drops or newly admits
-    changes no served form and does not set the note.
+    Whether a later pack in a session withholds an unchanged item depends on
+    the form an earlier pack in that session served it in. The hash recorded
+    is the content's in either form (#1426); what differs is the rule. Seen
+    with a body, the item is suppressed from then on (``session_dedup``).
+    Seen only as a pointer, it is served once more if it gets a body, and
+    withheld if it would be a pointer again
+    (``session_dedup_pointer_repeat``). The replay re-prices each pack
+    against what the session actually served, so a policy that changes an
+    earlier serving's form leaves it unable to say what a later pack would
+    have withheld. The error has no fixed sign, and the second direction can
+    err both ways by itself:
+
+    - A served pointer the policy gives a body would be suppressed in later
+      packs, which the replay counts as served (over-count).
+    - A served body the policy makes a pointer would no longer be
+      suppressed later: it comes back with a body where it lands in the
+      bodies (under-count; the recorded pack withheld it, so the replay has
+      no row to serve). And a later serving the policy makes a pointer, of
+      an item the session saw only as a pointer, would be withheld while the
+      replay counts it as served (over-count).
+
+    A serving the policy drops or newly admits changes no served form and
+    does not set the note.
+
+    An empty note is not proof the count is exact. The trigger reads only
+    the replayed packs' own ``rejected_items``, so two sessions leave it
+    unset: one whose pack session dedup emptied (it served nothing, earned
+    no verdict and is not replayed), and one whose only dedup effect was a
+    pointer upgraded to a body, which writes no rejected row.
     """
     if not (dedup_packs and (newly_pointer or newly_body)):
         return ""
@@ -423,6 +446,12 @@ class _Candidate:
     #: The pack served this row as a graduated-disclosure pointer, so
     #: ``served_tokens`` is the pointer's exact cost rather than a body's.
     served_as_pointer: bool = False
+    #: The walk admitted and charged this row, then a later gate withheld it
+    #: (``budget_trace[].withheld``, #1426: an unchanged item the session had
+    #: only as a pointer, about to be a pointer again). Every re-run of the
+    #: walk spends its ``walk_tokens``; it is served only where the
+    #: counterfactual would give it a body (:func:`_graduate`).
+    withheld_after_walk: bool = False
 
 
 def _candidates(
@@ -466,6 +495,13 @@ def _candidates(
         walk = tokens if raw_walk is None else _int_or_none(raw_walk)
         if tokens is None or walk is None:
             return "trace_unreadable"
+        # A step a post-walk gate withheld (#1426) names its reason; one that
+        # carries the key with anything but a reason is refused, not guessed.
+        withheld_reason = step.get("withheld")
+        if withheld_reason is not None and (
+            not isinstance(withheld_reason, str) or not withheld_reason
+        ):
+            return "trace_unreadable"
         title = meta.get(item_id, {}).get("title")
         out.append(
             _Candidate(
@@ -483,6 +519,9 @@ def _candidates(
                 title=title if isinstance(title, str) else None,
                 served_as_pointer=(
                     item_id in pointer_ids and bool(step.get("included"))
+                ),
+                withheld_after_walk=(
+                    withheld_reason is not None and not step.get("included")
                 ),
             )
         )
@@ -531,7 +570,32 @@ def _price(
         admitted = [candidate for candidate in pool if candidate.included]
 
     # Graduation is priced after admission, exactly as the builder applies
-    # it after the walk — see :mod:`trellis.retrieve.disclosure`.
+    # it after the walk — see :mod:`trellis.retrieve.disclosure`. A row the
+    # walk charged and a post-walk gate withheld (#1426) is withheld again
+    # where graduation makes it a pointer, and graduation then re-runs
+    # without it, as the builder re-runs disclosure; where the policy gives
+    # it a body it is served, as the builder would have served it.
+    served = _graduate(admitted, policy, body_tokens, index_pack=index_pack)
+    if any(candidate.withheld_after_walk for candidate in admitted):
+        admitted = [
+            candidate
+            for candidate, _, is_pointer in served
+            if not (candidate.withheld_after_walk and is_pointer)
+        ]
+        served = _graduate(admitted, policy, body_tokens, index_pack=index_pack)
+
+    admitted_ungraded = sum(1 for c, _, _ in served if not c.included)
+    return served, admitted_ungraded
+
+
+def _graduate(
+    admitted: list[_Candidate],
+    policy: ReplayPolicy,
+    body_tokens: Callable[[_Candidate], int],
+    *,
+    index_pack: bool,
+) -> list[tuple[_Candidate, int, bool]]:
+    """Price ``admitted`` under ``policy``'s graduated-disclosure cut."""
     served: list[tuple[_Candidate, int, bool]] = []
     for index, candidate in enumerate(admitted):
         tokens = body_tokens(candidate)
@@ -539,6 +603,12 @@ def _price(
             served.append((candidate, tokens, True))
             continue
         if policy.body_items is not None and index >= policy.body_items:
+            if candidate.withheld_after_walk:
+                # The builder withheld it because disclosure made it a
+                # pointer, so its pointer is shorter than its body; the
+                # estimate below cannot see that (it has no served title).
+                served.append((candidate, 0, True))
+                continue
             # A row the pack itself served as a pointer is priced at what it
             # paid: the replay has no excerpt to rebuild the label from, and
             # the estimate runs about two tokens over, which would make a
@@ -556,9 +626,7 @@ def _price(
                 served.append((candidate, pointer, True))
                 continue
         served.append((candidate, tokens, False))
-
-    admitted_ungraded = sum(1 for c, _, _ in served if not c.included)
-    return served, admitted_ungraded
+    return served
 
 
 def _arm(label: str, served: list[tuple[_Candidate, int, bool]]) -> ReplayArm:
@@ -1867,6 +1935,23 @@ def _walk(
     reach ``PackBuilder._apply_token_budget_tracked``, whose
     ``budget_exceeded`` latch means a small candidate behind an overflow is
     never admitted. ``max_items=None`` leaves the item cut off.
+
+    A candidate a post-walk gate withheld (:attr:`_Candidate.withheld_after_walk`)
+    is charged where it fits and never returned: the walk spent its tokens and
+    the pack served nothing for them. A re-run that moves it into the bodies
+    would serve it; this set does not model that.
+
+    What a replay cannot know about session dedup: the payload records the
+    pointer-repeat status only of rows the pack actually withheld. A
+    counterfactual that turns some other item into a pointer (a lower
+    ``body_items``, a re-rank, a refill into the tail) may put an item the
+    session has already seen as a pointer there; the builder would withhold
+    it and the replay counts it as served. That mechanism only over-counts,
+    but it is not the only one: the same policy can turn a body an earlier
+    pack served into a pointer, and the builder would then serve with a body
+    an item the recorded later pack suppressed, which the replay has no row
+    for. Such figures are therefore not bounds in either direction; see
+    :func:`_session_dedup_note`.
     """
     admitted: set[str] = set()
     total = 0
@@ -1874,7 +1959,8 @@ def _walk(
         if total + candidate.walk_tokens > max_tokens:
             break
         total += candidate.walk_tokens
-        admitted.add(candidate.item_id)
+        if not candidate.withheld_after_walk:
+            admitted.add(candidate.item_id)
     return admitted
 
 
@@ -2272,9 +2358,13 @@ def _refill_pack(
     strategy_by_rejected = {
         r["item_id"]: r.get("strategy_source")
         for r in rejected_rows
-        if r.get("reason") in ("token_budget", "max_items")
+        if r.get("reason")
+        in ("token_budget", "max_items", SESSION_DEDUP_POINTER_REPEAT_REASON)
         and isinstance(r.get("item_id"), str)
     }
+    # A graph row withheld as a session pointer repeat was walked and charged,
+    # so it is classified like a cut graph row: withholding its stamp removes
+    # it before the walk and frees its charge.
     # Only served rows record ``graph_selection``, but one graph search stamps
     # every item it returns alike, so a pack whose served graph rows agree on
     # one value settles the candidates the budget turned away.
@@ -2493,6 +2583,10 @@ _AUTHORITY_UNMODELLED = {
         "did not reproduce their recorded order from the recorded scores"
     ),
     "pointers_not_reproduced": "did not reproduce their recorded pointers",
+    "pointer_repeat_withheld": (
+        "withheld a session pointer repeat after the walk, which depends on "
+        "each item's form and so on the order a re-rank changes"
+    ),
 }
 
 #: Body/pointer/dropped as a rank, so "up" and "down" are comparisons.
@@ -2575,6 +2669,9 @@ def _replay_authority_pack(  # noqa: PLR0911, PLR0912, PLR0915 - one guard per r
     plan = _plan_refill(payload, rejected_rows, set(), verdicts)
     if isinstance(plan, str):
         tally.unmodelled(plan)
+        return
+    if any(c.withheld_after_walk for c in plan.candidates):
+        tally.unmodelled("pointer_repeat_withheld")
         return
     row_by_id = {r["item_id"]: r for r in rows if isinstance(r.get("item_id"), str)}
     rejected_score = {
@@ -2951,6 +3048,9 @@ def _replay_feedback_prior_pack(  # noqa: PLR0911, PLR0912, PLR0915 - one guard 
     plan = _plan_refill(payload, rejected_rows, set(), verdicts)
     if isinstance(plan, str):
         tally.unmodelled(plan)
+        return
+    if any(c.withheld_after_walk for c in plan.candidates):
+        tally.unmodelled("pointer_repeat_withheld")
         return
     row_by_id = {r["item_id"]: r for r in rows if isinstance(r.get("item_id"), str)}
     rejected_score = {

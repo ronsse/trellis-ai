@@ -3133,7 +3133,10 @@ def test_reranking_arms_carry_the_note_over_session_deduped_packs(
 
 
 class _FixedDocs(SearchStrategy):
-    """Four long documents, the same on every call."""
+    """``count`` long documents (four by default), the same on every call."""
+
+    def __init__(self, count: int = 4) -> None:
+        self._count = count
 
     @property
     def name(self) -> str:
@@ -3156,19 +3159,26 @@ class _FixedDocs(SearchStrategy):
                 relevance_score=1.0 - i * 0.01,
                 metadata={"title": f"Doc {i}"},
             )
-            for i in range(4)
+            for i in range(self._count)
         ][:limit]
 
 
-def _session_packs(log: SQLiteEventLog, *, body_items: int, session: str) -> int:
-    """Two packs in one session; returns how many items they served in all."""
+def _session_packs(
+    log: SQLiteEventLog,
+    *,
+    body_items: int,
+    session: str,
+    docs: int = 4,
+    packs: int = 2,
+) -> int:
+    """``packs`` packs in one session; returns how many items they served in all."""
     builder = PackBuilder(
-        strategies=[_FixedDocs()],
+        strategies=[_FixedDocs(docs)],
         disclosure=DisclosureConfig(body_items=body_items),
         event_log=log,
     )
     served = 0
-    for _ in range(2):
+    for _ in range(packs):
         pack = builder.build(
             "loader",
             budget=PackBudget(max_items=10, max_tokens=5000),
@@ -3193,12 +3203,14 @@ def _session_packs(log: SQLiteEventLog, *, body_items: int, session: str) -> int
 def test_pointers_turned_into_bodies_over_session_deduped_packs_carry_the_note(
     tmp_path: Path,
 ) -> None:
-    """The over-count direction: the real builder serves fewer than replay counts.
+    """A pointer given a body over-counts: the real builder serves fewer.
 
-    As served under ``body_items=1``, the second pack re-serves what the first
-    showed only as pointers. Under ``body_items=10`` the first pack serves
-    every item with a body, so the real builder's second pack withholds them
-    all; replay re-prices each pack alone and counts them served.
+    As served under ``body_items=1``, the first pack serves one body and
+    three pointers; the second suppresses the body, gives the first former
+    pointer a body (the one upgrade #1426 allows) and withholds the other two
+    as pointer repeats. Under ``body_items=10`` the first pack serves every
+    item with a body, so the real builder's second pack suppresses them all;
+    replay re-prices each pack alone and still counts the upgrade served.
     """
     log = SQLiteEventLog(tmp_path / "served.db")
     real_log = SQLiteEventLog(tmp_path / "real.db")
@@ -3211,11 +3223,55 @@ def test_pointers_turned_into_bodies_over_session_deduped_packs_carry_the_note(
     finally:
         log.close()
         real_log.close()
-    assert report.counterfactual.items == 7
+    assert report.counterfactual.items == 5
     assert real_served == 4
     numbers = [int(w) for w in report.session_dedup_note.split() if w.isdigit()]
     # Bodies made pointers, pointers made bodies, packs deduped.
-    assert numbers[:3] == [0, 5, 1]
+    assert numbers[:3] == [0, 3, 1]
+
+
+@pytest.mark.parametrize(
+    ("served_bodies", "policy_bodies", "replayed", "real", "note_counts"),
+    [
+        # 4 -> 2: two bodies of the first pack become pointers. The real
+        # builder no longer suppresses them, and the third pack gives them
+        # bodies; the recorded third pack had withheld everything, so replay
+        # has no row to serve (under-count).
+        (4, 2, 8, 10, [2, 0, 1]),
+        # 2 -> 1: the second pack's two upgrades and the third pack's two
+        # become one body and one pointer each. The real builder withholds
+        # that pointer as a pointer repeat; replay counts it served
+        # (over-count).
+        (2, 1, 10, 8, [3, 0, 2]),
+    ],
+    ids=["under_count", "over_count"],
+)
+def test_bodies_made_pointers_over_session_deduped_packs_err_either_way(
+    tmp_path: Path,
+    served_bodies: int,
+    policy_bodies: int,
+    replayed: int,
+    real: int,
+    note_counts: list[int],
+) -> None:
+    """A lower ``body_items`` alone can miss in either direction, and sets the note."""
+    log = SQLiteEventLog(tmp_path / "served.db")
+    real_log = SQLiteEventLog(tmp_path / "real.db")
+    try:
+        _session_packs(log, body_items=served_bodies, session="sess-a", docs=6, packs=3)
+        report = replay_pack_value(
+            log, policy=ReplayPolicy(body_items=policy_bodies, refill=False)
+        )
+        real_served = _session_packs(
+            real_log, body_items=policy_bodies, session="sess-b", docs=6, packs=3
+        )
+    finally:
+        log.close()
+        real_log.close()
+    assert report.counterfactual.items == replayed
+    assert real_served == real
+    numbers = [int(w) for w in report.session_dedup_note.split() if w.isdigit()]
+    assert numbers[:3] == note_counts
 
 
 def test_no_note_when_the_policy_keeps_as_served_pointers_as_pointers(
