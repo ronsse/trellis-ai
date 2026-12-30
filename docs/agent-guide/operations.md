@@ -1773,6 +1773,12 @@ instead: `source_path`, `source_system`, `chunk_count`, `parent_doc_id`,
 `chunk_index`, `char_span`, `domain_resolution`, `lifecycle` and `evidence_ref`.
 So a note cannot archive or supersede itself or name an evidence document by
 frontmatter, and a re-sync keeps a `lifecycle` a governed path stored on the row.
+A note that declares both a reserved key and its namespaced name (`lifecycle`
+and `frontmatter_lifecycle`) keeps both, in either order: the reserved key's
+value is at `frontmatter_lifecycle`, the literal one at
+`frontmatter_frontmatter_lifecycle`, and the report carries a
+`frontmatter_key_collision` warning
+([#1456](https://github.com/ronsse/trellis-ai/issues/1456)).
 A re-sync merges the stored metadata under the new, so a top-level key a row
 stored before a key was reserved stays until the row is rewritten without it.
 **A sync never lifts a noise demotion** ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)):

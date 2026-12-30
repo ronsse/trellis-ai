@@ -51,6 +51,26 @@ RESERVED_FRONTMATTER_KEYS = frozenset(
 )
 
 
+def _stored_name(name: str, declared: set[str]) -> str:
+    """The metadata key a frontmatter key is stored under.
+
+    A reserved key goes under ``frontmatter_<key>``. A note that also declares
+    that namespaced name literally keeps it one level further out
+    (``frontmatter_frontmatter_<key>``) rather than having one value overwrite
+    the other: which survived used to depend on the order of the two lines
+    (#1456). Decided from the declared names, not the order, so the reserved
+    key's value is always at ``frontmatter_<key>``.
+    """
+    if name in RESERVED_FRONTMATTER_KEYS:
+        return f"frontmatter_{name}"
+    prefix = "frontmatter_"
+    if name.startswith(prefix):
+        inner = name[len(prefix) :]
+        if inner in RESERVED_FRONTMATTER_KEYS and inner in declared:
+            return prefix + name
+    return name
+
+
 def _jsonify(value: Any) -> Any:
     """Coerce a YAML-parsed value into JSON-serializable form."""
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -87,10 +107,17 @@ class MarkdownHandler:
                     }
                 )
             if isinstance(parsed, dict):
+                declared = {str(key) for key in parsed}
                 for key, value in parsed.items():
-                    name = str(key)
-                    if name in RESERVED_FRONTMATTER_KEYS:
-                        name = f"frontmatter_{name}"
+                    name = _stored_name(str(key), declared)
+                    if name != str(key) and str(key) not in RESERVED_FRONTMATTER_KEYS:
+                        warnings.append(
+                            {
+                                "kind": "frontmatter_key_collision",
+                                "path": relpath,
+                                "detail": f"{key} stored as {name}",
+                            }
+                        )
                     metadata[name] = _jsonify(value)
             elif parsed is not None:
                 warnings.append(
