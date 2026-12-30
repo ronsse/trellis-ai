@@ -1434,6 +1434,8 @@ class TestAnUnlandedRecordKeepsItsVerdict:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         change: Any,
+        *,
+        dry_run: bool = False,
     ) -> tuple[MagicMock, dict[str, Any], Any]:
         """Run 1 half-writes a superseding capture; *change* then edits the target.
 
@@ -1449,10 +1451,34 @@ class TestAnUnlandedRecordKeepsItsVerdict:
         change(registry)
         retry = FakeLLMClient([reply])
         report = run_capture(
-            registry, transcripts_root=root, watermark_path=wm, llm_client=retry
+            registry,
+            transcripts_root=root,
+            watermark_path=wm,
+            llm_client=retry,
+            dry_run=dry_run,
         )
         assert len(retry.calls) == 1  # the bypass: no reconcile judge
         return registry, parent, report
+
+    def test_a_dry_run_counts_no_declined_claim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dry run applies no supersession, so it counts no decline (#1457)."""
+
+        def retire(registry: MagicMock) -> None:
+            record = Lifecycle(state="archived", deprecation_reason="retired")
+            TestRepairLeavesATargetAlone._set_lifecycle(
+                registry, self._NEIGHBOUR, record.model_dump(mode="json")
+            )
+
+        registry, parent, report = self._retry_with_the_target_changed(
+            tmp_path, monkeypatch, retire, dry_run=True
+        )
+
+        assert (report.supersessions_refused, report.supersessions_failed) == (0, 0)
+        assert not [w for w in report.warnings if "supersede" in str(w["kind"])]
+        stored = registry.knowledge.document_store.get(parent["doc_id"])["metadata"]
+        assert stored["supersedes_doc_id"] == self._NEIGHBOUR
 
     @pytest.mark.parametrize("state", ["archived", "deprecated"])
     def test_the_bypass_does_not_restamp_a_retired_target(
