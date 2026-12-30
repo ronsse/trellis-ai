@@ -192,12 +192,17 @@ class PackFeedback:
           ``rating_derived`` unset. An explicit ``rating`` or ``success``
           is always used as sent.
         * **``success`` is derived from ``rating`` when not given.**
-          Every consumer reads ``payload["success"]`` first and only
-          falls back to ``rating``, so a graded call that also shipped a
+          Every reader that actuates (noise demotion, the promotion join,
+          advisories) reads ``payload["success"]`` first and only falls
+          back to ``rating``, so a graded call that also shipped a
           defaulted ``success=True`` would be read as a plain win and the
           gradient would never reach the loops. An explicit ``success``
-          still wins — the caller is making a claim
-          :data:`SUCCESS_RATING_THRESHOLD` should not overrule.
+          still wins, even beside a ``rating`` it contradicts — the caller
+          is making a claim :data:`SUCCESS_RATING_THRESHOLD` should not
+          overrule (#1436). The governed ``feedback.record`` handler takes
+          no ``success`` and always derives it, so the two families record
+          different outcomes for such a call; the pin is
+          ``tests/unit/feedback/test_success_rating_contradiction.py``.
         * **``items_served`` stays empty.** The cited ids are what the
           agent *referenced*, not what the pack *contained*; unioning
           them would claim a 100% reference rate for every graded pack.

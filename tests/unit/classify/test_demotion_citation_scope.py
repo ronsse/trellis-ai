@@ -15,6 +15,7 @@ from trellis.classify.demotion_gate import (
     CITATION_SCOPE_ENV,
     CITATION_SCOPE_OWN_PROJECT,
     CITATION_SCOPE_SETTING,
+    REFUSED_ALL_DISCOUNTED,
     REFUSED_CONTESTED,
     REFUSED_INSUFFICIENT,
     REFUSED_NO_UNHELPFUL,
@@ -143,11 +144,31 @@ class TestJudgeUnderScope:
     def test_own_project_discounts_foreign_only(self) -> None:
         got = self._by_id(CITATION_SCOPE_OWN_PROJECT)
         assert got == {
-            "all-foreign": (False, REFUSED_NO_UNHELPFUL, 0),
+            # Cited unhelpful twice, both discounted (#1448): not the
+            # nobody-cited-it reason.
+            "all-foreign": (False, REFUSED_ALL_DISCOUNTED, 0),
             "half-foreign": (False, REFUSED_INSUFFICIENT, 1),
             "unknown": (True, "", 2),
             "same": (True, "", 2),
             "contested-after": (False, REFUSED_CONTESTED, 2),
+        }
+
+    @pytest.mark.parametrize("scope", [CITATION_SCOPE_ALL, CITATION_SCOPE_OWN_PROJECT])
+    def test_never_cited_keeps_the_no_citation_reason(self, scope: str) -> None:
+        """Zero unhelpful citations reads ``no_unhelpful_citation`` either way."""
+        screen = _screen([_ev("never", unhelpful=0, helpful=1)], scope)
+        assert screen.decisions[0].reason == REFUSED_NO_UNHELPFUL
+        assert screen.refused_by_reason == {REFUSED_NO_UNHELPFUL: 1}
+
+    def test_all_discounted_counts_under_its_own_reason(self) -> None:
+        screen = _screen(list(self.EVIDENCE), CITATION_SCOPE_OWN_PROJECT)
+        assert screen.refused_by_reason == {
+            REFUSED_ALL_DISCOUNTED: 1,
+            REFUSED_INSUFFICIENT: 1,
+            REFUSED_CONTESTED: 1,
+        }
+        assert REFUSED_ALL_DISCOUNTED not in {
+            d.reason for d in _screen(list(self.EVIDENCE), CITATION_SCOPE_ALL).decisions
         }
 
     @pytest.mark.parametrize("scope", [CITATION_SCOPE_ALL, CITATION_SCOPE_OWN_PROJECT])

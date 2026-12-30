@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from trellis.ingest_corpus.handlers import handler_for, supported_extensions
-from trellis.ingest_corpus.handlers.markdown import MarkdownHandler
+from trellis.ingest_corpus.handlers.markdown import _RESERVED_KEYS, MarkdownHandler
+from trellis.mutate.evidence_pointer_keys import DOCUMENT_POINTER_REFUSALS
+from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
+from trellis.retrieve.lifecycle import EVIDENCE_REF_KEY
+from trellis.schemas.classification import LIFECYCLE_KEY
 
 HANDLER = MarkdownHandler()
 
@@ -44,6 +48,41 @@ class TestFrontmatter:
         assert "source_path" not in metadata
         assert metadata["frontmatter_source_path"] == "/evil"
         assert metadata["frontmatter_chunk_count"] == 99
+
+    def test_a_domain_resolution_record_is_namespaced(self):
+        """A note cannot plant the capture sweep's project record (#1448)."""
+        text = (
+            "---\ndomain_resolution:\n  raw: nowhere\n  resolved: nowhere\n"
+            "  how: exact\n---\nBody.\n"
+        )
+        metadata, _ = HANDLER.parse("note.md", text)
+        assert "domain_resolution" not in metadata
+        assert metadata["frontmatter_domain_resolution"] == {
+            "raw": "nowhere",
+            "resolved": "nowhere",
+            "how": "exact",
+        }
+
+    def test_the_reserved_literal_is_the_record_key(self):
+        """The handler spells the key itself; it must be the one demotion reads."""
+        assert DOMAIN_RESOLUTION_KEY in _RESERVED_KEYS
+
+    def test_lifecycle_and_evidence_ref_are_namespaced(self):
+        """A note cannot archive itself or name an evidence document."""
+        text = (
+            "---\nlifecycle:\n  state: archived\nevidence_ref: doc-elsewhere\n"
+            "---\nBody.\n"
+        )
+        metadata, _ = HANDLER.parse("note.md", text)
+        assert LIFECYCLE_KEY not in metadata
+        assert EVIDENCE_REF_KEY not in metadata
+        assert metadata["frontmatter_lifecycle"] == {"state": "archived"}
+        assert metadata["frontmatter_evidence_ref"] == "doc-elsewhere"
+
+    def test_the_reserved_literals_are_the_pointer_keys(self):
+        """The handler spells them itself; they must be the keys serving reads."""
+        assert {LIFECYCLE_KEY, EVIDENCE_REF_KEY} <= _RESERVED_KEYS
+        assert {LIFECYCLE_KEY, EVIDENCE_REF_KEY} <= DOCUMENT_POINTER_REFUSALS.keys()
 
     def test_malformed_yaml_warns_and_continues(self):
         text = "---\ntitle: [unclosed\n---\nBody.\n"

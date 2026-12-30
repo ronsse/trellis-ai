@@ -328,7 +328,64 @@ class ReplayReport(TrellisModel):
 
     notes: list[str] = Field(default_factory=list)
 
+    #: Non-empty only when both hold: the policy changes the form of at least
+    #: one serving (a body the pack served is a pointer under the policy, or a
+    #: pointer it served gets a body), and at least one replayed
+    #: pack withheld items by session dedup (``rejected_items`` with a
+    #: :data:`_SESSION_DEDUP_REASONS` reason). Replay cannot rebuild a
+    #: session's dedup state, so for those sessions the counterfactual is
+    #: not exact; see :func:`_session_dedup_note`. Kept apart from
+    #: :attr:`notes` so that list is unchanged.
+    session_dedup_note: str = ""
+
     estimator: str = "estimate_4_chars_per_token"
+
+
+#: ``rejected_items[].reason`` values that mean session dedup withheld the
+#: row: ``session_dedup`` (before the walk) and
+#: ``session_dedup_pointer_repeat`` (after disclosure, written by builds that
+#: withhold an unchanged item a session saw only as a pointer, #1426).
+_SESSION_DEDUP_REASONS = frozenset({"session_dedup", "session_dedup_pointer_repeat"})
+
+
+def _has_session_dedup(payload: Mapping[str, Any]) -> bool:
+    """Whether this pack's own ``rejected_items`` records a session-dedup row."""
+    rows = payload.get("rejected_items")
+    if not isinstance(rows, list):
+        return False
+    return any(
+        isinstance(row, Mapping) and row.get("reason") in _SESSION_DEDUP_REASONS
+        for row in rows
+    )
+
+
+def _session_dedup_note(
+    *, dedup_packs: int, newly_pointer: int, newly_body: int
+) -> str:
+    """The caveat for a form-changing policy over session-deduped packs.
+
+    Whether a later pack in a session withholds an item depends on the form
+    an earlier pack in that session served it in: which hash it recorded,
+    and whether it was a pointer. A policy that moves a served body into a
+    pointer, or a served pointer into a body, changes those forms, and the
+    replay re-prices each pack against what the session actually served, so
+    it cannot say what a later pack would have withheld. The error has no
+    fixed sign: a later pack can withhold what the replay counts as served,
+    or serve what it withheld. A serving the policy drops or newly admits
+    changes no served form and does not set the note.
+    """
+    if not (dedup_packs and (newly_pointer or newly_body)):
+        return ""
+    return (
+        f"{newly_pointer} serving(s) the packs served with a body are pointers "
+        f"under this policy, {newly_body} serving(s) they served as a pointer "
+        f"get a body, and {dedup_packs} replayed pack(s) withheld items "
+        "by session dedup. Replay cannot rebuild a session's dedup state: what "
+        "a later pack in the session withholds depends on the form earlier "
+        "packs served each item in, which this policy changes. For those "
+        "sessions the counterfactual's items and tokens are an estimate, not "
+        "a count, and may be off in either direction."
+    )
 
 
 def _pointer_chars(title: str | None) -> int:
@@ -580,7 +637,7 @@ def _arm(label: str, served: list[tuple[_Candidate, int, bool]]) -> ReplayArm:
     )
 
 
-def replay_pack_value(
+def replay_pack_value(  # noqa: PLR0915 - one pass over the packs, one tally
     event_log: EventLog,
     *,
     policy: ReplayPolicy,
@@ -635,6 +692,11 @@ def replay_pack_value(
     helpful_body_servings: set[tuple[str, str]] = set()
     counter_body_servings: set[tuple[str, str]] = set()
     counter_served_servings: set[tuple[str, str]] = set()
+    # Every verdict, not only helpful: what ``session_dedup_note`` checks.
+    baseline_body_servings: set[tuple[str, str]] = set()
+    baseline_pointer_servings: set[tuple[str, str]] = set()
+    counter_pointer_servings: set[tuple[str, str]] = set()
+    dedup_packs = 0
 
     for pack_id in attributed:
         payload = flat_packs[pack_id]
@@ -677,6 +739,17 @@ def replay_pack_value(
             for c in candidates
             if c.included and c.verdict == "helpful" and c.item_id not in as_pointer
         }
+        baseline_body_servings |= {
+            (pack_id, c.item_id)
+            for c in candidates
+            if c.included and c.item_id not in as_pointer
+        }
+        baseline_pointer_servings |= {
+            (pack_id, c.item_id)
+            for c in candidates
+            if c.included and c.item_id in as_pointer
+        }
+        dedup_packs += _has_session_dedup(payload)
         served, ungraded = _price(
             candidates, max_tokens=max_tokens or 0, policy=policy, index_pack=index_pack
         )
@@ -685,6 +758,9 @@ def replay_pack_value(
         counter_served_servings |= {(pack_id, c.item_id) for c, _, _ in served}
         counter_body_servings |= {
             (pack_id, c.item_id) for c, _, is_pointer in served if not is_pointer
+        }
+        counter_pointer_servings |= {
+            (pack_id, c.item_id) for c, _, is_pointer in served if is_pointer
         }
 
     attributed_packs = len(attributed) - no_trace
@@ -735,6 +811,13 @@ def replay_pack_value(
             withheld=withheld,
             dropped=dropped,
             no_trace=no_trace,
+        ),
+        session_dedup_note=_session_dedup_note(
+            dedup_packs=dedup_packs,
+            # A body the pack served that the policy serves as a pointer.
+            newly_pointer=len(counter_pointer_servings & baseline_body_servings),
+            # A pointer the pack served that the policy serves with a body.
+            newly_body=len(counter_body_servings & baseline_pointer_servings),
         ),
     )
     logger.debug(
@@ -2460,6 +2543,11 @@ class AuthorityRankReplayReport(TrellisModel):
 
     notes: list[str] = Field(default_factory=list)
 
+    #: See :attr:`ReplayReport.session_dedup_note`; counts this arm's
+    #: ``body_to_pointer`` and ``pointer_to_body`` servings over the packs it
+    #: replayed.
+    session_dedup_note: str = ""
+
 
 _AUTHORITY_UNMODELLED = {
     **_UNMODELLED_REASONS,
@@ -2744,6 +2832,7 @@ def replay_authority_rank(
     attributed = sorted(set(helpful_by_pack) | set(unhelpful_by_pack))
 
     tally = _AuthorityTally()
+    dedup_packs = 0
     for pack_id in attributed:
         payload = flat_packs[pack_id]
         rows = [
@@ -2753,6 +2842,7 @@ def replay_authority_rank(
             )
             if served.item_id is not None
         ]
+        replayed_before = tally.replayed
         _replay_authority_pack(
             payload,
             rows,
@@ -2763,6 +2853,8 @@ def replay_authority_rank(
             config,
             tally,
         )
+        if tally.replayed > replayed_before and _has_session_dedup(payload):
+            dedup_packs += 1
 
     report = AuthorityRankReplayReport(
         window_days=days,
@@ -2784,6 +2876,11 @@ def replay_authority_rank(
         unhelpful_down=tally.moves.get(("unhelpful", "down"), 0),
         notes=_authority_rank_notes(
             attributed_packs=len(attributed), tally=tally, config=config
+        ),
+        session_dedup_note=_session_dedup_note(
+            dedup_packs=dedup_packs,
+            newly_pointer=tally.body_to_pointer,
+            newly_body=tally.pointer_to_body,
         ),
     )
     logger.debug(
@@ -2852,6 +2949,11 @@ class FeedbackPriorReplayReport(TrellisModel):
     tokens_after: int = 0
     token_delta: int = 0
     notes: list[str] = Field(default_factory=list)
+
+    #: See :attr:`ReplayReport.session_dedup_note`; counts this arm's
+    #: ``body_to_pointer`` and ``pointer_to_body`` servings over the packs it
+    #: replayed.
+    session_dedup_note: str = ""
 
 
 _FEEDBACK_PRIOR_UNMODELLED = {
@@ -3013,10 +3115,15 @@ def _replay_feedback_prior_pack(  # noqa: PLR0911, PLR0912, PLR0915 - one guard 
         if new == _DROPPED:
             tally.add(f"{verdict}_dropped")
         elif old == _BODY:
+            # Any verdict; read only by ``session_dedup_note``.
+            tally.add("body_to_pointer")
             if verdict != "unjudged":
                 tally.add(f"{verdict}_lost_body")
-        elif new == _BODY and verdict != "unjudged":
-            tally.add(f"{verdict}_gained_body")
+        elif new == _BODY:
+            # Any verdict; read only by ``session_dedup_note``.
+            tally.add("pointer_to_body")
+            if verdict != "unjudged":
+                tally.add(f"{verdict}_gained_body")
 
 
 def _feedback_prior_notes(
@@ -3117,6 +3224,7 @@ def replay_feedback_prior(
     attributed = sorted(set(helpful_by_pack) | set(unhelpful_by_pack))
 
     tally = _FeedbackPriorTally()
+    dedup_packs = 0
     for pack_id in attributed:
         payload = flat_packs[pack_id]
         assembled = as_utc(pack_events[pack_id].occurred_at)
@@ -3132,6 +3240,7 @@ def replay_feedback_prior(
             )
             if served.item_id is not None
         ]
+        replayed_before = tally.replayed
         _replay_feedback_prior_pack(
             payload,
             rows,
@@ -3143,6 +3252,8 @@ def replay_feedback_prior(
             config,
             tally,
         )
+        if tally.replayed > replayed_before and _has_session_dedup(payload):
+            dedup_packs += 1
 
     c = tally.counts
     truncated = bool(coverage.truncated or fetch_scan.coverage.truncated)
@@ -3178,6 +3289,11 @@ def replay_feedback_prior(
             tally=tally,
             config=config,
             truncated=truncated,
+        ),
+        session_dedup_note=_session_dedup_note(
+            dedup_packs=dedup_packs,
+            newly_pointer=c.get("body_to_pointer", 0),
+            newly_body=c.get("pointer_to_body", 0),
         ),
     )
     logger.debug(

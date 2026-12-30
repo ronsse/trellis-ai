@@ -1020,7 +1020,7 @@ cat <<'EOF' | trellis ingest trace - --format json
     }
   ],
   "outcome": {"status": "success", "summary": "Replaced manual connections with pool"},
-  "context": {"agent_id": "code-orchestrator", "domain": "backend"}
+  "context": {"agent_id": "code-orchestrator", "domain": "orders-api"}
 }
 EOF
 ```
@@ -1036,7 +1036,7 @@ A `trace_id` the store already holds is not stored again, because traces are imm
 **JSON output (validation error):**
 
 ```json
-{"status": "error", "error_type": "ValidationError", "message": "1 validation error for Trace\nsource\n  Field required [type=missing, input_value={'intent': 'Refactored da...', 'domain': 'backend'}}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"}
+{"status": "error", "error_type": "ValidationError", "message": "1 validation error for Trace\nsource\n  Field required [type=missing, input_value={'intent': 'Refactored da...', 'domain': 'orders-api'}}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"}
 ```
 
 **Error cases:**
@@ -1083,7 +1083,7 @@ This command does **not** require the `TRELLIS_ENABLE_TRACE_EXTRACTION` flag —
 **JSON output:**
 
 ```json
-{"status": "backfilled", "traces_scanned": 12, "total_entities": 58, "total_edges": 44, "succeeded": 102, "failed": 0, "rejected": 0, "duplicates": 0, "dry_run": false, "per_trace": [{"trace_id": "01JRK5...", "domain": "backend", "entities": 5, "edges": 4}]}
+{"status": "backfilled", "traces_scanned": 12, "total_entities": 58, "total_edges": 44, "succeeded": 102, "failed": 0, "rejected": 0, "duplicates": 0, "dry_run": false, "per_trace": [{"trace_id": "01JRK5...", "domain": "orders-api", "entities": 5, "edges": 4}]}
 ```
 
 `total_entities`, `total_edges` and the `per_trace` counts are drafts, the commands submitted; text output labels them `Drafts`. `succeeded`, `failed`, `rejected` and `duplicates` count what the executor answered, one key per status as `POST /api/v1/extract/drafts` reports them. So `failed` here is store failures alone, where the ingest hook's `failed` above sums both. A dry run executes nothing and omits the four keys. When every command is refused or fails, `status` is `"error"` with the first failure's sanitized `message`, and the command exits by that result: `3` for a policy refusal, `2` for any other refusal, `5` for a failure. A run that wrote anything stays `"backfilled"` and exits `0`, as `trellis ingest dbt-manifest` does; text output then names the failure count and the first failure's message, and JSON carries that message, sanitized, as `message`.
@@ -1310,11 +1310,11 @@ Each document goes through `run_memory_extraction`, the function MCP `save_memor
 
 **Run one at a time.** Concurrent `--apply` runs are not locked against each other and both send a document they both select.
 
-**Statuses** (closed set): `would_reextract` (dry run), `reextracted`, `skipped_not_lost`, `skipped_has_entities`, `refused_<reason>` (`not_found`, `chunk`, `capture`, `not_a_memory`, `archived`, `superseded`, `labelled`, `link_check_truncated`), and `failed_<kind>`: `failed_extraction_disabled`, `failed_extractor_unavailable`, `failed_extractor_raised`, `failed_no_drafts`, or the `failure_kind` of the `extraction.failed` row the pass wrote (for example `failed_parse_error`, `failed_max_tokens_reached`, `failed_entities_not_written`). A failure does not stop the run; any `failed_*` makes `status: partial` and exit `5`, in both formats.
+**Statuses** (closed set): `would_reextract` (dry run), `reextracted`, `skipped_not_lost`, `skipped_has_entities`, `refused_<reason>` (`not_found`, `chunk`, `capture`, `not_a_memory`, `archived`, `superseded`, `labelled`, `link_check_truncated`), and `failed_<kind>`: `failed_extraction_disabled`, `failed_extractor_unavailable`, `failed_extractor_raised`, `failed_no_drafts`, or the `failure_kind` of the `extraction.failed` row the pass wrote (for example `failed_parse_error`, `failed_max_tokens_reached`, `failed_model_error` for an LLM call that raised, `failed_entities_not_written`, or `failed_policy_violation` when a policy gate refused every command). `failed_extractor_raised` is left for a raise no row records. A failure does not stop the run; any `failed_*` makes `status: partial` and exit `5`, in both formats.
 
 **Spend basis.** `totals.eligible_documents` and `totals.eligible_characters` are the documents a dry run would send, one extraction call each, and their characters. On `--apply`, `totals.sent_documents` and `totals.sent_characters` count only the documents handed to the extractor, so a document that failed before the send (`failed_extraction_disabled`, `failed_extractor_unavailable`) is not in them; the text output's "Extraction sent" line reads them. No price is assumed.
 
-**Health.** A document stops counting as lost only once an `extraction.succeeded` row for it is strictly newer than its newest loss row, so a successful repair clears it from `lost_document_ids` and `memory_extraction.repaired_documents` counts it. A row at the same instant leaves it lost, and a later loss counts again. An `entity.created` row linked to the document clears nothing, since any writer can link an entity to any document.
+**Health.** A document stops counting as lost only once an `extraction.succeeded` row for it is strictly newer than its newest loss row, so a successful repair clears it from `lost_document_ids` and `memory_extraction.repaired_documents` counts it. A row at the same instant leaves it lost, and a later loss counts again. An `entity.created` row linked to the document clears nothing, since any writer can link an entity to any document. Two outcomes are counted beside the losses and are never selected by `--lost`: `memory_extraction.partial_extractions` (kind `entities_partially_written`: some commands of the batch landed and some did not, and the pass also wrote `extraction.succeeded`) and `memory_extraction.policy_denied_extractions` (kind `policy_violation`: a policy gate refused every command, which is a decision rather than a loss). A batch that mixes a denial with any other failure stays `entities_not_written`, a loss.
 
 **JSON output:**
 
@@ -1664,7 +1664,7 @@ trellis ingest evidence <file> [--reingest-redacted] [--format text|json]
 | `file` | **Yes** | Path to evidence JSON file |
 | `--reingest-redacted` | No | Write over an `evidence_id` that was redacted. Without it a write to a redacted id exits `2` (`redaction_tombstone_overwrite`, in text and JSON alike) and the row stays blank; with it the row is written and stamped `reingested_after_redaction` (see `trellis curate redact`) |
 
-An `evidence_id` starting `trace-summary:` exits `2` (`reserved_trace_summary_id`, in text and JSON alike) and nothing is written: that prefix belongs to the trace embed worker.
+An `evidence_id` starting `trace-summary:` exits `2` (`reserved_trace_summary_id`, in text and JSON alike) and nothing is written: that prefix belongs to the trace embed worker. An `evidence_id` starting `capture:` exits `2` the same way (`reserved_capture_id`): that prefix belongs to the session-capture sweep (#1448).
 
 **Example:**
 
@@ -1767,7 +1767,14 @@ chunk_count, source_path, char_span}`) — with
 `TRELLIS_ENABLE_EMBED_ON_INGEST=1` the chunks are what gets embedded,
 so long-document content is semantically retrievable. Markdown YAML
 frontmatter becomes document metadata and `[[wikilinks]]` are collected
-into `metadata.wikilinks` (candidates only — no graph writes).
+into `metadata.wikilinks` (candidates only — no graph writes). A frontmatter
+key the sync layer or a governed writer owns is stored under `frontmatter_<key>`
+instead: `source_path`, `source_system`, `chunk_count`, `parent_doc_id`,
+`chunk_index`, `char_span`, `domain_resolution`, `lifecycle` and `evidence_ref`.
+So a note cannot archive or supersede itself or name an evidence document by
+frontmatter, and a re-sync keeps a `lifecycle` a governed path stored on the row.
+A re-sync merges the stored metadata under the new, so a top-level key a row
+stored before a key was reserved stays until the row is rewritten without it.
 Cross-file near-duplicates are warned about in the report, never
 skipped. Every new/changed file emits `MEMORY_STORED`; each run emits a
 `CORPUS_SYNCED` summary event.
@@ -3990,7 +3997,7 @@ trellis retrieve entity <entity_id> [--format text|json]
 {
   "node_id": "01JRK5N7QF",
   "node_type": "SoftwareApplication",
-  "properties": {"name": "auth-service", "domain": "platform"}
+  "properties": {"name": "auth-service", "domain": "accounts-portal"}
 }
 ```
 
@@ -4116,7 +4123,7 @@ trellis retrieve precedents [--domain DOMAIN] [--limit N] [--format text|json]
     {
       "event_id": "01JRKBC1QF",
       "entity_id": "01JRKBC2QF",
-      "payload": {"title": "Database pool configuration pattern", "domain": "backend"}
+      "payload": {"title": "Database pool configuration pattern", "domain": "orders-api"}
     }
   ]
 }
@@ -4255,8 +4262,10 @@ Each item the graph axis serves from a seed carries `metadata["graph_seed_namesp
 **Example:**
 
 ```bash
-trellis retrieve pack --intent "deploy checklist for staging" --domain platform --max-items 10 --format json
+trellis retrieve pack --intent "deploy checklist for staging" --domain storefront-web --max-items 10 --format json
 ```
+
+`--domain` names a project or system, and an item tagged with another domain is dropped from the pack (one with no domain is kept); leave it off to search across projects.
 
 **JSON output** (same shape as `POST /api/v1/packs`, plus `intent_family` and `budget`):
 
@@ -4265,7 +4274,7 @@ trellis retrieve pack --intent "deploy checklist for staging" --domain platform 
   "status": "ok",
   "pack_id": "01M1JRS7FABTXV96WKFT76GR0R",
   "intent": "deploy checklist for staging",
-  "domain": "platform",
+  "domain": "storefront-web",
   "agent_id": null,
   "intent_family": "general_context",
   "count": 5,
@@ -4430,12 +4439,20 @@ Three properties worth knowing:
 
 A third gate runs **after** collection, over the whole pool (#613): an item whose `Lifecycle` is `superseded` is withheld under reason `superseded` only when the `superseded_by` it names is itself a candidate — by `item_id`, or as a graph node whose `evidence_ref` property is that document id. With the successor absent the loser is served as before (recency-demoted, fetchable); a malformed stamp never hides; a supersession cycle is served whole with one `supersession_cycle_kept` warning. The gate runs before the budget walk, so a successor that is a candidate but is then cut by `max_items` / `max_tokens` (or by the rendered pack's own token budget) leaves neither version served; the withholding note still counts the loser under `superseded`.
 
-The stamp's first deterministic producer is an explicit declaration by the agent that wrote the replacement (#613). `save_memory(content, supersedes=T)` marks document `T` superseded by the memory it stores — or, on an exact-content hit, by the document that already holds that content. `save_knowledge(name, content=… or evidence_ref=…, supersedes=N)` marks entity `N` **and** `N`'s evidence document superseded by the *new entity's evidence document*, because that document id is what a pack carries for the new version and what the gate matches. Both stamps are governed writes: `evidence.ingest` for a document (metadata-only — the content goes back unchanged, the write clock is kept, nothing is re-embedded, and the lifecycle is mirrored onto the vector row) and `entity.update` for a node, each with `requested_by` set to the calling surface (`mcp:save_memory` / `mcp:save_knowledge`). Every check runs before the first write, and a refusal writes nothing and says so: an id that is not a document (`save_memory`) or not an entity (`save_knowledge`), an archived target (the stamp replaces the whole `lifecycle` value, so stamping would un-archive it), a target already superseded by something else, a self-reference, a revert that would close a cycle the gate keeps whole, and — for `save_memory` only — a target that is part of a chunked document (its chunks are separate rows the gate would keep serving) or content that near-duplicates a memory other than the target. A `save_memory` target under the `trace-summary:` prefix is refused on the id alone, before any lookup, so the answer is the same whether or not the row exists: that namespace belongs to the trace embed worker (#1076). `save_knowledge` does not refuse over `N`'s evidence document: one that is missing, chunked, archived, already superseded by something else, or under the `trace-summary:` prefix (read on the id alone, so the trace embed worker's summary is left whether or not the row exists; the write guard still refuses a caller's stamp on it, #1076) is left unchanged and named in the reply, and `N` is still stamped. On `save_knowledge` the stamps go on once the new evidence document exists and before the entity is created, so a failure never leaves a new entity beside an old version that is still served. The stamps carry no idempotency key and check state instead: re-sending a call writes nothing already in place, finishes a call that failed partway, and re-applies a stamp an operator has undone. An explicit `supersedes=` bypasses the reconcile-on-write judge (`TRELLIS_ENABLE_RECONCILE_ON_WRITE`), since the caller has already said what the write replaces. The parameter is MCP-only; REST, the CLI and the SDK have no equivalent yet. `supersedes=` is the only way a caller replaces a document through `save_memory`: its `metadata` argument may not carry `lifecycle` or `evidence_ref`, whatever the value, because the pack builder withholds items by id and either key would act on an item other than the memory (a `lifecycle` withholds every item under the document's id, a graph node's included; an `evidence_ref` makes the document the successor another item's `superseded_by` resolves to), nor `correction_proposal_id`, `correction_of` or `correction_evidence_uri`, which only `trellis curate corrections apply` writes. That is an `INVALID_PARAMS` before anything is read or written (the same strict rule as `POST /documents`), with `data.field` naming the key, and it is judged on the caller's metadata alone: the stamp `supersedes=` writes, the `reconciliation`, `updates_doc_id` and `supersedes_doc_id` keys a reconcile verdict adds, and `save_knowledge`'s `evidence_ref` on its own node are not the caller's `metadata` and are untouched.
+The stamp's first deterministic producer is an explicit declaration by the agent that wrote the replacement (#613). `save_memory(content, supersedes=T)` marks document `T` superseded by the memory it stores — or, on an exact-content hit, by the document that already holds that content. `save_knowledge(name, content=… or evidence_ref=…, supersedes=N)` marks entity `N` **and** `N`'s evidence document superseded by the *new entity's evidence document*, because that document id is what a pack carries for the new version and what the gate matches. Both stamps are governed writes: `evidence.ingest` for a document (metadata-only — the content goes back unchanged, the write clock is kept, nothing is re-embedded, and the lifecycle is mirrored onto the vector row) and `entity.update` for a node, each with `requested_by` set to the calling surface (`mcp:save_memory` / `mcp:save_knowledge`). Every check runs before the first write, and a refusal writes nothing and says so: an id that is not a document (`save_memory`) or not an entity (`save_knowledge`), an archived target (the stamp replaces the whole `lifecycle` value, so stamping would un-archive it), a target already superseded by something else, a self-reference, a revert that would close a cycle the gate keeps whole, and — for `save_memory` only — a target that is part of a chunked document (its chunks are separate rows the gate would keep serving) or content that near-duplicates a memory other than the target. A `save_memory` target under the `trace-summary:` prefix is refused on the id alone, before any lookup, so the answer is the same whether or not the row exists: that namespace belongs to the trace embed worker (#1076). `save_knowledge` does not refuse over `N`'s evidence document: one that is missing, chunked, archived, already superseded by something else, or under the `trace-summary:` prefix (read on the id alone, so the trace embed worker's summary is left whether or not the row exists; the write guard still refuses a caller's stamp on it, #1076) is left unchanged and named in the reply, and `N` is still stamped. On `save_knowledge` the stamps go on once the new evidence document exists and before the entity is created, so a failure never leaves a new entity beside an old version that is still served. The stamps carry no idempotency key and check state instead: re-sending a call writes nothing already in place, finishes a call that failed partway, and re-applies a stamp an operator has undone. An explicit `supersedes=` bypasses the reconcile-on-write judge (`TRELLIS_ENABLE_RECONCILE_ON_WRITE`), since the caller has already said what the write replaces. The parameter is MCP-only; REST, the CLI and the SDK have no equivalent yet. `supersedes=` is the only way a caller replaces a document through `save_memory`: its `metadata` argument may not carry `lifecycle` or `evidence_ref`, whatever the value, because the pack builder withholds items by id and either key would act on an item other than the memory (a `lifecycle` withholds every item under the document's id, a graph node's included; an `evidence_ref` makes the document the successor another item's `superseded_by` resolves to), nor `correction_proposal_id`, `correction_of` or `correction_evidence_uri`, which only `trellis curate corrections apply` writes. Nor `domain_resolution` (#1448), the project record demotion reads, which only the session-capture sweep and `trellis worker backfill-project-records` write. That is an `INVALID_PARAMS` before anything is read or written (the same strict rule as `POST /documents`), with `data.field` naming the key, and it is judged on the caller's metadata alone: the stamp `supersedes=` writes, the `reconciliation`, `updates_doc_id` and `supersedes_doc_id` keys a reconcile verdict adds, and `save_knowledge`'s `evidence_ref` on its own node are not the caller's `metadata` and are untouched.
 
 Undoing a stamp:
 
 - **Entity:** `execute_mutation("entity.update", {"entity_id": N, "properties": {"lifecycle": {"state": "current"}}})` — the same operation and top-level property merge as the stamp. It leaves `lifecycle` set to `current` rather than removing the key, which the gate reads exactly as an unstamped node. **Not for a precedent node**: `entity.update` refuses any write to `properties.lifecycle` where the current node type is `"precedent"`, naming `precedent.demote`/`precedent.reinstate` as the way to change it instead — those are the only path for a precedent, supersession stamp or not.
-- **Document (operator-only):** read the metadata bag with `GET /api/v1/documents/{doc_id}`, set its `lifecycle` to `{"state": "current"}`, and submit `execute_mutation("evidence.ingest", {"evidence": {"doc_id": …, "content": <unchanged>, "metadata": <bag>, "preserve_updated_at": true}}, idempotency_key=<fresh>)`, adding `"uri": <the bag's uri>` when the content is empty (the handler refuses empty content without one). `current` is the only `lifecycle` a caller may write through `execute_mutation` or `POST /commands/batch` (with no `superseded_by` or `valid_until`), and the bag's `evidence_ref`, when it has one, must go back unchanged: any other `lifecycle`, or a new or changed `evidence_ref`, is refused before anything is written. `execute_mutation` runs the default `soft` executor, so with `TRELLIS_ENABLE_EMBED_ON_INGEST=1` this re-embeds the document and restamps its vector row's `created_at`. There is no restore tool.
+- **Document (operator-only):** read the metadata bag with `GET /api/v1/documents/{doc_id}`, set its `lifecycle` to `{"state": "current"}`, and submit `execute_mutation("evidence.ingest", {"evidence": {"doc_id": …, "content": <unchanged>, "metadata": <bag>, "preserve_updated_at": true}}, idempotency_key=<fresh>)`, adding `"uri": <the bag's uri>` when the content is empty (the handler refuses empty content without one). `current` is the only `lifecycle` a caller may write through `execute_mutation` or `POST /commands/batch` (with no `superseded_by` or `valid_until`), and the bag's `evidence_ref` and `domain_resolution`, when it has them, must go back unchanged (`domain_resolution` compared type-strictly: `v: 2.0` is not `v: 2`, `true` is not `1`): any other `lifecycle`, or a new or changed `evidence_ref` or `domain_resolution`, is refused before anything is written. `execute_mutation` runs the default `soft` executor, so with `TRELLIS_ENABLE_EMBED_ON_INGEST=1` this re-embeds the document and restamps its vector row's `created_at`. There is no restore tool. On a session capture the bag must go back exactly as stored: `GET /documents/{id}` hides a `supersedes_doc_id` or `updates_doc_id` that names a document the reader may not see, and a bag read that way no longer matches, so the undo is refused (before #1448 it went through and dropped those keys). Read the bag with a credential cleared for both documents.
+
+On a `capture:` row the rest of the bag must also go back exactly as read, with the content unchanged: that is the one caller write the capture namespace accepts (below).
+
+#### Reserved capture ids
+
+A caller may neither create nor rewrite a document whose id starts `capture:` (#1448): `trellis worker backfill-project-records` selects rows by that prefix and joins each to a transcript by its `metadata.session_id`, so a row filed there naming another session's id would have that session's project stamped onto it, and demotion reads the record. `EvidenceIngestHandler`, which every REST and MCP document door ends in, refuses such a write with `reserved_capture_id` and nothing written, whether or not a row exists, unless it is a change to the row's `lifecycle` alone: the row exists at the caller's clearance, the write carries a `lifecycle`, the content is the stored content and every other metadata key is the stored one (type-strict). That is the write `save_memory(supersedes=<capture id>)`, the reconcile verdicts, `retention.restore`'s re-stamp and `trellis curate corrections apply` make on a target, and the undo above; which `lifecycle` a caller may send is still each door's rule. So `POST /documents` (which refuses any `lifecycle`), `POST /evidence` and `trellis ingest evidence` refuse every `capture:` id, and a `save_memory(doc_id="capture:...")` fails with the same message. **Behaviour change:** a re-put of a capture row with any other change (a new `session_id`, a dropped `lifecycle`, `reingest_redacted` over a redacted capture) is refused where it was accepted. The sweep writes through `sync_records`, never the handler, and the internal metadata writers (archive, noise tags, label writes, redaction, the backfill, `admin resync-vector-metadata`) write past it, so none of them is affected. No corpus or conversation sync can name the prefix: their ids are `corpus:<source>:` and `conversation:<source>:`, and no option chooses another.
+
+**Record audit, before `TRELLIS_DEMOTION_CITATION_SCOPE=own_project`.** This change rewrites no stored row. `trellis analyze domains --format json` reports `domain_resolution_audit`: `non_capture_rows_with_record` (parent rows outside `capture:` carrying a top-level `domain_resolution`) and `captures_not_sweep_shaped` (`capture:` parent rows without the sweep's marks, of which `with_record` carry a record). Redaction tombstones are not counted (a redaction strips the sweep's marks and is a sanctioned write). Both should be `0`; a row either counts was not left that way by a sanctioned writer, most likely a caller write before #1448, and its record is not evidence of a project. One case keeps a caller-chosen record alive by design: a corpus row written before #1448 from a note whose frontmatter named `domain_resolution` carries it at the top level, and a re-sync keeps it, because sync merges the stored bag under the new one (`{**stored, **metadata}`); the note's value now lands under `frontmatter_domain_resolution` and the old top-level key stays until the row is rewritten without it. It is counted under `non_capture_rows_with_record`. The sweep-shape marks are not proof of authorship (a caller who copied them before #1448 passes), so the audit is a floor, not a guarantee.
 
 ---
 
@@ -4488,7 +4505,7 @@ result = executor.execute(cmd)
 
 | Operation | Required Args | Description |
 |-----------|---------------|-------------|
-| `evidence.ingest` | `evidence` (dict) | Ingest evidence via the mutation pipeline. A caller-chosen `evidence.doc_id` may not start with `trace-summary:` (the trace embed worker's namespace: a row there makes the trace it names look already embedded, so its real summary is never written; code `reserved_trace_summary_id`), may not sit in the `precedent://learning/` namespace, and may not be a minted `<x>#chunk-<digits>` chunk id (both `reserved_document_id`). The prefix is exact and case-sensitive. `POST /api/v1/evidence`, `POST /api/v1/documents`, MCP `save_memory` and `trellis ingest evidence` refuse it the same way |
+| `evidence.ingest` | `evidence` (dict) | Ingest evidence via the mutation pipeline. A write at an `evidence.doc_id` under `capture:` is refused (`reserved_capture_id`) unless it changes the row's `lifecycle` alone ([Reserved capture ids](#reserved-capture-ids)). A caller-chosen `evidence.doc_id` may not start with `trace-summary:` (the trace embed worker's namespace: a row there makes the trace it names look already embedded, so its real summary is never written; code `reserved_trace_summary_id`), may not sit in the `precedent://learning/` namespace, and may not be a minted `<x>#chunk-<digits>` chunk id (both `reserved_document_id`). The prefix is exact and case-sensitive. `POST /api/v1/evidence`, `POST /api/v1/documents`, MCP `save_memory` and `trellis ingest evidence` refuse it the same way |
 | `classification.set` | `doc_id`, `sensitivity` | Relabel a document's `DataClassification.sensitivity` (metadata only; `updated_at` preserved, vector row re-mirrored). A document above the caller's clearance is `target_not_found`, as a missing one is; a requested label above the caller's clearance is refused (`policy_violation`, nothing written); a chunk id is `classification_set_chunk`; an id that is not a live document (a graph node, a trace, a deleted document) is `target_not_found`, as a missing one is; a malformed `doc_id`/`sensitivity` is `classification_set_shape`. Re-applying the stored label is a successful no-op, with two exceptions. `restricted` over a record that cannot be parsed, which reads `restricted` without stating it, replaces the record: fields that validate are kept, and anything else is dropped and not kept anywhere. `public` writes the exact record an `external` key reads, so a record that only reads `public` is rewritten, and one carrying regulatory tags, a jurisdiction, another version or an unknown field is refused (`classification_public_discards`, nothing written). A row whose `metadata` is not an object fails with `Execution failed: <class>` and is not repaired. Also available via `trellis curate classify-sensitivity` and `POST /api/v1/documents/{doc_id}/sensitivity` |
 | `classification.tag_regulatory` | `doc_id`, `tags` (list of strings) or `clear` (bool) | Set a document's `DataClassification.regulatory_tags` without changing which documents a key can read (metadata only; `updated_at` preserved, vector row re-mirrored). `tags` replaces the set (lower-cased, de-duplicated, sorted; at most 32 distinct tags of at most 64 characters, counted after normalisation); `clear: true` with no `tags` removes it. Writes only that field and leaves `classified_by` alone; a document with no record gets one at `internal` with `classified_by: ["regulatory-tag"]`, which `classify label-candidates` still scans. A `public` document, a record that cannot be read and a chunk id are refused with nothing written (`regulatory_tags_public`, `regulatory_tags_corrupt_record`, `regulatory_tags_chunk`); a document above the caller's clearance, and an id that is not a live document, is `target_not_found`; both or neither of `tags`/`clear` is `regulatory_tags_shape`. Also available via `trellis curate tag-regulatory` and `POST /api/v1/documents/{doc_id}/regulatory-tags`, and through MCP `execute_mutation` and REST `POST /commands/batch` with the caller's clearance (no dedicated MCP tool) |
 | `evidence.attach` | `evidence_id`, `target_id`, `target_type` | Attach evidence to a trace, entity, or precedent |
@@ -4747,9 +4764,21 @@ side unrecorded or `none_*`, or a pack that named no domain, counts as under
 `all`: unknown is not evidence of a wrong project, and history carries no
 records. Helpful citations are never scoped. The item side is the item's own
 document row: a chunk is not read through its parent, and a trace id has no
-row, so both read as unknown. Each `demotion_screen.decisions[]` row carries
+row, so both read as unknown. Since #1448 a caller can neither write the
+item's record nor steer one onto a row: every caller document door refuses
+`metadata.domain_resolution`, no caller door may create or rewrite a `capture:`
+row (the backfill's selection), and the backfill reads only sweep-shaped rows.
+Rows written before #1448 are not covered by that: run the
+[record audit](#reserved-capture-ids) before switching `own_project` on.
+Each `demotion_screen.decisions[]` row carries
 `unhelpful_counted` (what the active scope counted), `unhelpful_foreign_project`
-and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An unrecognised
+and `unhelpful_unknown_side` beside the raw `unhelpful_count`. An item cited
+unhelpful whose every unhelpful citation the scope discounted is refused as
+`all_unhelpful_citations_discounted`, not `no_unhelpful_citation` (which means
+nobody cited it unhelpful); `all` never produces it. The report's
+`citation_scope_reads_degraded` counts items whose own document row could not be
+read (once per item); each reads as an unknown side, so it counts under both
+scopes, and the text output prints the count when it is not zero. An unrecognised
 env or stored value resolves to `all` with a warning naming the variable or
 setting, never the value; `trellis admin settings set` refuses one.
 
@@ -4930,6 +4959,19 @@ subject no pack can serve (a distillation `discard` refs a session) — reported
 per `op_type` × `decision`. Only servings at or after the judgment count; the
 `*_any_order` fields drop that constraint. A document subject also matches its
 own `<id>#chunk-N` servings, while a chunk subject matches only itself.
+
+**Ignored (report-only).** An id named in `ignored_item_ids` (read and not
+used, not a verdict of noise) moves no rung, rollup or gate reading. Each cell
+adds `named_ignored`: rows below cited whose subject a grader named ignored in
+a pack that served it at or after the judgment, split as
+`graded_uncited_ignored` and `served_ungraded_ignored` (a pack graded only with
+ignored ids stays unattributed, so its servings stay `served_ungraded`). A
+cited row is never counted ignored: helpful > unhelpful > ignored, the rule
+`analyze value` applies. The report also gives
+`feedback_rows_with_ignored_field` (rows carrying the key at all; the writer
+omits it when it has no ids), `pack_targeted_ignored_only` and
+`ignored_stray_citations` (ignored ids their pack never served). The text
+output names a cell's ignored rows only when it has some.
 
 The **Phase 1 gate** asks for more than 500 graded rows per 30 days, where graded
 means joined to an outcome. `gate_verdict` is decided on rows cited after their
@@ -5463,6 +5505,21 @@ the feedback naming it, reaches no count in any arm. The width arms
 budget walk; `--class-prior` and `--graph-selection` are removal-only and count
 servings per `(pack_id, item_id)`. The `PACK_ASSEMBLED` table rows for
 `injected_items[]` and `budget_trace[]` describe what each reads.
+
+**Session dedup.** The width arms, `--authority-rank` and `--feedback-prior`
+carry `session_dedup_note`, empty unless the policy changes the form of at least
+one serving (a body the pack served is a pointer under the policy, or a pointer
+the pack served gets a body; a wider `--body-items` does the second) and at
+least one replayed pack withheld items by session dedup (a `rejected_items[]` row with reason `session_dedup` or
+`session_dedup_pointer_repeat`). Replay cannot rebuild a session's dedup state:
+what a later pack in a session withholds depends on the form earlier packs served
+each item in, which such a policy changes. For those sessions the counterfactual's
+items and tokens are an estimate and can be off in either direction (a later pack
+may withhold what the replay counts as served, or serve what it withheld). A
+serving the policy only drops or newly admits does not set the note, and the
+re-ranking arms count only the deduped packs they replayed. The note's three
+counts are bodies made pointers, pointers given bodies, and deduped packs. The
+text output prints the note when it is set; `notes` is unchanged.
 
 **Authority-rank arm.** `trellis analyze replay --authority-rank [--days N]
 [--format text|json]` prices turning on `authority_rank_mode`
@@ -6868,8 +6925,20 @@ trellis worker backfill-project-records [--apply] [--limit N] [--stale-versions]
 joined on its stored `metadata["session_id"]` to every transcript under the root whose
 file stem equals it, which is how the sweep derives a session id, sub-agent
 transcripts nested under their parent session included. Nothing else is read: never
-the capture's text, title or tags. No transcript, or no `session_id`:
-`transcript_missing`, and no record is written. A capture whose only matching
+the capture's text, title or tags. No transcript: `transcript_missing`, and no record
+is written.
+
+**Only sweep-shaped rows are read (#1448).** Before the join, the row must carry the
+marks every sweep write leaves: `metadata.source_system` equal to the id's `<source>`
+segment, and `metadata.source_path` of the form `session/<session_id>#<n>` naming the
+row's own `session_id` (`trellis.core.reserved_doc_ids.is_sweep_shaped_capture`). It is
+checked on the first read and again on the re-read before the write. A row without
+them (no `session_id` included) is `not_a_capture` and nothing is written. These marks
+are not proof of authorship: they were writable through a caller door until #1448
+reserved the `capture:` namespace, so a row a caller planted earlier with the same
+shape passes. Since #1448 no caller door may create or rewrite a `capture:` row (see
+[Reserved document ids](#reserved-capture-ids)), so a row written after it is the
+sweep's. A capture whose only matching
 transcripts sit under a temp-directory project (`is_ephemeral_project`, the sweep's
 own skip rule) is `ephemeral` and nothing is written; one with both a temp-directory
 transcript and another is `ambiguous`, because the capture may have come from either.
@@ -6937,7 +7006,8 @@ skip one; a second run picks up a skipped row.
 | `stale_version` | Carries an older-version record; `--stale-versions` not passed | no |
 | `stale_kept` | `--stale-versions`, but the capture-time record would become `cwd_absent` | no |
 | `ephemeral` | Only temp-directory transcripts match | no |
-| `transcript_missing` | No transcript matches, or no `session_id` | no |
+| `not_a_capture` | The row lacks the sweep's marks (`source_system`, a `source_path` naming its `session_id`) | no |
+| `transcript_missing` | No transcript matches the row's `session_id` | no |
 | `ambiguous` | Matching transcripts disagree, or mix temp-directory and other | no |
 | `redacted` | A redaction tombstone, read or landing before the write | no |
 | `vanished` | Deleted while the run went | no |
@@ -7855,7 +7925,7 @@ above its own clearance, and cannot touch a document it may not read.**
   `lifecycle` or `evidence_ref` key in `metadata` is also a 422, whatever its
   value and the caller: the pack builder withholds by id, so a `lifecycle` would
   withhold every item under this document's id (a graph node's included) and an
-  `evidence_ref` the item whose successor it names. `correction_proposal_id`, `correction_of` and `correction_evidence_uri` are refused the same way: only `trellis curate corrections apply` writes them. Supersede with MCP `save_memory(supersedes=...)`; the
+  `evidence_ref` the item whose successor it names. `correction_proposal_id`, `correction_of` and `correction_evidence_uri` are refused the same way: only `trellis curate corrections apply` writes them. So is `domain_resolution`, the project record demotion reads under `own_project` scope: only the session-capture sweep and `trellis worker backfill-project-records` write it, and neither passes this door (#1448). A `doc_id` under `capture:` is refused here too (`reserved_capture_id`): this route cannot send a `lifecycle`, the one change a caller may make to a capture row. Supersede with MCP `save_memory(supersedes=...)`; the
   refusal names the writer for each key. The handler does not hold this rule:
   `evidence.ingest` takes the keys from `save_memory(supersedes=)`, so each
   agent-facing door holds it. MCP `save_memory` holds the same strict rule on
@@ -7866,7 +7936,7 @@ above its own clearance, and cannot touch a document it may not read.**
   `lifecycle` is accepted only as `{"state": "current"}` with every other field
   null or at its default (the operator restore below; a set field, a
   `deprecation_reason` included, is refused), and
-  an `evidence_ref` only when it equals the value the document the command writes
+  an `evidence_ref`, a correction note or a `domain_resolution` only when it equals the value the document the command writes
   already holds (so a metadata bag read back
   and re-sent keeps working). Anything else is a 422 for the whole batch,
   before any command runs, or an `INVALID_PARAMS` for `execute_mutation`, and the
@@ -8092,10 +8162,10 @@ trellis admin api-keys list --format json
 trellis admin api-keys revoke <KEY_ID> --format json
 
 # Mint with a default domain for the traces the key writes (see "Per-key default domain")
-trellis admin api-keys create --name ingest-bot --scopes ingest --default-domain platform
+trellis admin api-keys create --name ingest-bot --scopes ingest --default-domain storefront-web
 
 # Set or remove a live key's default domain
-trellis admin api-keys set-defaults <KEY_ID> --domain platform --format json
+trellis admin api-keys set-defaults <KEY_ID> --domain storefront-web --format json
 trellis admin api-keys set-defaults <KEY_ID> --clear
 ```
 
@@ -8490,7 +8560,7 @@ day-window selector drive all charts.
 
 ## MCP Macro Tools
 
-Start with `trellis-mcp`. The server is a package: `mcp/server.py` is the entry point and re-exports the old module's names, and the tools live in `mcp/tools/<family>.py` (see [testing.md § Patching a name in the MCP server](testing.md#patching-a-name-in-the-mcp-server)). 16 tools: 10 core tools and 3 sectioned-context tools for richer pack assembly return markdown, and 3 structured tools (observations + the mutation escape hatch) return JSON.
+Start with `trellis-mcp`. The server is a package: `mcp/server.py` is the entry point and re-exports the old module's names, and the tools live in `mcp/tools/<family>.py` (see [testing.md § Patching a name in the MCP server](testing.md#patching-a-name-in-the-mcp-server)). 20 tools: 12 core tools and 3 sectioned-context tools for richer pack assembly return markdown, and 5 structured tools (observations, the mutation escape hatch and the two admin-scope API-key tools) return JSON. The count and each table below are pinned to the registered tools by `tests/unit/mcp/test_readme_tool_count.py`.
 
 **Core tools**
 
@@ -8526,6 +8596,8 @@ All three now route through the same one retrieval path as `get_context` and are
 | `record_observation` | `subject_entity_id`, `subject_entity_type`, `observer_agent_id`, `content`, `confidence`, `evidence_ref?`, `metadata?` | JSON `{"status": "ok", "observation_id": ...}`. Lands an `Observation` node with a `hasObservation` edge from the subject — see [schemas.md → Observation](schemas.md#observation). Routed through the governed pipeline (`observation.record`); an `evidence_ref` must name a document the key may read, else `{"status": "rejected", ...}` (see "A graph node's `evidence_ref` names a document" under Sensitivity clearance). |
 | `query_observations` | `subject_entity_id?`, `observer_agent_id?`, `limit?` | JSON `{"status": "ok", "observations": [...]}` — each entry is the Observation property dict plus `node_id` and `node_type`. |
 | `execute_mutation` | `operation`, `args`, `idempotency_key?`, `actor?` | JSON `CommandResult`. MCP parity with `POST /commands/batch` for a single command; same five-stage governed pipeline, so policy gates and audit events apply identically. One difference: for `trace.ingest` the server sets `metadata.project` before ingest and targets the command at the trace (`target_type: "trace"`, the trace's id), as for `save_experience` ([trace-format.md § Project stamp](trace-format.md#project-stamp)). `operation` accepts the wire value (`"link.create"`) or the enum key (`"LINK_CREATE"`). Any operation outside `NON_DESTRUCTIVE_OPERATIONS` (entity merge, redaction, retention prune, alias rebind, link/label removal, schedule/settings/classify-rule writes) is refused before a `Command` is built unless the caller holds `admin`: over HTTP transport this reads the FastMCP access token's scopes; on stdio, the trusted local transport, it is allowed unconditionally. The refusal is the tool's normal error reply (`POLICY_DENIED`), not a fabricated success. `actor` stays a caller-chosen audit label; `admin` does not verify it. |
+| `list_api_keys` | none | JSON `{"status": "ok", "keys": [...], "count": N}`: every key, live and revoked, never a secret or its hash. Needs the `admin` scope; see [API key management](#api-key-management). |
+| `revoke_api_key` | `key_id` | JSON with `status` (`ok` on success) and `key_id`, or `reason` and `message` when refused. Revokes through the governed pipeline; needs a stored `admin` key, refuses an unidentified session and the key it is authenticated with. See [API key management](#api-key-management). |
 
 `session_id` lets `get_context` and the three sectioned tools deduplicate items returned by recent calls in the same session. `max_tokens` defaults to 2000, and `get_items` to 4000. The three sectioned tools default to `retrieval.budgets` in `config.yaml`, or 4000 if it is unset; pass `max_tokens > 0` to override it.
 
@@ -8702,7 +8774,10 @@ number is.
 
 - An explicit `rating` is always recorded as sent (a `rating` of 1.0 on an unhelpful-only call is the
   caller's claim). An explicit `success` alone is recorded as sent, with `rating` 1.0 / 0.0 as before.
-  Neither is marked.
+  Neither is marked. An explicit `success` sent beside a `rating` is also recorded as sent, even when
+  the two contradict (`rating` 0.2 with `success` true is a success): demotion, promotion and advisories
+  read `success`, so the rating does not overrule it (#1436). `trellis curate feedback` and
+  `POST /feedback` take no `success` and always derive it from the rating.
 - `followed_advisory_ids` and `ignored_item_ids` do not count in the share. An advisory is guidance the
   agent acted on, not a verdict on a served item (it is never a member of the pack's `injected_item_ids`),
   and ignored scores nothing yet.
@@ -8859,8 +8934,10 @@ from trellis_sdk.skills import (
     get_recent_activity,
 )
 
-context = get_context_for_task(client, "implement retry logic", domain="backend")
+context = get_context_for_task(client, "implement retry logic", domain="orders-api")
 ```
+
+`domain=` drops items tagged with another domain; omit it to search across projects.
 
 All skill functions return `str` (markdown), not data objects.
 
@@ -8888,7 +8965,7 @@ injector = ContextInjector(client)
 recorder = TraceRecorder(client, workflow_id="run-42", agent_id="planner")
 feedback = ResultFeedback(client)
 
-brief = injector.for_intent("add rate limiting", domain="backend")   # -> markdown
+brief = injector.for_intent("add rate limiting", domain="orders-api") # -> markdown
 trace_id = recorder.record("plan", "success", 1200, summary="done")   # -> trace_id | None
 result = feedback.record_success(                                     # -> HookResult
     target_entity_id="entity:orders-api",

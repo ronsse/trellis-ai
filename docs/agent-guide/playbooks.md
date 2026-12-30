@@ -39,7 +39,7 @@ cat <<'EOF' > /tmp/trace.json
   },
   "context": {
     "agent_id": "code-orchestrator",
-    "domain": "backend",
+    "domain": "accounts-api",
     "started_at": "2026-03-10T14:00:00Z",
     "ended_at": "2026-03-10T14:05:00Z"
   }
@@ -90,13 +90,15 @@ trellis retrieve search "database migration email_verified" --limit 10 --format 
 2. Check for applicable precedents.
 
 ```bash
-trellis retrieve precedents --domain backend --format json
+trellis retrieve precedents --domain accounts-api --format json
 ```
+
+`--domain` scopes the read: items tagged with another domain are dropped, so leave it off to search across projects.
 
 3. Assemble a context pack if the task is complex.
 
 ```bash
-trellis retrieve pack --intent "Add email_verified column to user table" --domain backend --max-items 20 --format json
+trellis retrieve pack --intent "Add email_verified column to user table" --domain accounts-api --max-items 20 --format json
 ```
 
 4. Review the returned items. Look for:
@@ -366,8 +368,10 @@ trellis-mcp
 
 ```
 Tool: get_context
-Args: {"intent": "implement payment retry with backoff", "domain": "backend", "max_tokens": 1500}
+Args: {"intent": "implement payment retry with backoff", "domain": "payments-service", "max_tokens": 1500}
 ```
+
+`domain` is a project or system name. It scopes the pack: an item tagged with another domain is dropped (one with no domain is kept), so omit it to search across projects.
 
 3. After completing work, save the experience:
 
@@ -417,10 +421,12 @@ client = TrellisClient(base_url="http://127.0.0.1:8420")
 from trellis_sdk.skills import get_context_for_task
 
 context_md = get_context_for_task(
-    client, "implement payment retry", domain="backend", max_tokens=1500
+    client, "implement payment retry", domain="payments-service", max_tokens=1500
 )
 # context_md is a markdown string — inject directly into the LLM prompt
 ```
+
+As with `get_context`, `domain=` drops items tagged with another domain.
 
 3. Ingest a trace after completing work:
 
@@ -430,7 +436,7 @@ trace_id = client.ingest_trace({
     "intent": "Implemented payment retry with exponential backoff",
     "steps": [...],
     "outcome": {"status": "success", "summary": "All tests pass"},
-    "context": {"agent_id": "orchestrator", "domain": "backend"},
+    "context": {"agent_id": "orchestrator", "domain": "payments-service"},
 })
 ```
 
@@ -966,16 +972,18 @@ from trellis_sdk import ContextInjector, TraceRecorder, ResultFeedback, TrellisC
 
 client = TrellisClient(base_url="http://127.0.0.1:8420")
 injector = ContextInjector(client)
-recorder = TraceRecorder(client, workflow_id=run_id, agent_id="planner", domain="backend")
+recorder = TraceRecorder(client, workflow_id=run_id, agent_id="planner", domain="orders-api")
 feedback = ResultFeedback(client)
 ```
 
 2. **Pre-step** — inject context into the agent's prompt:
 
 ```python
-brief = injector.for_intent(step_intent, domain="backend")  # "" if unavailable
+brief = injector.for_intent(step_intent, domain="orders-api")  # "" if unavailable
 prompt = f"{step_intent}\n\n{brief}" if brief else step_intent
 ```
+
+`domain=` on the read drops items tagged with another domain; omit it to inject context from every project.
 
 3. Run the step (your agent / tool / LLM call), timing it.
 
@@ -1132,7 +1140,9 @@ from the transcripts that are still on disk.
    trellis worker backfill-project-records --format json
    ```
 
-   Read `outcomes`: `would_write` is what `--apply` will write; `transcript_missing`
+   Read `outcomes`: `would_write` is what `--apply` will write; `not_a_capture` is a
+   row under the prefix that lacks the sweep's marks (a caller wrote it; it gets no
+   record); `transcript_missing`
    is captures whose transcript is gone (they stay unrecorded; nothing is guessed);
    `ambiguous` is a session id whose transcripts disagree (or mix a temp directory
    with another); `ephemeral` is a capture

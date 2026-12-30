@@ -387,6 +387,84 @@ def test_store_read_failure_reads_as_unknown(
     assert (row.unhelpful_unknown_side, row.admitted) == (2, True)
 
 
+def test_failed_item_reads_are_counted_once_per_item(
+    event_log: SQLiteEventLog, doc_store: SQLiteDocumentStore
+) -> None:
+    """#1448: a failed item-side read is reported, not only logged.
+
+    Two items fail, one is read cleanly; each item is read once however many
+    citations it has, so the count is items, not citations.
+    """
+    broken = {"capture:broken-a", "capture:broken-b"}
+    for item_id in (*sorted(broken), "capture:fine"):
+        for _ in range(3):
+            _cite_unhelpful(event_log, item_id, BETA)
+    _filler(event_log)
+
+    class _PartlyBroken:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def get(self, doc_id: str) -> dict[str, Any] | None:
+            self.reads.append(doc_id)
+            if doc_id in broken:
+                msg = "synthetic read failure"
+                raise RuntimeError(msg)
+            return None
+
+    store = _PartlyBroken()
+    report = analyze_effectiveness(
+        event_log,
+        days=30,
+        document_store=store,  # type: ignore[arg-type]
+        demotion_settings={CITATION_SCOPE_SETTING: "own_project"},
+    )
+    assert report.citation_scope_reads_degraded == 2
+    assert sorted(store.reads) == [
+        "capture:broken-a",
+        "capture:broken-b",
+        "capture:fine",
+    ]
+    assert report.model_dump()["citation_scope_reads_degraded"] == 2
+
+
+def test_no_failed_read_reports_zero(
+    event_log: SQLiteEventLog, doc_store: SQLiteDocumentStore
+) -> None:
+    item_id = "capture:healthy"
+    _put_item(doc_store, item_id, ALPHA)
+    _cite_unhelpful(event_log, item_id, BETA)
+    _cite_unhelpful(event_log, item_id, BETA)
+    _filler(event_log)
+    report = analyze_effectiveness(event_log, days=30, document_store=doc_store)
+    assert report.citation_scope_reads_degraded == 0
+    no_store = analyze_effectiveness(event_log, days=30)
+    assert no_store.citation_scope_reads_degraded == 0
+
+
+def test_every_citation_discounted_has_its_own_reason(
+    event_log: SQLiteEventLog, doc_store: SQLiteDocumentStore
+) -> None:
+    """#1448: not ``no_unhelpful_citation``, which says nobody cited it."""
+    item_id = "capture:all-foreign"
+    _put_item(doc_store, item_id, ALPHA)
+    _cite_unhelpful(event_log, item_id, BETA)
+    _cite_unhelpful(event_log, item_id, BETA)
+    _filler(event_log)
+    report = analyze_effectiveness(
+        event_log,
+        days=30,
+        document_store=doc_store,
+        demotion_settings={CITATION_SCOPE_SETTING: "own_project"},
+    )
+    screen = report.demotion_screen
+    assert screen is not None
+    row = next(d for d in screen.decisions if d.item_id == item_id)
+    assert (row.admitted, row.reason) == (False, "all_unhelpful_citations_discounted")
+    assert screen.refused_by_reason.get("all_unhelpful_citations_discounted") == 1
+    assert "no_unhelpful_citation" not in screen.refused_by_reason
+
+
 def test_live_run_under_own_project_writes_only_the_scoped_set(
     event_log: SQLiteEventLog, doc_store: SQLiteDocumentStore
 ) -> None:

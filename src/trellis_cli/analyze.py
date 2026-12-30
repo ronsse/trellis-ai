@@ -473,6 +473,12 @@ def context_effectiveness(
                 f" (attributed packs: {screen.attributed_packs})"
             )
             _print_citation_scope_comparison(screen)
+            if report.citation_scope_reads_degraded:
+                console.print(
+                    "  [yellow]Item project reads failed:"
+                    f" {report.citation_scope_reads_degraded}[/yellow]"
+                    " (each read as an unknown side, counted under both scopes)"
+                )
 
         if report.item_scores:
             console.print()
@@ -2093,6 +2099,15 @@ def _render_feedback_prior_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{escape(note)}[/dim]")
+    _print_session_dedup_note(report)
+
+
+def _print_session_dedup_note(report: Any) -> None:
+    """The session-dedup caveat, when the report carries one."""
+    note = getattr(report, "session_dedup_note", "")
+    if note:
+        console.print()
+        console.print(f"  [yellow]{escape(note)}[/yellow]")
 
 
 def _render_authority_rank_replay(report: Any) -> None:
@@ -2130,6 +2145,7 @@ def _render_authority_rank_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{escape(note)}[/dim]")
+    _print_session_dedup_note(report)
 
 
 def _render_graph_selection_replay(report: Any) -> None:
@@ -2233,6 +2249,7 @@ def _render_replay(report: Any) -> None:
         console.print()
         for note in report.notes:
             console.print(f"  [dim]{note}[/dim]")
+    _print_session_dedup_note(report)
 
 
 def _relevance_cutoff_refusal(
@@ -2613,6 +2630,11 @@ def judged_outcomes(
                 f"cited helpful {cell.cited_helpful}, "
                 f"cited unhelpful {cell.cited_unhelpful}"
                 + (f", unservable {cell.unservable}" if cell.unservable else "")
+                + (
+                    f", named ignored {cell.named_ignored}"
+                    if cell.named_ignored
+                    else ""
+                )
             )
 
     if report.stray_citations:
@@ -5162,6 +5184,13 @@ def _print_domain_resolution(payload: dict[str, Any]) -> None:
     console.print(
         f"[bold]Pack domain records[/bold] ({packs['packs']} packs):"
         f" {_top_counts(packs['by_how'])}"
+    )
+    audit = payload["domain_resolution_audit"]
+    console.print(
+        "[bold]Record audit[/bold] (should be 0 before own_project):"
+        f" non-capture rows with a record {audit['non_capture_rows_with_record']},"
+        f" captures not sweep-shaped {audit['captures_not_sweep_shaped']}"
+        f" ({audit['with_record']} with a record)"
     )
 
 

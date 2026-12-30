@@ -938,6 +938,16 @@ _RESOLVER_BACKED_KNOBS = (
         48,
         12,
     ),
+    # #1448: without this row, ``GET /settings`` ignoring the stored scope
+    # passed every route test. An enum, so the "parsed" env value is itself.
+    (
+        "noise_demotion_citation_scope",
+        "TRELLIS_DEMOTION_CITATION_SCOPE",
+        "all",
+        "own_project",
+        "own_project",
+        "own_project",
+    ),
     # graph_max_subgraph_depth is deliberately absent from this list (see
     # TestGraphMaxSubgraphDepthIsEnvOnly below): unlike every other entry
     # here, its settings-store override is never consulted by anything,

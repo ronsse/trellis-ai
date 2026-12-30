@@ -69,7 +69,14 @@ def _seed(registry: StoreRegistry, tmp_path: Path) -> Path:
         None,
         DOC_ID,
         "A synthetic captured memory.",
-        {"session_id": SESSION, "distilled": True},
+        # The marks every sweep write leaves (#1448): without them the
+        # backfill counts the row ``not_a_capture``.
+        {
+            "session_id": SESSION,
+            "distilled": True,
+            "source_system": "claude-code",
+            "source_path": f"session/{SESSION}#0",
+        },
         preserve_updated_at=False,
     )
     return root

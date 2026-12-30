@@ -1949,3 +1949,116 @@ def test_a_twin_of_a_re_put_capture_keeps_its_stored_supersession(
     assert [w for w in once["written"] if w[0] == r_id] == [(r_id, target_id)] * 2
     assert once["stamps"][target_id][1] == r_id
     _assert_same_at_every_cadence(arms)
+
+
+# ---------------------------------------------------------------------------
+# A re-put capture's stored claim on a target this sweep superseded (#1437)
+# ---------------------------------------------------------------------------
+
+#: ``c`` (and ``d``) supersede T before ``a`` re-puts R, whose stored claim
+#: names T too; ``b`` and ``d`` vary what the batches around it hold.
+_CLAIM_ORDERS = (("c", "a"), ("c", "b", "a"), ("c", "d", "a"), ("c", "a", "d"))
+
+
+def _claim_arm(
+    arm: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], every: int
+) -> dict[str, Any]:
+    """Store R unlanded with a stored claim on T, then sweep *order* at *every*.
+
+    The claim is written onto R's stored parent directly, as an earlier sweep
+    that judged R a supersession of T and died before its chunks would have
+    left it; T is still current when this sweep begins.
+    """
+    arm.mkdir()
+    registry = _registry(arm)
+    session_a = _PROPERTY_SESSIONS["a"][0]
+    _keyed_session(arm / "earlier" / "proj" / f"{session_a}.jsonl", session_a, "a")
+    r_row = _leave_unlanded(registry, arm, _property_reply("a"))
+    t_id = "capture:claude-code:old-t"
+    _seed(registry, t_id, _family_memory(_FAMILY_T, 3))
+    docs = registry.knowledge.document_store
+    put_document(
+        docs,
+        registry.knowledge.vector_store,
+        r_row["doc_id"],
+        r_row["content"],
+        {
+            **r_row["metadata"],
+            "reconciliation": "supersede",
+            "supersedes_doc_id": t_id,
+        },
+        preserve_updated_at=True,
+    )
+    got = _sweep_property_sessions(registry, arm, monkeypatch, order, every)
+    (event,) = _sweep_events(registry)[-1:]
+    r_meta = docs.get(r_row["doc_id"])["metadata"]
+    return {
+        "r_id": r_row["doc_id"],
+        "t_id": t_id,
+        "r_claim": (r_meta.get("reconciliation"), r_meta.get("supersedes_doc_id")),
+        "event": (event["supersessions_refused"], event["warning_kinds"]),
+        **got,
+    }
+
+
+@pytest.mark.parametrize(
+    "order", _CLAIM_ORDERS, ids=["-".join(o) for o in _CLAIM_ORDERS]
+)
+def test_a_re_put_claim_on_a_target_the_sweep_superseded_is_refused_at_any_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]
+) -> None:
+    """R's stored claim on T is refused and recorded, never dropped unrecorded.
+
+    In a single pass R reaches :func:`apply_supersessions` with its claim
+    after ``c``'s stamp has taken T, so the claim is refused, counted on
+    ``supersessions_refused`` (and on the ``CAPTURE_SWEEP_COMPLETED`` event)
+    and withdrawn under ``stale_recheck``. A checkpoint after ``c`` must not
+    instead strip the claim off the candidate in adjudication, which counted
+    nothing and left R's stored row claiming a target that names ``c``.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    arms = {
+        every: _claim_arm(tmp_path / f"every{every}", monkeypatch, order, every)
+        for every in (100, 2, 1)
+    }
+    once = arms[100]
+    r_id, t_id = once["r_id"], once["t_id"]
+    refused = 1 + order.count("d")
+    assert once["report"]["supersessions_refused"] == refused
+    assert once["report"]["supersessions_failed"] == 0
+    assert once["event"][0] == refused
+    assert once["event"][1]["supersede_target_already_superseded"] == refused
+    assert (r_id, t_id) in once["written"]
+    # T keeps c's stamp; R no longer claims it.
+    successor = once["stamps"][t_id][1]
+    assert successor not in (None, r_id)
+    assert once["r_claim"] == ("stale_recheck", None)
+    for every, got in arms.items():
+        assert got["event"] == once["event"], every
+        assert got["r_claim"] == once["r_claim"], every
+    _assert_same_at_every_cadence(arms)
+
+
+@pytest.mark.parametrize("every", [100, 1])
+def test_a_re_put_claim_on_a_target_that_already_names_it_is_carried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, every: int
+) -> None:
+    """A target stamped for R before the sweep keeps R's claim on the record.
+
+    T already names R, so applying the claim is the same link again: R's
+    record carries it to the writer, and nothing is refused or failed.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    target_id = "capture:claude-code:old-r-target"
+    registry = _registry(tmp_path)
+    _seed(registry, target_id, _family_memory(_FAMILY_R, 1, respell_every=2))
+    r_id = _leave_unlanded_with_supersede(registry, tmp_path, target_id)["doc_id"]
+    record = Lifecycle(state="superseded", superseded_by=r_id)
+    TestRepairLeavesATargetAlone._set_lifecycle(
+        registry, target_id, record.model_dump(mode="json")
+    )
+    got = _sweep_property_sessions(registry, tmp_path, monkeypatch, ("a",), every)
+    assert got["written"] == [(r_id, target_id)]
+    assert got["stamps"][target_id][1] == r_id
+    assert got["report"]["supersessions_refused"] == 0
+    assert got["report"]["supersessions_failed"] == 0

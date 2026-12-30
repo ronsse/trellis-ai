@@ -103,3 +103,33 @@ def test_a_raising_event_log_never_fails_the_save(
 
     assert result.startswith("Memory saved:")
     assert _failures(temp_registry) == []
+
+
+class _RaisingLLM:
+    """A client whose call raises, as a timeout or a 5xx does (#1439)."""
+
+    async def generate(self, **kwargs: Any) -> LLMResponse:
+        msg = "upstream said: Zorvath Quellmire"
+        raise TimeoutError(msg)
+
+
+def test_a_raised_call_writes_a_model_error_row(
+    temp_registry: StoreRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1439: the call raising used to leave no row at all."""
+    monkeypatch.setattr(wiring_mod, "_build_llm_client_from_env", _RaisingLLM)
+
+    result = save_memory("Swapped the filter on the cellar pump.")
+
+    assert result.startswith("Memory saved:")
+    doc_id = result.split("Memory saved:")[1].strip()
+    (event,) = _failures(temp_registry)
+    payload = event.payload
+    assert payload["failure_kind"] == "model_error"
+    assert payload["source_hint"] == "save_memory"
+    assert payload["document_id"] == doc_id
+    assert payload["error_class"] == "TimeoutError"
+    # Neither the memory's text nor the error's message rides on the event.
+    assert "cellar" not in repr(payload)
+    assert "Zorvath" not in repr(payload)

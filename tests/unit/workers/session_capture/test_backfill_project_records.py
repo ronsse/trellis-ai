@@ -36,6 +36,7 @@ from trellis_workers.session_capture.backfill import (
     BACKFILLED_KEY,
     EPHEMERAL,
     ERROR,
+    NOT_A_CAPTURE,
     REDACTED,
     STALE_KEPT,
     STALE_VERSION,
@@ -382,7 +383,7 @@ class TestTheJoin:
         assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
         assert DOMAIN_RESOLUTION_KEY in _doc(registry, other)["metadata"]
 
-    def test_a_capture_with_no_session_id_is_missing(
+    def test_a_capture_with_no_session_id_is_not_a_capture(
         self, registry: StoreRegistry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         doc_id = _capture_without_record(
@@ -401,7 +402,10 @@ class TestTheJoin:
 
         report = _run(registry, tmp_path, apply=True)
 
-        assert report.outcomes[TRANSCRIPT_MISSING] == 1
+        # The sweep always writes the id, so a row without it is not one the
+        # sweep shaped (#1448); it was ``transcript_missing`` before.
+        assert report.outcomes[NOT_A_CAPTURE] == 1
+        assert report.outcomes[TRANSCRIPT_MISSING] == 0
         assert DOMAIN_RESOLUTION_KEY not in _doc(registry, doc_id)["metadata"]
 
     def test_a_subagent_transcript_reads_its_parent_sessions_project(

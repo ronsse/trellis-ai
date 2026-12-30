@@ -29,8 +29,11 @@ from trellis.core.precedent_document import (
     reserved_document_id_message,
 )
 from trellis.core.reserved_doc_ids import (
+    RESERVED_CAPTURE_ID_CODE,
     RESERVED_TRACE_SUMMARY_ID_CODE,
+    is_capture_doc_id,
     is_trace_summary_doc_id,
+    reserved_capture_id_message,
     reserved_trace_summary_id_message,
 )
 from trellis.core.vector_metadata import resolve_vector_store
@@ -308,6 +311,16 @@ def ingest_evidence(
             output_format,
             error_type="ValidationError",
             code=RESERVED_TRACE_SUMMARY_ID_CODE,
+        )
+    # And the session-capture sweep's (#1448). This command's write carries
+    # no lifecycle, the one change the handler accepts there, so any id under
+    # the prefix is refused, whether or not a row exists.
+    if is_capture_doc_id(evidence.evidence_id):
+        _fail(
+            reserved_capture_id_message("evidence_id", evidence.evidence_id),
+            output_format,
+            error_type="ValidationError",
+            code=RESERVED_CAPTURE_ID_CODE,
         )
 
     # Persist to document store

@@ -349,3 +349,5 @@ def test_effectiveness_route_reads_item_records(
     assert screen["admitted"] == []
     assert screen["scope_comparison"]["demoted_only_under_all"] == [item]
     assert screen["scope_comparison"]["unhelpful_foreign_project"] == 5
+    # The item's own row was read, so no read degraded; the key rides REST.
+    assert resp.json()["citation_scope_reads_degraded"] == 0

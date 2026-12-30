@@ -254,3 +254,69 @@ class TestDomainResolutionCounts:
             "by_version": {},
         }
         assert payload["pack_domain_resolution"] == {"packs": 0, "by_how": {}}
+
+
+class TestRecordAudit:
+    """Rows whose record no sanctioned writer put there (#1448)."""
+
+    def test_counts_non_capture_records_and_unshaped_captures(self, stores) -> None:
+        trace_store, document_store, event_log = stores
+        record = {"raw": "widget-app", "resolved": "widget-app", "how": "exact"}
+        shaped = {
+            "session_id": "sess-1",
+            "source_system": "claude-code",
+            "source_path": "session/sess-1#0",
+        }
+        document_store.put(
+            "capture:claude-code:a", "m", {**shaped, "domain_resolution": record}
+        )
+        document_store.put("capture:claude-code:b", "m", {"session_id": "sess-1"})
+        document_store.put(
+            "capture:claude-code:c",
+            "m",
+            {"session_id": "s", "domain_resolution": record},
+        )
+        document_store.put("doc-1", "other", {"domain_resolution": record})
+        document_store.put("doc-2", "other", {"frontmatter_domain_resolution": record})
+        # A chunk row is never counted.
+        document_store.put("doc-1#chunk-0", "part", {"domain_resolution": record})
+
+        payload = analyze_domains(trace_store, document_store, event_log).to_payload()
+
+        assert payload["domain_resolution_audit"] == {
+            "non_capture_rows_with_record": 1,
+            "captures_not_sweep_shaped": 2,
+            "with_record": 1,
+        }
+
+    def test_a_redaction_tombstone_is_not_counted(self, stores) -> None:
+        """A redaction strips the sweep's marks and is a sanctioned write."""
+        from trellis.core.document_write import REDACTION_TOMBSTONE_REASON
+        from trellis.schemas.classification import LIFECYCLE_KEY
+
+        trace_store, document_store, event_log = stores
+        tombstone = {
+            LIFECYCLE_KEY: {
+                "state": "archived",
+                "deprecation_reason": REDACTION_TOMBSTONE_REASON,
+            }
+        }
+        document_store.put("capture:claude-code:gone", "", tombstone)
+        # Not empty, so not a tombstone: an unshaped capture still counts.
+        document_store.put("capture:claude-code:kept", "text", tombstone)
+
+        payload = analyze_domains(trace_store, document_store, event_log).to_payload()
+
+        assert payload["domain_resolution_audit"] == {
+            "non_capture_rows_with_record": 0,
+            "captures_not_sweep_shaped": 1,
+            "with_record": 0,
+        }
+
+    def test_empty_stores_audit_zero(self, stores) -> None:
+        payload = analyze_domains(*stores).to_payload()
+        assert payload["domain_resolution_audit"] == {
+            "non_capture_rows_with_record": 0,
+            "captures_not_sweep_shaped": 0,
+            "with_record": 0,
+        }

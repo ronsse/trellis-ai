@@ -42,10 +42,15 @@ from trellis.core.write_config import (
 from trellis.extract.entity_resolution import build_name_alias_resolver
 from trellis.extract.save_memory import MEMORY_EXTRACT_MAX_TOKENS
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
+from trellis.ops.memory_extraction_health import (
+    PARTIAL_WRITE_KIND,
+    POLICY_DENIED_KIND,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from trellis.extract.telemetry import ExtractionFailureKind
     from trellis.stores.registry import StoreRegistry
 
 logger = structlog.get_logger(__name__)
@@ -160,10 +165,13 @@ def run_memory_extraction(
     ``doc_id`` (#1424): the memory is stored with nothing extracted from it,
     and no other row says so. A pass with no drafts, or whose every draft the
     policy dropped, writes nothing to the graph by design and emits nothing;
-    an extractor that raised has already written its own row. When at least
-    one command succeeds the pass writes one ``extraction.succeeded`` row
-    naming ``doc_id`` instead, the only evidence that clears the document's
-    loss in ``analyze health``.
+    an extractor whose LLM call raised or whose reply failed has already
+    written its own row (``model_error`` since #1439). When at least one
+    command succeeds the pass writes one ``extraction.succeeded`` row naming
+    ``doc_id`` instead, the only evidence that clears the document's loss in
+    ``analyze health``; when some commands succeeded and others did not, it
+    also writes an ``entities_partially_written`` row with both counts
+    (#1438), which is reported beside the losses, not as one.
     """
     if extractor is None:
         return (0, 0)
@@ -285,7 +293,15 @@ def _emit_if_nothing_written(
     drafted: Any,
     results: list[Any],
 ) -> None:
-    """Write ``entities_not_written`` when no command of the batch succeeded.
+    """Write a failure row when a command of the batch did not succeed.
+
+    ``policy_violation`` when every command was refused by a policy gate
+    (#1440): a decision, not a loss. Otherwise ``entities_not_written`` when
+    no command succeeded; when some did and
+    others did not, ``entities_partially_written`` with the counts of each
+    (#1438), which ``analyze health`` reports beside the losses because the
+    pass also wrote ``extraction.succeeded``. A batch whose every command
+    succeeded writes nothing here.
 
     A FAILED or REJECTED result is what the executor makes of a store error
     or a refusal, so the batch returns normally. "No command reported
@@ -299,14 +315,41 @@ def _emit_if_nothing_written(
 
         from trellis.mutate.commands import CommandStatus  # noqa: PLC0415
 
-        if drafted is None or any(r.status is CommandStatus.SUCCESS for r in results):
+        if drafted is None:
+            return
+        succeeded = sum(1 for r in results if r.status is CommandStatus.SUCCESS)
+        if succeeded and succeeded == len(results):
             return
         statuses = Counter(str(r.status) for r in results)
         by_status = ", ".join(f"{name} {n}" for name, n in sorted(statuses.items()))
-        outcome = f"0 of {len(results)} command(s) succeeded ({by_status})"
+        outcome = f"{succeeded} of {len(results)} command(s) succeeded ({by_status})"
         reasons = _rejection_reasons(results)
         if reasons:
             outcome = f"{outcome}; rejection_reason {reasons}"
+        if succeeded:
+            _emit_entities_not_written(
+                registry,
+                doc_id=doc_id,
+                drafted=drafted,
+                outcome=outcome,
+                error_class="EntitiesPartiallyWritten",
+                failure_kind=PARTIAL_WRITE_KIND,
+                commands=(succeeded, len(results) - succeeded),
+            )
+            return
+        if _all_policy_denied(results):
+            # A denial is a decision, not a loss (#1440): its own kind, kept
+            # out of ``lost_extractions`` and the repair's ``--lost`` set.
+            _emit_entities_not_written(
+                registry,
+                doc_id=doc_id,
+                drafted=drafted,
+                outcome=outcome,
+                error_class="PolicyDenied",
+                failure_kind=POLICY_DENIED_KIND,
+                commands=(0, len(results)),
+            )
+            return
         _emit_entities_not_written(
             registry,
             doc_id=doc_id,
@@ -318,6 +361,26 @@ def _emit_if_nothing_written(
         # GRACEFUL-DEGRADATION: telemetry about a lost write must not fail
         # the save it describes.
         logger.exception("entities_not_written_check_failed", doc_id=doc_id)
+
+
+def _all_policy_denied(results: list[Any]) -> bool:
+    """Whether every command was REJECTED by a policy gate, and there was one.
+
+    A batch mixing a denial with any other outcome (a store failure, a
+    validation refusal, a duplicate) is not a pure decision and stays
+    ``entities_not_written``.
+    """
+    from trellis.mutate.commands import (  # noqa: PLC0415
+        POLICY_REFUSAL_REASONS,
+        CommandStatus,
+    )
+
+    return bool(results) and all(
+        r.status is CommandStatus.REJECTED
+        and (getattr(r, "metadata", None) or {}).get("rejection_reason")
+        in POLICY_REFUSAL_REASONS
+        for r in results
+    )
 
 
 #: A ``rejection_reason`` is printed only in this shape. The executor's
@@ -354,8 +417,15 @@ def _emit_entities_not_written(
     drafted: Any,
     outcome: str,
     error_class: str,
+    failure_kind: ExtractionFailureKind = "entities_not_written",
+    commands: tuple[int, int] | None = None,
 ) -> None:
-    """Emit the ``entities_not_written`` row; advisory, wrapped whole."""
+    """Emit the batch's failure row; advisory, wrapped whole.
+
+    ``entities_not_written`` unless the caller names another kind; only a
+    named kind carries ``commands`` (``(succeeded, refused)``), so the
+    ``entities_not_written`` payload keeps the keys it always had.
+    """
     try:
         from trellis.extract.telemetry import (  # noqa: PLC0415
             emit_extraction_failure,
@@ -365,6 +435,7 @@ def _emit_entities_not_written(
         logger.error(
             "memory_extraction_entities_not_written",
             doc_id=doc_id,
+            failure_kind=failure_kind,
             entity_drafts=entities,
             edge_drafts=edges,
             error_class=error_class,
@@ -373,7 +444,7 @@ def _emit_entities_not_written(
             event_log=registry.operational.event_log,
             extractor_id=drafted.extractor_used,
             extractor_tier=drafted.tier,
-            failure_kind="entities_not_written",
+            failure_kind=failure_kind,
             source_hint="save_memory",
             document_id=doc_id,
             error_class=error_class,
@@ -381,6 +452,7 @@ def _emit_entities_not_written(
                 f"{entities} entity and {edges} edge draft(s) reached the "
                 f"write; {outcome}"
             ),
+            commands=commands,
         )
     except Exception:
         # GRACEFUL-DEGRADATION: telemetry about a lost write must not fail
