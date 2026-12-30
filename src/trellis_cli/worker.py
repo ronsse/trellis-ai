@@ -2725,8 +2725,8 @@ def _render_capture_text(payload: dict[str, Any]) -> None:
         # ordinary outcome, not a defect (#1411).
         console.print(
             f"  {payload['supersessions_refused']} supersession(s) refused: "
-            f"the target was no longer current (already superseded, archived "
-            f"or deprecated) — see warnings."
+            f"the target was no longer current (already superseded, archived, "
+            f"deprecated or deleted) — see warnings."
         )
     if payload["sessions_judge_unavailable"]:
         by_reason = ", ".join(

@@ -40,6 +40,7 @@ from trellis.extract.telemetry import (
     ParseSalvageKind,
     emit_extraction_failure,
     emit_parse_salvaged,
+    mark_failure_recorded,
 )
 from trellis.llm.json_response import (
     JSONParseOutcome,
@@ -341,7 +342,7 @@ class LLMExtractor:
         cannot replace the exception the caller is about to see.
         """
         try:
-            emit_extraction_failure(
+            appended = emit_extraction_failure(
                 event_log=self._event_log,
                 document_id=doc_id,
                 extractor_id=self.__class__.__name__,
@@ -354,6 +355,11 @@ class LLMExtractor:
                 error_class=type(exc).__name__,
                 error_excerpt=f"the LLM call raised (input length {len(text)})",
             )
+            # Once the row is appended, and not before: the memory-extraction
+            # seam then adds no ``extractor_raised`` row for the same raise,
+            # and writes its own when this one did not land (ADR §2.7).
+            if appended:
+                mark_failure_recorded(exc, doc_id)
         except Exception:
             # GRACEFUL-DEGRADATION: the caller re-raises the call's own error.
             logger.exception(

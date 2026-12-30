@@ -228,6 +228,18 @@ _FAILURE_KIND_ACTIONS: dict[str, str] = {
         "of them. Read the matching `mutation.rejected` events and the store "
         "logs for the batch: the extractor worked and the write path did not."
     ),
+    "entities_partially_written": (
+        "The governed graph write landed some of an extraction's drafts and "
+        "refused the rest. Read the row's `rejection_reason` codes and the "
+        "matching `mutation.rejected` events: the memory has entities, but "
+        "not all the ones the extractor drafted."
+    ),
+    "extractor_raised": (
+        "The extraction pass raised before any draft reached the write, "
+        "outside the LLM call. Read the `memory_extraction_failed` log line "
+        "for the stack trace (the row names only the exception class) and "
+        "fix the extractor or draft-policy code that raised."
+    ),
 }
 
 

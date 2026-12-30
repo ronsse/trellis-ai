@@ -43,6 +43,7 @@ from trellis.extract.entity_resolution import build_name_alias_resolver
 from trellis.extract.save_memory import MEMORY_EXTRACT_MAX_TOKENS
 from trellis.llm.routing import LLMConsumer, LLMRoutingError
 from trellis.ops.memory_extraction_health import (
+    EXTRACTOR_RAISED_KIND,
     PARTIAL_WRITE_KIND,
     POLICY_DENIED_KIND,
 )
@@ -166,7 +167,9 @@ def run_memory_extraction(
     and no other row says so. A pass with no drafts, or whose every draft the
     policy dropped, writes nothing to the graph by design and emits nothing;
     an extractor whose LLM call raised or whose reply failed has already
-    written its own row (``model_error`` since #1439). When at least one
+    written its own row (``model_error`` since #1439), and a pass that raised
+    anywhere else before a draft reached the write gets one
+    ``extractor_raised`` row here (:func:`_emit_extractor_raised`). When at least one
     command succeeds the pass writes one ``extraction.succeeded`` row naming
     ``doc_id`` instead, the only evidence that clears the document's loss in
     ``analyze health``; when some commands succeeded and others did not, it
@@ -223,6 +226,10 @@ def run_memory_extraction(
                 drafted=drafted,
                 outcome="it raised",
                 error_class=type(exc).__name__,
+            )
+        else:
+            _emit_extractor_raised(
+                registry, extractor=extractor, doc_id=doc_id, exc=exc
             )
         return (0, 0)
     try:
@@ -361,6 +368,55 @@ def _emit_if_nothing_written(
         # GRACEFUL-DEGRADATION: telemetry about a lost write must not fail
         # the save it describes.
         logger.exception("entities_not_written_check_failed", doc_id=doc_id)
+
+
+#: The tiers an ``extraction.failed`` row may name (``ExtractionTier``).
+_TIERS: frozenset[str] = frozenset({"deterministic", "hybrid", "llm"})
+
+
+def _emit_extractor_raised(
+    registry: StoreRegistry,
+    *,
+    extractor: Any,
+    doc_id: str,
+    exc: Exception,
+) -> None:
+    """Write ``extractor_raised`` for a pass that raised before any draft was written.
+
+    Only when no row already accounts for the raise
+    (:func:`~trellis.extract.telemetry.failure_already_recorded`): an
+    :class:`~trellis.extract.telemetry.ExtractionFailureError` and a
+    ``model_error`` raise carry their own, so a pass never gets two. Counts as
+    lost. The exception's class only, never its message, which can quote the
+    memory or the request. Advisory and wrapped whole, imports included, so a
+    telemetry fault can never fail the save.
+    """
+    try:
+        from trellis.extract.telemetry import (  # noqa: PLC0415
+            emit_extraction_failure,
+            failure_already_recorded,
+        )
+
+        if failure_already_recorded(exc, doc_id):
+            return
+        tier = str(getattr(extractor, "tier", "") or "")
+        name = getattr(extractor, "name", None)
+        emit_extraction_failure(
+            event_log=registry.operational.event_log,
+            extractor_id=name
+            if isinstance(name, str) and name
+            else type(extractor).__name__,
+            extractor_tier=tier if tier in _TIERS else "llm",  # type: ignore[arg-type]
+            failure_kind=EXTRACTOR_RAISED_KIND,
+            source_hint="save_memory",
+            document_id=doc_id,
+            error_class=type(exc).__name__,
+            error_excerpt="the pass raised before any draft reached the write",
+        )
+    except Exception:
+        # GRACEFUL-DEGRADATION: telemetry about a failed extraction must not
+        # fail the save it describes.
+        logger.exception("extractor_raised_emit_failed", doc_id=doc_id)
 
 
 def _all_policy_denied(results: list[Any]) -> bool:

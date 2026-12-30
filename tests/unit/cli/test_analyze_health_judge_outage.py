@@ -11,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tests.cli_output import plain
-from trellis.ops.capture_coverage import CaptureCoverageReport
+from trellis.ops.capture_coverage import CaptureCoverageReport, CaptureFunnel
 from trellis.stores.base.event_log import Event, EventType
 from trellis.stores.registry import StoreRegistry
 from trellis_cli import analyze as analyze_cli
@@ -198,3 +198,22 @@ def test_a_hostile_cause_from_a_sweep_payload_reaches_the_text_report(
     data = json.loads(result.stdout)
     assert data["capture"]["judge_outage_cause"] == "[red]boom[/red]"
     assert "[red]boom[/red]" in data["capture"]["degraded_reason"]
+
+
+@pytest.mark.parametrize("refused", [0, 3])
+def test_refused_supersessions_get_a_line_only_when_there_are_some(
+    monkeypatch: pytest.MonkeyPatch, refused: int
+) -> None:
+    """#1457: the funnel's refusal count is shown, and silent at zero."""
+    report = CaptureCoverageReport(
+        window_days=7,
+        state="measured",
+        eligible_sessions=20,
+        sessions_with_memory=10,
+        capture_rate=0.5,
+        funnel=CaptureFunnel(sweeps=2, supersessions_refused=refused),
+    )
+    lines = [ln for ln in _render_capture(monkeypatch, report) if "supersession" in ln]
+    assert len(lines) == (1 if refused else 0)
+    if refused:
+        assert f"{refused} refused" in lines[0]

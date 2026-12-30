@@ -181,7 +181,7 @@ def _judged_as_of_sweep_start(
     return state == "superseded" and doc_id in swept_superseded
 
 
-def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring lays out
+def adjudicate(
     registry: StoreRegistry,
     candidates: list[CandidateMemory],
     *,
@@ -239,10 +239,12 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     candidate takes that verdict, its marker and the ids it names, and goes
     straight to the writer, which completes the chunk rows; the stale-mark is
     then applied by :func:`apply_supersessions` like any other survivor's, but
-    only to a target that still reads as current (an archived, superseded or
-    deleted one is left alone and counts no failure, as in the repair below).
-    A target this sweep stamped at an earlier checkpoint is judged as the
-    current row it was when the sweep began (``swept_superseded``), so the
+    only to a target that still reads as current. An archived, deprecated,
+    superseded, tombstoned or deleted one is left alone, and the claim stays
+    on the row; the decline is counted, live runs only, and nothing else
+    changes (:func:`_drop_stale_stored_claim`, #1457). A target this sweep
+    stamped at an earlier checkpoint is judged as the current row it was when
+    the sweep began (``swept_superseded``), so the
     candidate keeps its claim and :func:`apply_supersessions` refuses it,
     counted on ``supersessions_refused``, as a single pass does (#1437).
     Judging it again would be a second verdict on a record that already has one:
@@ -297,28 +299,12 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
                 # Already in ``existing`` and ``index`` when it reads as
                 # current, which loaded it; a non-current one is not judged.
                 _take_stored_verdict(candidate, exact)
-                target_id = candidate.supersedes_doc_id
-                if target_id:
-                    # The stamp rewrites the target's lifecycle record, so it
-                    # goes only to one that still reads as current, as in
-                    # _repair_supersession. The row keeps its stored claim.
-                    # A target already stamped with this very row as its
-                    # successor keeps the claim too: an earlier checkpoint
-                    # applied it for a twin, and re-applying the same link is
-                    # what a single pass does (#1417). So does one this sweep
-                    # stamped for another capture: it was current when the
-                    # sweep began, so a single pass would carry the claim to
-                    # apply_supersessions and refuse it there, counted and
-                    # withdrawn, rather than drop it here unrecorded (#1437).
-                    target = doc_store.get(target_id)
-                    target_meta = target.get("metadata") if target else None
-                    if target is None or (
-                        not _judged_as_of_sweep_start(
-                            target_id, target_meta, swept_superseded
-                        )
-                        and declared_successor(target_meta) != candidate.doc_id
-                    ):
-                        candidate.supersedes_doc_id = None
+                _drop_stale_stored_claim(
+                    doc_store,
+                    candidate,
+                    swept_superseded,
+                    report=None if dry_run else report,
+                )
                 survivors.append(candidate)
                 continue
 
@@ -376,6 +362,67 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
         existing[candidate.doc_id] = candidate.content
         survivors.append(candidate)
     return survivors
+
+
+def _drop_stale_stored_claim(
+    doc_store: DocumentStore,
+    candidate: CandidateMemory,
+    swept_superseded: AbstractSet[str],
+    *,
+    report: CaptureReport | None,
+) -> None:
+    """Take a stored claim off *candidate* when its target is not one to stamp.
+
+    The stamp rewrites the target's lifecycle record, so it goes only to one
+    that still reads as current, as in :func:`_repair_supersession`. The row
+    keeps its stored claim; only the candidate loses it, so
+    :func:`apply_supersessions` never tries it. Kept on the candidate:
+
+    * a claim on a current target;
+    * one on a target already stamped with this very row as its successor: an
+      earlier checkpoint applied it for a twin, and re-applying the same link
+      is what a single pass does (#1417);
+    * one on a target this sweep stamped for another capture: it was current
+      when the sweep began, so a single pass would carry the claim to
+      :func:`apply_supersessions` and refuse it there, counted and withdrawn,
+      rather than drop it here unrecorded (#1437).
+
+    A claim dropped here is counted on *report* (``None`` on a dry run, which
+    applies no supersession and counts none) and warned about, and nothing
+    else: no row is written (#1457). A deleted target or one no longer current
+    is a refusal (:func:`_count_refusal`, ``target_state: "deleted"`` for a
+    deleted one); a redaction tombstone or a promoted precedent's row is a
+    ``supersede_target_protected`` failure. The claim stays on the row, so a
+    later sweep that re-puts the row declines and counts it again.
+    """
+    target_id = candidate.supersedes_doc_id
+    if not target_id:
+        return
+    target = doc_store.get(target_id)
+    target_meta = target.get("metadata") if target else None
+    holder = declared_successor(target_meta)
+    if target is not None and (
+        _judged_as_of_sweep_start(target_id, target_meta, swept_superseded)
+        or holder == candidate.doc_id
+    ):
+        return
+    candidate.supersedes_doc_id = None
+    if report is None:
+        return
+    if target is None:
+        _count_refusal(report, target_id, candidate.doc_id, "deleted", None)
+    elif is_redaction_tombstone(target) or is_promoted_precedent_document(target_id):
+        _record_supersede_failure(
+            report, "supersede_target_protected", target_id, candidate.doc_id
+        )
+    else:
+        _count_refusal(
+            report,
+            target_id,
+            candidate.doc_id,
+            lifecycle_state_of(target_meta),
+            holder,
+        )
 
 
 def _take_stored_verdict(candidate: CandidateMemory, stored: dict[str, Any]) -> None:
@@ -559,10 +606,31 @@ def _refuse_supersession(
     holder: str | None,
     vector_store: VectorStore | None,
 ) -> None:
-    """Count, warn about and withdraw a claim on a target no longer current.
+    """Count, warn about and withdraw a claim on a target no longer current."""
+    _count_refusal(report, old_doc_id, new_doc_id, state, holder)
+    _withdraw_supersede_claim(
+        doc_store,
+        new_doc_id,
+        successor,
+        reason=ReconcileFallbackReason.STALE_RECHECK,
+        vector_store=vector_store,
+    )
 
-    Ids and the lifecycle state only, never text.
+
+def _count_refusal(
+    report: CaptureReport,
+    old_doc_id: str,
+    new_doc_id: str,
+    state: str,
+    holder: str | None,
+) -> None:
+    """Count and warn about a refused supersession; write nothing.
+
+    Ids and the lifecycle state only, never text. Counted once per
+    ``(successor, target)`` per sweep (:func:`_first_record_of_pair`).
     """
+    if not _first_record_of_pair(report, old_doc_id, new_doc_id):
+        return
     warning: dict[str, Any]
     if holder is not None:
         warning = {
@@ -581,12 +649,23 @@ def _refuse_supersession(
     logger.warning(warning["kind"], **{k: v for k, v in warning.items() if k != "kind"})
     report.supersessions_refused += 1
     report.warnings.append(warning)
-    _withdraw_supersede_claim(
-        doc_store,
-        new_doc_id,
-        successor,
-        reason=ReconcileFallbackReason.STALE_RECHECK,
-        vector_store=vector_store,
+
+
+def _first_record_of_pair(
+    report: CaptureReport, old_doc_id: str, new_doc_id: str
+) -> bool:
+    """Whether the sweep has not yet recorded a supersede outcome for this pair.
+
+    Twin re-puts of one capture carry one claim, and a claim left on its row
+    is read again by every later checkpoint that re-puts the row, so one
+    ``(successor, target)`` pair is counted once per sweep (*report* is the
+    sweep's), whatever ``checkpoint_every`` is (#1457).
+    """
+    return not any(
+        str(w.get("kind", "")).startswith("supersede_")
+        and w.get("old_doc_id") == old_doc_id
+        and w.get("new_doc_id") == new_doc_id
+        for w in report.warnings
     )
 
 
@@ -649,7 +728,10 @@ def _repair_supersession(
     superseded is left as it is, because the stamp rewrites the lifecycle record
     and would return an archived document to packs. One that is gone is left
     alone too: the supersession was good when it was applied, and a target
-    deleted afterwards is neither a failure nor a claim to strip. A target an
+    deleted afterwards is neither a failure nor a claim to strip. It is
+    counted and nothing else: a refusal on ``supersessions_refused``
+    (``supersede_target_not_current``, ``target_state: "deleted"``), the
+    claim kept on the row (#1457). A target an
     operator restored (``state == "current"``) reads the same as one never
     stamped, so a re-sweep supersedes it again; the store cannot tell the two
     apart and this does not try to.
@@ -660,7 +742,10 @@ def _repair_supersession(
         return
     doc_store = registry.knowledge.document_store
     target = doc_store.get(match_id)
-    if target is None or lifecycle_state_of(target.get("metadata")) != "current":
+    if target is None:
+        _count_refusal(report, match_id, str(stored.get("doc_id", "")), "deleted", None)
+        return
+    if lifecycle_state_of(target.get("metadata")) != "current":
         return
     _stamp_or_withdraw(
         doc_store,
@@ -675,7 +760,13 @@ def _repair_supersession(
 def _record_supersede_failure(
     report: CaptureReport, kind: str, old_doc_id: str, new_doc_id: str
 ) -> None:
-    """Count and describe one supersession that could not be applied."""
+    """Count and describe one supersession that could not be applied.
+
+    Counted once per ``(successor, target)`` per sweep
+    (:func:`_first_record_of_pair`).
+    """
+    if not _first_record_of_pair(report, old_doc_id, new_doc_id):
+        return
     report.supersessions_failed += 1
     report.warnings.append(
         {"kind": kind, "old_doc_id": old_doc_id, "new_doc_id": new_doc_id}

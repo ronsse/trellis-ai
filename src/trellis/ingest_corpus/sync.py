@@ -428,7 +428,12 @@ def sync_records(
                 current_ids=current_ids,
                 detect_moves=detect_moves,
             )
-            for match_id, similarity in minhash.query(record.content):
+            # Ordered by similarity, then id: the index breaks a tie in set
+            # order, which follows the hash seed, so two processes would list
+            # equal-similarity matches differently (#1457). Warnings only;
+            # the index's own order is left as it is for its other readers.
+            near = sorted(minhash.query(record.content), key=lambda m: (-m[1], m[0]))
+            for match_id, similarity in near:
                 report.warnings.append(
                     {
                         "kind": "near_duplicate",

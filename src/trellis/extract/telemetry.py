@@ -34,6 +34,7 @@ rule that watches these aggregates).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import threading
@@ -92,6 +93,14 @@ logger = structlog.get_logger(__name__)
 #: losses, never as one; the row carries ``commands_succeeded`` and
 #: ``commands_refused``.
 #:
+#: ``extractor_raised`` is the same seam's row for a pass that raised before
+#: any draft reached the write and that no extractor row already accounts
+#: for (ADR §2.7): a raise inside the extractor other than its LLM call, or
+#: in the draft policy. It counts as lost. The payload names the exception
+#: class only, never its message. A raise already recorded
+#: (:func:`failure_already_recorded`) writes nothing more, so a pass whose
+#: LLM call raised keeps its one ``model_error`` row.
+#:
 #: ``max_tokens_reached`` is a reply that could not be parsed **and** whose
 #: client reported it was cut off at the request's ``max_tokens``
 #: (:func:`trellis.llm.types.stopped_at_max_tokens`). It is the
@@ -111,6 +120,7 @@ ExtractionFailureKind = Literal[
     "judged_op_correlation_failed",
     "entities_not_written",
     "entities_partially_written",
+    "extractor_raised",
     "budget_exhausted",
     "batch_collector_error",
 ]
@@ -136,6 +146,53 @@ class ExtractionFailureError(RuntimeError):
         super().__init__(message)
         self.failure_kind: ExtractionFailureKind = failure_kind
         self.extractor_id = extractor_id
+
+
+#: Set on an exception whose ``extraction.failed`` row was already written
+#: before it propagated: the ids of the documents it was written for, so the
+#: memory-extraction seam writes no second row for the same pass.
+_FAILURE_RECORDED_ATTR = "_trellis_extraction_failure_recorded"
+
+
+def mark_failure_recorded(exc: BaseException, document_id: str | None) -> None:
+    """Note on *exc* that its ``extraction.failed`` row for *document_id* is written.
+
+    For an extractor that writes its own row and then re-raises the original
+    exception rather than an :class:`ExtractionFailureError` (the
+    ``model_error`` path). Call it only once the row was appended
+    (:func:`emit_extraction_failure` returned ``True``). The mark names the
+    document, not just the exception: an exception instance a client reuses
+    across documents must not suppress a later document's row. Best effort:
+    an exception that refuses attribute assignment is left unmarked, and its
+    pass then gets a second row from the seam.
+    """
+    with contextlib.suppress(Exception):
+        recorded = getattr(exc, _FAILURE_RECORDED_ATTR, None)
+        ids = set(recorded) if isinstance(recorded, frozenset) else set()
+        ids.add(document_id or "")
+        setattr(exc, _FAILURE_RECORDED_ATTR, frozenset(ids))
+
+
+def failure_already_recorded(exc: BaseException, document_id: str | None) -> bool:
+    """Whether *exc*, or an exception it was raised from, already has its row.
+
+    An :class:`ExtractionFailureError` is raised only after its row is
+    emitted; any other exception counts when :func:`mark_failure_recorded`
+    marked it for this *document_id*. Walks ``__cause__`` and then
+    ``__context__``, so a wrapper that re-raises does not hide the mark.
+    """
+    key = document_id or ""
+    seen: set[int] = set()
+    node: BaseException | None = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, ExtractionFailureError):
+            return True
+        recorded = getattr(node, _FAILURE_RECORDED_ATTR, None)
+        if isinstance(recorded, frozenset) and key in recorded:
+            return True
+        node = node.__cause__ or node.__context__
+    return False
 
 
 # Sampling state — process-local LRU keyed by
@@ -312,8 +369,11 @@ def emit_extraction_failure(
     correlation_id: str | None = None,
     document_id: str | None = None,
     commands: tuple[int, int] | None = None,
-) -> None:
+) -> bool:
     """Emit an ``EXTRACTION_FAILED`` event with redaction + sampling.
+
+    Returns whether an event was appended (a sampled aggregate counts): ``False``
+    with no ``event_log`` or when the append raised, which is logged here.
 
     The helper is total: when ``event_log`` is ``None`` it is a no-op so
     extractors don't have to special-case "wired vs. unwired". Sampling is
@@ -336,7 +396,7 @@ def emit_extraction_failure(
     payload schema; this helper is the only place that constructs it.
     """
     if event_log is None:
-        return
+        return False
 
     # Cap then redact — the hard 200-char bound holds both before and
     # after redaction (replacements are bounded-length placeholders, but
@@ -395,12 +455,14 @@ def emit_extraction_failure(
             payload["aggregate_for_event_id"] = last_id
         payload["capped_count"] = capped_count + 1
 
+    appended = False
     try:
         event = event_log.emit(
             EventType.EXTRACTION_FAILED,
             source="extraction_failure_helper",
             payload=payload,
         )
+        appended = True
         # Inside the wrap (#1424): an event log whose ``emit`` answers
         # something without an ``event_id`` would otherwise raise out of an
         # extractor that has already built the entities it goes on to write.
@@ -415,6 +477,7 @@ def emit_extraction_failure(
             extractor_id=extractor_id,
             failure_kind=failure_kind,
         )
+    return appended
 
 
 #: How a malformed response was rescued. ``brace_regex`` is the enrichment

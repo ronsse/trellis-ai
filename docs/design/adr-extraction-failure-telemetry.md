@@ -44,6 +44,7 @@ class ExtractionFailedPayload(TypedDict):
         "budget_exhausted",       # LLM budget cap hit; same shape as model_error for analytics
         "entities_not_written",   # drafts reached the governed write and no command reported success, or it raised (#1424); usually, not always, nothing landed
         "entities_partially_written",  # some commands of the governed batch succeeded and others did not (#1438); not a loss
+        "extractor_raised",       # the memory-extraction pass raised before any draft reached the write, outside the LLM call (§2.7); lost
     ]
     source_hint: str | None       # e.g., "dbt:manifest.json", "openlineage:RunEvent"
     prompt_hash: str | None       # SHA-256 of the LLM prompt template + injected vars; for LLM failures
@@ -134,13 +135,14 @@ Each budget is an operator knob in `write_config.py`: `TRELLIS_MEMORY_EXTRACTION
 
 ### 2.7 Every memory-extraction pass is accounted once (#1438, #1439, #1440)
 
-Three outcomes of `run_memory_extraction` used to be misreported, and each now has its own row:
+Four outcomes of `run_memory_extraction` used to be misreported, and each now has its own row:
 
 - **The LLM call raised** (timeout, 5xx, connection error). `LLMExtractor` writes `model_error` with the prompt and input digests, the input length and the exception class, then re-raises the original exception. The exception's message never reaches the row, because a provider error can quote the request. It counts as lost.
+- **The pass raised anywhere else before a draft reached the write** (inside the extractor but outside its LLM call, or in the draft policy). The hook seam in `run_memory_extraction` writes `extractor_raised` with the exception class and a fixed excerpt, never the message. It counts as lost, and `reextract-memories` reports it as `failed_extractor_raised`. A raise that already has its row is not given a second: an `ExtractionFailureError` (raised only after its `parse_error` / `validation_error` row) or an exception `LLMExtractor` marked for this document once its `model_error` row was appended (`mark_failure_recorded`), found anywhere on the `__cause__` / `__context__` chain. The mark names the document, so an exception instance reused across documents does not suppress a later document's row, and it is set only after the append succeeded, so a `model_error` row that did not land leaves the `extractor_raised` row in its place. The step is advisory and wrapped whole, imports included, so telemetry can never fail the save.
 - **Some commands landed and some did not.** The batch seam writes `entities_partially_written` with `commands_succeeded`, `commands_refused` and the filtered `rejection_reason` codes. The pass also writes `extraction.succeeded`, so `analyze health` reports it as `partial_extractions`, beside the losses rather than among them.
 - **A policy gate refused every command.** The seam writes `policy_violation` in place of `entities_not_written`, also with both counts. A denial is the deployment's decision, so `analyze health` counts it as `policy_denied_extractions` and `reextract-memories --lost` does not select it. A batch that mixes a denial with any other failure stays `entities_not_written`.
 
-For one pass per document, `lost_extractions` plus the `extraction.succeeded` rows plus `policy_denied_extractions` equals the passes that had drafts or raised in the LLM call (`tests/unit/ops/test_extraction_outcome_accounting.py`). A raise anywhere else in an extractor writes no row. The `entities_not_written` payload keeps exactly its old keys.
+For one pass per document, `lost_extractions` plus the `extraction.succeeded` rows plus `policy_denied_extractions` equals the passes that had drafts or raised, wherever the raise happened (`tests/unit/ops/test_extraction_outcome_accounting.py`). A raise is recorded once, with two best-effort exceptions: a pass whose every row emit fails is logged, not retried, and so has no row; and an exception that refuses attribute assignment cannot carry the mark, so a raised LLM call on one gets both its `model_error` row and an `extractor_raised` row. The `entities_not_written` payload keeps exactly its old keys.
 
 ## 3. Consequences
 

@@ -622,13 +622,23 @@ class CaptureReport:
     #: complement of ``candidates_reconciled_supersede``, since a reused
     #: stored verdict can be refused without being counted there, and a
     #: candidate whose record write failed never reaches the apply step.
+    #: Also a re-put capture's stored claim on a redaction tombstone or a
+    #: precedent's row, declined at adjudication (#1457). Like
+    #: ``supersessions_refused``, counted once per ``(successor, target)`` per
+    #: sweep.
     supersessions_failed: int = 0
     #: SUPERSEDE verdicts declined because the target was no longer current
     #: when they were applied: it already names a different successor (never
     #: re-pointed, #1411), usually because two candidates of one sweep claimed
     #: the same stored capture and the first holds it, or it was archived or
-    #: deprecated after the judge saw it (never un-archived). An ordinary
-    #: outcome, not a defect, so kept apart from ``supersessions_failed``.
+    #: deprecated after the judge saw it (never un-archived). Also a stored
+    #: claim a re-put capture declines at adjudication because its target is
+    #: archived, deprecated, superseded by another capture or deleted
+    #: (``target_state: "deleted"``), and a landed capture's claim on a target
+    #: deleted since; those claims stay on the row, so a later sweep counts
+    #: them again (#1457). Counted once per ``(successor, target)`` per sweep,
+    #: whatever ``checkpoint_every`` is. An ordinary outcome, not a defect, so
+    #: kept apart from ``supersessions_failed``.
     supersessions_refused: int = 0
     memories_written: int = 0
     memories_skipped_unchanged: int = 0

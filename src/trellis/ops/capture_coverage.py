@@ -216,6 +216,15 @@ class CaptureFunnel(TrellisModel):
     candidates_rejected_floor: int = 0
     candidates_rejected_injection: int = 0
     candidates_blocked_scan: int = 0
+    #: Supersede claims the sweeps refused because the target was no longer
+    #: current (already superseded by another capture, archived, deprecated
+    #: or deleted). A claim refused as it is applied is withdrawn under
+    #: ``stale_recheck``; a re-put capture's stored claim declined at
+    #: adjudication stays on its row and every sweep that re-puts the row
+    #: counts it again, so this sums per-sweep refusals, not distinct claims.
+    #: An overtaken verdict, not a store fault. Reads 0 for sweeps that
+    #: predate the counter (#1437, #1457).
+    supersessions_refused: int = 0
 
 
 class CaptureCoverageReport(TrellisModel):

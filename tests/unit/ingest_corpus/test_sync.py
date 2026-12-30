@@ -1127,6 +1127,69 @@ class TestNearDuplicates:
         assert store.get(corpus_doc_id("obsidian", "dup-1.md")) is not None
         assert store.get(corpus_doc_id("obsidian", "dup-2.md")) is not None
 
+    def test_equal_similarity_matches_are_listed_by_id(
+        self, registry, vault, monkeypatch
+    ):
+        """A tie is listed by match id, not in the index's set order (#1457)."""
+        from trellis.ingest_corpus import sync as sync_module
+
+        real = sync_module.MinHashIndex.query
+
+        def id_descending(self, content, **kwargs):  # type: ignore[no-untyped-def]
+            return sorted(real(self, content, **kwargs), key=lambda m: m[0])[::-1]
+
+        monkeypatch.setattr(sync_module.MinHashIndex, "query", id_descending)
+        base = "The quarterly report covers revenue, churn and the roadmap. " * 10
+        (vault / "dup-a.md").write_text(base)
+        (vault / "dup-b.md").write_text(base)
+        (vault / "dup-c.md").write_text(base.replace("roadmap", "Roadmap", 1))
+
+        report = sync_corpus(registry, vault, source_system="obsidian")
+
+        near = [
+            (w["match_doc_id"], w["similarity"])
+            for w in report.warnings
+            if w["kind"] == "near_duplicate" and w["path"] == "dup-c.md"
+        ]
+        assert len(near) == 2
+        assert near[0][1] == near[1][1]
+        assert [m for m, _ in near] == sorted(m for m, _ in near)
+
+    def test_matches_are_listed_by_similarity_before_id(
+        self, registry, vault, monkeypatch
+    ):
+        """Highest similarity first; the id orders only a tie (#1457).
+
+        The index answers in an order that opposes both keys, so a sort on the
+        id alone, or ascending similarity, lists them differently.
+        """
+        from trellis.ingest_corpus import sync as sync_module
+
+        def scripted(self, content, **kwargs):  # type: ignore[no-untyped-def]
+            return [
+                ("obsidian:zz-low", 0.81),
+                ("obsidian:mm-high", 0.97),
+                ("obsidian:aa-mid", 0.9),
+                ("obsidian:bb-mid", 0.9),
+            ]
+
+        monkeypatch.setattr(sync_module.MinHashIndex, "query", scripted)
+        (vault / "only.md").write_text("A note about the quarterly roadmap. " * 5)
+
+        report = sync_corpus(registry, vault, source_system="obsidian")
+
+        near = [
+            (w["match_doc_id"], w["similarity"])
+            for w in report.warnings
+            if w["kind"] == "near_duplicate" and w["path"] == "only.md"
+        ]
+        assert near == [
+            ("obsidian:mm-high", 0.97),
+            ("obsidian:aa-mid", 0.9),
+            ("obsidian:bb-mid", 0.9),
+            ("obsidian:zz-low", 0.81),
+        ]
+
 
 class TestSemanticRetrieval:
     def test_chunks_are_semantically_retrievable_once_embedded(

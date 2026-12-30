@@ -59,7 +59,7 @@ trellis admin quickstart --with-skills user
 
 Each `SKILL.md` is plain markdown with YAML frontmatter — edit freely **after installing** (the installed copy under `~/.claude/skills/` is yours to change; the packaged source is the template). Common tweaks:
 
-- **Domain hints**: pre-fill `domain="backend"` or similar in the example tool calls.
+- **Domain hints**: pre-fill `domain="orders-api"` in the example tool calls, naming the project or system the work belongs to (a repository, service or dataset), never a kind of work.
 - **Token budgets**: add `max_tokens` to the `get_context` call (default 2000) — lower for leaner injections, higher for deep-research workflows.
 - **When to trigger**: rewrite the `description` field so your agent invokes the skill in the moments you care about.
 

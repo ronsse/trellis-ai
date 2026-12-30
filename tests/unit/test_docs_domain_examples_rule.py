@@ -27,14 +27,17 @@ PAGES = (
     "docs/agent-guide/operations.md",
     "docs/getting-started/integrate-your-agent.md",
     "docs/getting-started/README.md",
+    "skills/README.md",
+    "docs/design/classification-layer.md",
 )
 
 #: Kinds of work, not projects. Extend when a new one turns up.
 KIND_OF_WORK = ("backend", "frontend", "platform", "infra", "data-platform", "devops")
 
 #: Every way these pages pass a domain value: JSON, Python keyword, CLI flag,
-#: query string, the trace-to-graph ``domain:`` node id, and an unquoted YAML
-#: ``domain:`` line.
+#: query string, the trace-to-graph ``domain:`` node id, an unquoted YAML
+#: ``domain:`` line, and a spaced comparison (``domain = "x"``, as in a
+#: Dataview or SQL ``WHERE``).
 _VALUE = r"([A-Za-z0-9_-]+)"
 _PATTERNS = (
     re.compile(r"[\"']domain[\"']\s*:\s*[\"']" + _VALUE + r"[\"']"),
@@ -42,6 +45,7 @@ _PATTERNS = (
     re.compile(r"--(?:default-)?domain\s+" + _VALUE),
     re.compile(r"`domain:" + _VALUE + r"`"),
     re.compile(r"^[ \t-]*domain:[ \t]*" + _VALUE + r"[ \t]*(?:#.*)?$", re.MULTILINE),
+    re.compile(r"\bdomain[ \t]+=[ \t]*[\"']" + _VALUE + r"[\"']"),
 )
 
 #: Prose that names example values: a line mentioning ``domain`` and then
@@ -62,6 +66,13 @@ FLOORS = {
     "docs/agent-guide/operations.md": 25,
     "docs/getting-started/integrate-your-agent.md": 3,
     "docs/getting-started/README.md": 2,
+    "skills/README.md": 1,
+    "docs/design/classification-layer.md": 3,
+}
+
+#: Pages whose hand read found a single example, and why one is the whole page.
+_SOLE_EXAMPLE = {
+    "skills/README.md": "the page carries one tool-call domain hint, in Customizing",
 }
 
 
@@ -91,6 +102,7 @@ def test_the_scan_sees_each_pages_examples(page: str) -> None:
         FLOORS[page],
         subject=f"domain example values on {page}",
         hint="re-count the page by hand before lowering its floor",
+        sole_site_reason=_SOLE_EXAMPLE.get(page),
     )
 
 
@@ -116,6 +128,10 @@ _PLANTED = (
     "The domain tag, e.g. `backend` or `infra`, scopes reads.",
     "```yaml\ncontext:\n  domain: backend\n```",
     "```yaml\n- domain: devops  # the team\n```",
+    'WHERE type = "meeting-notes" AND domain = "data-platform"',
+    # Spacing around ``=`` is free, either side and of any width.
+    'WHERE domain  ="infra"',
+    "AND domain\t=\t\t'backend'",
 )
 
 
