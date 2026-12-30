@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from trellis.core.document_write import put_document
+from trellis.core.document_write import is_redaction_tombstone, put_document
 from trellis.core.vector_metadata import resolve_vector_store
 from trellis.errors import ValidationError
 from trellis.mutate.commands import Command
@@ -87,13 +87,21 @@ class ContentTagsLiftNoiseHandler:
     so the semantic axis stops carrying the demotion too. Naming a parent also
     lifts each of its chunk rows that reads ``noise``: a re-sync rebuilds only
     a chunk whose bytes changed, so a chunk left demoted would stay withheld
-    while its parent serves. A chunk id lifts that chunk alone.
+    while its parent serves. A chunk id lifts that chunk alone. A parent that
+    no longer reads ``noise`` but still has ``noise`` chunks has those lifted,
+    so a lift that failed part-way can be finished by naming the parent again.
+
+    A write that raises part-way leaves what was written written: the
+    ``CONTENT_TAGS_NOISE_LIFTED`` event is still emitted, naming what was
+    lifted, ``unfinished_ids`` (what was not) and the ``error`` class name, and
+    the error is then re-raised (the ``retention.archive`` pattern).
 
     Refused, with nothing written: a document missing or above ``clearance``
-    (``lift_noise_not_found``, indistinguishable), one whose stored value is
-    not ``noise`` (``lift_noise_not_noise``), and a ``null`` event log, since
-    the ``CONTENT_TAGS_NOISE_LIFTED`` event is the only record of who lifted it
-    and why.
+    (``lift_noise_not_found``, indistinguishable), a redaction tombstone
+    (``lift_noise_redacted``: there is nothing to serve), one where neither
+    the document nor any of its chunks reads ``noise``
+    (``lift_noise_not_noise``), and a ``null`` event log, since the event is
+    the only record of who lifted it and why.
     """
 
     def __init__(
@@ -114,31 +122,36 @@ class ContentTagsLiftNoiseHandler:
             raise ValidationError(msg, code="lift_noise_requires_event_log")
 
         store = self._registry.knowledge.document_store
-        row = visible_document(store, doc_id, clearance=self._clearance)
-        if row is None:
-            msg = f"content_tags.lift_noise: no document {doc_id}"
-            raise ValidationError(msg, code="lift_noise_not_found")
-        if not _is_noise(row):
-            msg = (
-                f"content_tags.lift_noise: {doc_id} is not demoted "
-                "(its content_tags.signal_quality is not 'noise'); nothing was written"
-            )
-            raise ValidationError(msg, code="lift_noise_not_noise")
+        plan = self._plan(doc_id)
 
         vector_store = resolve_vector_store(self._registry)
         stamp = datetime.now(UTC).isoformat()
-        mirror = put_document(
-            store,
-            vector_store,
-            doc_id,
-            str(row.get("content") or ""),
-            _lifted_metadata(row, stamp),
-            preserve_updated_at=True,
-        ).mirror
-        lifted_chunks, failed = self._lift_chunks(doc_id, row, vector_store, stamp)
-        if mirror == "failed":
-            failed.insert(0, doc_id)
+        lifted: list[str] = []
+        failed: list[str] = []
+        mirror: str | None = None
+        unfinished: Exception | None = None
+        try:
+            # A loop that records as it goes: a failure part-way must leave
+            # the ids already lifted for the audit event.
+            for target_id, target in plan:
+                result = put_document(
+                    store,
+                    vector_store,
+                    target_id,
+                    str(target.get("content") or ""),
+                    _lifted_metadata(target, stamp),
+                    preserve_updated_at=True,
+                )
+                lifted.append(target_id)
+                if target_id == doc_id:
+                    mirror = result.mirror
+                if result.mirror == "failed":
+                    failed.append(target_id)
+        except Exception as exc:
+            # Re-raised after the event: what was written stays written.
+            unfinished = exc
 
+        lifted_chunks = [i for i in lifted if i != doc_id]
         payload: dict[str, Any] = {
             "doc_id": doc_id,
             "reason": reason,
@@ -146,15 +159,17 @@ class ContentTagsLiftNoiseHandler:
             "requested_by": command.requested_by,
             "previous_signal_quality": NOISE_SIGNAL_QUALITY,
             "signal_quality": LIFTED_SIGNAL_QUALITY,
+            "doc_lifted": doc_id in lifted,
             "lifted_chunk_ids": lifted_chunks,
             "vector_mirror": mirror,
             "vector_mirror_failed_ids": failed,
         }
-        message = f"Noise lifted: {doc_id} signal_quality noise -> " + (
-            LIFTED_SIGNAL_QUALITY
+        if unfinished is not None:
+            payload["unfinished_ids"] = [i for i, _ in plan if i not in lifted]
+            payload["error"] = type(unfinished).__name__
+        message = _lift_message(
+            doc_id, doc_lifted=doc_id in lifted, chunks=lifted_chunks
         )
-        if lifted_chunks:
-            message += f" (and {len(lifted_chunks)} chunk row(s))"
         if failed:
             warning = (
                 "content_tags.lift_noise: the vector row of "
@@ -179,18 +194,42 @@ class ContentTagsLiftNoiseHandler:
                 exc_info=True,
             )
             message += " (WARNING: CONTENT_TAGS_NOISE_LIFTED audit emit failed)"
+        if unfinished is not None:
+            raise unfinished
         return doc_id, message
 
-    def _lift_chunks(
-        self,
-        doc_id: str,
-        row: dict[str, Any],
-        vector_store: Any,
-        stamp: str,
-    ) -> tuple[list[str], list[str]]:
-        """Lift the parent's chunk rows that read ``noise``.
+    def _plan(self, doc_id: str) -> list[tuple[str, dict[str, Any]]]:
+        """The rows to lift, the named document first; refuses an empty plan."""
+        store = self._registry.knowledge.document_store
+        row = visible_document(store, doc_id, clearance=self._clearance)
+        if row is None:
+            msg = f"content_tags.lift_noise: no document {doc_id}"
+            raise ValidationError(msg, code="lift_noise_not_found")
+        if is_redaction_tombstone(row):
+            msg = (
+                f"content_tags.lift_noise: {doc_id} is a redaction tombstone; "
+                "there is nothing to serve, so nothing was written"
+            )
+            raise ValidationError(msg, code="lift_noise_redacted")
+        doc_noise = _is_noise(row)
+        plan: list[tuple[str, dict[str, Any]]] = [(doc_id, row)] if doc_noise else []
+        plan.extend(self._noise_chunks(doc_id, row))
+        if not plan:
+            msg = (
+                f"content_tags.lift_noise: {doc_id} is not demoted "
+                "(its content_tags.signal_quality is not 'noise', nor is any "
+                "of its chunks'); nothing was written"
+            )
+            raise ValidationError(msg, code="lift_noise_not_noise")
+        return plan
 
-        Returns the ids lifted and those whose vector row could not be updated.
+    def _noise_chunks(
+        self, doc_id: str, row: dict[str, Any]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """The parent's visible chunk rows that read ``noise``, in index order.
+
+        A chunk id has none; a redaction tombstone chunk is left alone (there
+        is nothing on it to serve, and ``put_document`` refuses to write it).
         """
         # Deferred: ``trellis.ingest_corpus`` pulls the sync stack.
         from trellis.ingest_corpus.models import (  # noqa: PLC0415
@@ -198,28 +237,32 @@ class ContentTagsLiftNoiseHandler:
             is_chunk_doc_id,
         )
 
-        lifted: list[str] = []
-        failed: list[str] = []
         if is_chunk_doc_id(doc_id):
-            return lifted, failed
+            return []
         count = (row.get("metadata") or {}).get("chunk_count")
         if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            return lifted, failed
+            return []
         store = self._registry.knowledge.document_store
+        chunks: list[tuple[str, dict[str, Any]]] = []
         for index in range(count):
             chunk_id = chunk_doc_id(doc_id, index)
             chunk = visible_document(store, chunk_id, clearance=self._clearance)
-            if chunk is None or not _is_noise(chunk):
+            if chunk is None or not _is_noise(chunk) or is_redaction_tombstone(chunk):
                 continue
-            result = put_document(
-                store,
-                vector_store,
-                chunk_id,
-                str(chunk.get("content") or ""),
-                _lifted_metadata(chunk, stamp),
-                preserve_updated_at=True,
-            )
-            lifted.append(chunk_id)
-            if result.mirror == "failed":
-                failed.append(chunk_id)
-        return lifted, failed
+            chunks.append((chunk_id, chunk))
+        return chunks
+
+
+def _lift_message(doc_id: str, *, doc_lifted: bool, chunks: list[str]) -> str:
+    """The handler's result message for what was lifted."""
+    if doc_lifted:
+        message = f"Noise lifted: {doc_id} signal_quality noise -> " + (
+            LIFTED_SIGNAL_QUALITY
+        )
+        if chunks:
+            message += f" (and {len(chunks)} chunk row(s))"
+        return message
+    return (
+        f"Noise lifted: {len(chunks)} chunk row(s) of {doc_id} signal_quality "
+        f"noise -> {LIFTED_SIGNAL_QUALITY} ({doc_id} itself was not demoted)"
+    )
