@@ -163,6 +163,13 @@ class BudgetStep(VersionedModel):
     #: ``None`` otherwise, where ``item_tokens`` is the walk's charge; an event
     #: written before the field reads as ``None`` too.
     walk_tokens: int | None = None
+    #: The rejection reason of a gate that ran after the walk and withheld an
+    #: item the walk had admitted (``session_dedup_pointer_repeat``, #1426).
+    #: Such a step is ``included=False`` but the walk charged it
+    #: ``item_tokens``, so a re-run of the walk must spend that charge and
+    #: serve nothing; its ``running_total`` is the served total, which it does
+    #: not move. ``None`` on every other step, and on events written before it.
+    withheld: str | None = None
 
 
 class RetrievalReport(VersionedModel):

@@ -21,8 +21,8 @@ from __future__ import annotations
 import os
 import re
 import time
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, NamedTuple, TypeVar
@@ -70,7 +70,9 @@ from trellis.retrieve.concentration import measure_parent_concentration
 from trellis.retrieve.disclosure import (
     DEFAULT_DISCLOSURE,
     DISCLOSURE_OFF,
+    SESSION_DEDUP_POINTER_REPEAT_REASON,
     DisclosureConfig,
+    DisclosureResult,
     apply_disclosure,
 )
 from trellis.retrieve.evaluate import QualityReport
@@ -814,17 +816,46 @@ class _ServedSet:
       served content we actually know (from the ``injected_item_hashes``
       payload field). An id can accumulate several hashes across the
       window if its content changed between serves.
+    * ``body_hashes`` — the subset of ``hashes`` recorded by a pack that
+      served the item with its body, i.e. not listed in that pack's
+      ``disclosure.pointer_item_ids`` (#1426). A hash in ``hashes`` but not
+      here was only ever served as a disclosure pointer.
 
     Suppression (:meth:`PackBuilder._is_suppressed`): an id not in ``ids``
     was never served → keep. An id in ``ids`` with *no* known hash (only
     thin events) → suppress by id, exactly as before content hashing
     existed. An id in ``ids`` *with* known hashes → suppress only when the
-    candidate's current content hash matches one already served; a hash
-    miss means the content changed → re-serve.
+    candidate's current content hash matches one already served *with a
+    body*; a match seen only as a pointer is kept for now and withheld after
+    disclosure unless it gets a body this time
+    (:meth:`PackBuilder._is_pointer_repeat`); a hash miss means the content
+    changed → re-serve.
+
+    A row written before #1426 hashed a pointer's text, not its content, so
+    it never matches a candidate: the item is re-served once, exactly as
+    before, and the row that serving writes covers it from then on.
     """
 
     ids: frozenset[str]
     hashes: dict[str, set[str]]
+    body_hashes: dict[str, set[str]] = field(default_factory=dict)
+
+
+def _served_pointer_ids(payload: Mapping[str, Any]) -> frozenset[str]:
+    """Ids a ``PACK_ASSEMBLED`` payload served as disclosure pointers.
+
+    Read from ``disclosure.pointer_item_ids``, the record graduated
+    disclosure already writes. A payload without that block (a sectioned
+    pack, an index pack's ``off`` mode, or a row from before disclosure)
+    served every item with its body, so the answer is empty.
+    """
+    block = payload.get("disclosure")
+    if not isinstance(block, Mapping):
+        return frozenset()
+    ids = block.get("pointer_item_ids")
+    if not isinstance(ids, list):
+        return frozenset()
+    return frozenset(iid for iid in ids if isinstance(iid, str))
 
 
 def _raise_if_blocking_strategy_failures(
@@ -1674,16 +1705,36 @@ class PackBuilder:
         # walk chose, so the tokens it frees are not spent (see
         # :mod:`trellis.retrieve.disclosure`). An index pack is already all
         # pointers, so it is exempt rather than cut twice.
-        disclosure_result = apply_disclosure(
-            selected,
-            DISCLOSURE_OFF if index_mode else self._disclosure,
-        )
+        disclosure_config = DISCLOSURE_OFF if index_mode else self._disclosure
+        disclosure_result = apply_disclosure(selected, disclosure_config)
+        # Session dedup's second half (#1426): an unchanged item this session
+        # saw only as a pointer gets one more serving, with a body. One that
+        # disclosure would make a pointer again is withheld here. Every such
+        # item sits in the tail, so re-running disclosure without it leaves
+        # every other item's form unchanged, and the freed slot is not
+        # backfilled: the walk has already run. The walk charged the item, so
+        # its step stays in ``budget_trace`` marked ``withheld`` and its row
+        # is priced at that charge: a replay re-runs the walk from both.
+        repeat_ids = self._pointer_repeat_ids(selected, disclosure_result, served)
+        if repeat_ids:
+            selected, repeats = self._partition(
+                selected, lambda item: item.item_id in repeat_ids
+            )
+            rejected.extend(
+                self._reject(
+                    repeats,
+                    SESSION_DEDUP_POINTER_REPEAT_REASON,
+                    price=partial(self._item_budget_tokens, index_mode=index_mode),
+                )
+            )
+            disclosure_result = apply_disclosure(selected, disclosure_config)
         selected = disclosure_result.items
         budget_trace = self._recharge_budget_trace(
             budget_trace,
             selected,
             index_mode=index_mode,
             demoted=frozenset(disclosure_result.pointer_item_ids),
+            withheld=dict.fromkeys(repeat_ids, SESSION_DEDUP_POINTER_REPEAT_REASON),
         )
 
         selected = self._annotate_selected_items(selected)
@@ -1833,6 +1884,7 @@ class PackBuilder:
                 retrieval_phase=retrieval_phase,
                 refresh=refresh,
                 withheld_from=withheld_from,
+                pointer_content_hashes=disclosure_result.pointer_content_hashes,
                 **telemetry,
             )
 
@@ -3264,8 +3316,15 @@ class PackBuilder:
         retrieval_phase: str | None = None,
         refresh: bool = False,
         parent_verdict_degraded: bool = False,
+        pointer_content_hashes: Mapping[str, str] | None = None,
     ) -> None:
         """Emit a ContextRetrievalEvent for observability.
+
+        ``pointer_content_hashes`` maps each item served as a disclosure
+        pointer to the hash of the excerpt the pointer replaced, and that is
+        what ``injected_item_hashes`` records for it (#1426): the hash session
+        dedup compares a later candidate against, whatever form the item was
+        served in. Every other item's entry hashes its served excerpt.
 
         ``holdout`` and ``holdout_rate`` ride every row: whether the
         pack-effect holdout withheld this pack, and the rate in force
@@ -3401,6 +3460,7 @@ class PackBuilder:
         there would be inert.
         """
         report = pack.retrieval_report
+        pointer_hashes = pointer_content_hashes or {}
         token_budget_fields = self._build_token_budget_payload(
             pack.budget.max_tokens,
             # The validator's second pass must count the same text the
@@ -3448,8 +3508,10 @@ class PackBuilder:
                 # the same session re-serve an item whose content changed
                 # since it was served. Additive — thin/older events without
                 # this field fall back to id-only suppression in the reader.
+                # A pointer's entry is its underlying content's hash (#1426).
                 "injected_item_hashes": {
-                    item.item_id: content_hash(item.excerpt or "")
+                    item.item_id: pointer_hashes.get(item.item_id)
+                    or content_hash(item.excerpt or "")
                     for item in pack.items
                 },
                 "injected_items": self._injected_item_rows(pack.items),
@@ -3495,6 +3557,8 @@ class PackBuilder:
                             if b.walk_tokens is not None
                             else {}
                         ),
+                        # Only on a step a post-walk gate withheld (#1426).
+                        **({"withheld": b.withheld} if b.withheld else {}),
                     }
                     for b in report.budget_trace
                 ],
@@ -3712,6 +3776,7 @@ class PackBuilder:
 
         ids: set[str] = set()
         hashes: dict[str, set[str]] = {}
+        body_hashes: dict[str, set[str]] = {}
         for event in events:
             payload = event.payload or {}
             # Defense-in-depth: ``payload_filters`` already scopes the query
@@ -3727,11 +3792,16 @@ class PackBuilder:
                     ids.add(iid)
             # Per-item content hashes (issue #258). Absent on thin/older
             # events — those ids stay hash-less and suppress by id alone.
+            # The form each was served in (#1426) comes from the same
+            # payload's disclosure block; a row without one served bodies.
+            pointer_ids = _served_pointer_ids(payload)
             for iid, chash in (payload.get("injected_item_hashes") or {}).items():
                 ids.add(iid)
                 if chash:
                     hashes.setdefault(iid, set()).add(chash)
-        return _ServedSet(ids=frozenset(ids), hashes=hashes)
+                    if iid not in pointer_ids:
+                        body_hashes.setdefault(iid, set()).add(chash)
+        return _ServedSet(ids=frozenset(ids), hashes=hashes, body_hashes=body_hashes)
 
     @staticmethod
     def _is_suppressed(item: PackItem, served: _ServedSet) -> bool:
@@ -3743,8 +3813,12 @@ class PackBuilder:
         * ``item_id`` served but with no known content hash (only thin /
           pre-hashing events) → suppress by id, the historical behavior.
         * ``item_id`` served *with* known hashes → suppress only when the
-          candidate's current content matches one already served; a hash
-          miss means the content changed since serving → re-serve.
+          candidate's current content matches one already served with a
+          body; a hash miss means the content changed since serving →
+          re-serve.
+        * a match served only as a disclosure pointer (#1426) → keep here;
+          :meth:`_is_pointer_repeat` withholds it after disclosure if it
+          would be a pointer again, so it returns at most once, with a body.
         """
         if item.item_id not in served.ids:
             return False
@@ -3754,7 +3828,45 @@ class PackBuilder:
             # missing hash as "unchanged" and suppress, exactly as before
             # content hashing existed. Never a KeyError.
             return True
-        return content_hash(item.excerpt or "") in known
+        return content_hash(item.excerpt or "") in served.body_hashes.get(
+            item.item_id, ()
+        )
+
+    @classmethod
+    def _pointer_repeat_ids(
+        cls,
+        selected: list[PackItem],
+        disclosure_result: DisclosureResult,
+        served: _ServedSet | None,
+    ) -> frozenset[str]:
+        """Ids disclosure made pointers that the session already had as one.
+
+        ``selected`` is the item set disclosure ran on, so each id's
+        pre-disclosure excerpt is the one hashed. Empty without a served-set
+        (no ``session_id``, ``refresh=True``, or no event log).
+        """
+        if served is None or not disclosure_result.pointer_item_ids:
+            return frozenset()
+        by_id = {item.item_id: item for item in selected}
+        return frozenset(
+            iid
+            for iid in disclosure_result.pointer_item_ids
+            if cls._is_pointer_repeat(by_id[iid], served)
+        )
+
+    @staticmethod
+    def _is_pointer_repeat(item: PackItem, served: _ServedSet) -> bool:
+        """Whether ``item`` is unchanged and was served only as a pointer.
+
+        ``item`` is the candidate *before* disclosure rewrote its excerpt.
+        Asked only of items disclosure is about to serve as pointers: such an
+        item has had its pointer, and serving another buys the caller nothing
+        (#1426). An item :meth:`_is_suppressed` suppressed never gets here.
+        """
+        chash = content_hash(item.excerpt or "")
+        return chash in served.hashes.get(
+            item.item_id, ()
+        ) and chash not in served.body_hashes.get(item.item_id, ())
 
     # Advisories below this confidence are suppressed from delivery
     _ADVISORY_MIN_CONFIDENCE = 0.1
@@ -4901,6 +5013,7 @@ class PackBuilder:
         *,
         index_mode: bool,
         demoted: frozenset[str] = frozenset(),
+        withheld: Mapping[str, str] | None = None,
     ) -> list[BudgetStep]:
         """Re-price the included steps against the text actually served.
 
@@ -4925,10 +5038,19 @@ class PackBuilder:
         body, so "a demoted step has no ``walk_tokens``" can only mean an
         event written before the field.
 
-        Returns the trace unchanged when nothing was demoted, so the
-        common path allocates nothing.
+        ``withheld`` maps an id the walk admitted but a later gate withheld
+        (#1426, ``session_dedup_pointer_repeat``) to that gate's reason. Its
+        step stays where the walk put it, as ``included=False`` with
+        ``withheld`` set and ``item_tokens`` at the walk's charge, because the
+        walk spent that charge: dropping the step would let a re-run of the
+        walk admit a candidate the real one turned away. The pack paid
+        nothing for it, so the served ``running_total`` does not grow.
+
+        Returns the trace unchanged when nothing was demoted or withheld, so
+        the common path allocates nothing.
         """
         served = {item.item_id: item for item in items}
+        withheld = withheld or {}
 
         def repriced(step: BudgetStep) -> bool:
             item = served.get(step.item_id)
@@ -4937,13 +5059,29 @@ class PackBuilder:
             charge = self._item_budget_tokens(item, index_mode=index_mode)
             return charge != step.item_tokens
 
-        if not demoted and not any(repriced(step) for step in budget_trace):
+        if (
+            not demoted
+            and not withheld
+            and not any(repriced(step) for step in budget_trace)
+        ):
             return budget_trace
 
         recharged: list[BudgetStep] = []
         running = 0
         for step in budget_trace:
             item = served.get(step.item_id)
+            reason = withheld.get(step.item_id)
+            if step.included and reason is not None:
+                recharged.append(
+                    BudgetStep(
+                        item_id=step.item_id,
+                        item_tokens=step.item_tokens,
+                        running_total=running,
+                        included=False,
+                        withheld=reason,
+                    )
+                )
+                continue
             if not step.included or item is None:
                 recharged.append(step)
                 continue
