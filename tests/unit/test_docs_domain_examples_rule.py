@@ -129,6 +129,9 @@ _PLANTED = (
     "```yaml\ncontext:\n  domain: backend\n```",
     "```yaml\n- domain: devops  # the team\n```",
     'WHERE type = "meeting-notes" AND domain = "data-platform"',
+    # Spacing around ``=`` is free, either side and of any width.
+    'WHERE domain  ="infra"',
+    "AND domain\t=\t\t'backend'",
 )
 
 
