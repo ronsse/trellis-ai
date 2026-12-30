@@ -87,6 +87,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from trellis.core.elision import format_char_count
+from trellis.core.hashing import content_hash
 from trellis.retrieve.formatters import item_label
 from trellis.schemas.pack import PackItem
 
@@ -116,6 +117,14 @@ POINTER_LABEL_MAX_CHARS = 80
 #: Reason recorded on a demoted item's ``score_breakdown`` and in
 #: ``PACK_ASSEMBLED.payload["disclosure"]``.
 POINTER_SELECTION_REASON = "disclosure_pointer"
+
+#: ``RejectedItem.reason`` for an unchanged item a session has seen only as a
+#: pointer and that disclosure would serve as a pointer again (#1426). Such an
+#: item may come back once, with a body; a second pointer is withheld under
+#: this reason by :meth:`~trellis.retrieve.pack_builder.PackBuilder.build`,
+#: which owns session dedup. Defined here, beside the pointer it is about, so
+#: the replay modules can name it without importing the builder.
+SESSION_DEDUP_POINTER_REPEAT_REASON = "session_dedup_pointer_repeat"
 
 DisclosureMode = Literal["graduated", "off"]
 
@@ -174,6 +183,12 @@ class DisclosureResult:
     pointer_item_ids: list[str] = field(default_factory=list)
     tokens_before: int = 0
     tokens_after: int = 0
+    #: ``item_id -> content_hash`` of the excerpt each pointer replaced.
+    #: Session dedup records this, not the pointer text's hash, as the
+    #: item's ``injected_item_hashes`` entry, so a later build of the
+    #: session recognises the unchanged item (#1426). Not telemetry: the
+    #: event carries it only through that existing key.
+    pointer_content_hashes: dict[str, str] = field(default_factory=dict)
 
     def as_telemetry(self) -> dict[str, Any]:
         """Payload fragment for the ``PACK_ASSEMBLED`` event.
@@ -255,6 +270,7 @@ def apply_disclosure(
 
     kept: list[PackItem] = []
     pointer_ids: list[str] = []
+    pointer_hashes: dict[str, str] = {}
     for index, item in enumerate(items):
         if index < config.body_items:
             kept.append(item)
@@ -268,6 +284,7 @@ def apply_disclosure(
             kept.append(item)
             continue
         pointer_ids.append(item.item_id)
+        pointer_hashes[item.item_id] = content_hash(item.excerpt or "")
         breakdown = dict(item.score_breakdown)
         breakdown["disclosure_withheld_chars"] = float(len(item.excerpt or ""))
         kept.append(
@@ -291,6 +308,7 @@ def apply_disclosure(
         pointer_item_ids=pointer_ids,
         tokens_before=before,
         tokens_after=after,
+        pointer_content_hashes=pointer_hashes,
     )
 
 
@@ -300,6 +318,7 @@ __all__ = [
     "DISCLOSURE_OFF",
     "POINTER_LABEL_MAX_CHARS",
     "POINTER_SELECTION_REASON",
+    "SESSION_DEDUP_POINTER_REPEAT_REASON",
     "DisclosureConfig",
     "DisclosureMode",
     "DisclosureResult",
