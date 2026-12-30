@@ -34,6 +34,7 @@ rule that watches these aggregates).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import threading
@@ -92,6 +93,14 @@ logger = structlog.get_logger(__name__)
 #: losses, never as one; the row carries ``commands_succeeded`` and
 #: ``commands_refused``.
 #:
+#: ``extractor_raised`` is the same seam's row for a pass that raised before
+#: any draft reached the write and that no extractor row already accounts
+#: for (ADR §2.7): a raise inside the extractor other than its LLM call, or
+#: in the draft policy. It counts as lost. The payload names the exception
+#: class only, never its message. A raise already recorded
+#: (:func:`failure_already_recorded`) writes nothing more, so a pass whose
+#: LLM call raised keeps its one ``model_error`` row.
+#:
 #: ``max_tokens_reached`` is a reply that could not be parsed **and** whose
 #: client reported it was cut off at the request's ``max_tokens``
 #: (:func:`trellis.llm.types.stopped_at_max_tokens`). It is the
@@ -111,6 +120,7 @@ ExtractionFailureKind = Literal[
     "judged_op_correlation_failed",
     "entities_not_written",
     "entities_partially_written",
+    "extractor_raised",
     "budget_exhausted",
     "batch_collector_error",
 ]
@@ -136,6 +146,43 @@ class ExtractionFailureError(RuntimeError):
         super().__init__(message)
         self.failure_kind: ExtractionFailureKind = failure_kind
         self.extractor_id = extractor_id
+
+
+#: Set on an exception whose ``extraction.failed`` row was already written
+#: before it propagated, so the memory-extraction seam writes no second row.
+_FAILURE_RECORDED_ATTR = "_trellis_extraction_failure_recorded"
+
+
+def mark_failure_recorded(exc: BaseException) -> None:
+    """Note on *exc* that its ``extraction.failed`` row has been written.
+
+    For an extractor that writes its own row and then re-raises the original
+    exception rather than an :class:`ExtractionFailureError` (the
+    ``model_error`` path). Best effort: an exception that refuses attributes
+    is left unmarked.
+    """
+    with contextlib.suppress(Exception):
+        setattr(exc, _FAILURE_RECORDED_ATTR, True)
+
+
+def failure_already_recorded(exc: BaseException) -> bool:
+    """Whether *exc*, or an exception it was raised from, already has its row.
+
+    An :class:`ExtractionFailureError` is raised only after its row is
+    emitted; any other exception counts when :func:`mark_failure_recorded`
+    marked it. Walks ``__cause__`` / ``__context__``, so a wrapper that
+    re-raises does not hide the mark.
+    """
+    seen: set[int] = set()
+    node: BaseException | None = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, ExtractionFailureError) or getattr(
+            node, _FAILURE_RECORDED_ATTR, False
+        ):
+            return True
+        node = node.__cause__ or node.__context__
+    return False
 
 
 # Sampling state — process-local LRU keyed by

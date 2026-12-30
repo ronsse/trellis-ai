@@ -450,6 +450,15 @@ class _RaiseRecorder:
         self._inner = inner
         self.raised = False
 
+    @property
+    def name(self) -> Any:
+        """The wrapped extractor's, for the row a raise writes."""
+        return getattr(self._inner, "name", type(self._inner).__name__)
+
+    @property
+    def tier(self) -> Any:
+        return getattr(self._inner, "tier", None)
+
     async def extract(self, raw: Any, **kwargs: Any) -> Any:
         try:
             return await self._inner.extract(raw, **kwargs)

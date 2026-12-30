@@ -40,6 +40,7 @@ from trellis.extract.telemetry import (
     ParseSalvageKind,
     emit_extraction_failure,
     emit_parse_salvaged,
+    mark_failure_recorded,
 )
 from trellis.llm.json_response import (
     JSONParseOutcome,
@@ -354,6 +355,9 @@ class LLMExtractor:
                 error_class=type(exc).__name__,
                 error_excerpt=f"the LLM call raised (input length {len(text)})",
             )
+            # The pass now has its row: the memory-extraction seam must not
+            # add an ``extractor_raised`` one for the same raise (ADR §2.7).
+            mark_failure_recorded(exc)
         except Exception:
             # GRACEFUL-DEGRADATION: the caller re-raises the call's own error.
             logger.exception(

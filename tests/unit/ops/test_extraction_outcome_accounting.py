@@ -1,15 +1,18 @@
 """Every memory-extraction pass with drafts or a raised call is accounted once.
 
 #1438, #1439, #1440: before them a raised LLM call and a partly written batch
-left no failure row, and a batch denied by policy counted as lost. Here one
-pass of each outcome runs on its own document, and the health counts must add
-up: ``lost_extractions`` + ``extraction.succeeded`` rows +
-``policy_denied_extractions`` equals the passes made. A partial pass is a
-success with a ``partial_extractions`` count beside it, never a loss.
+left no failure row, and a batch denied by policy counted as lost. A raise
+anywhere else in the pass (ADR §2.7) wrote no row either; it now writes
+``extractor_raised``. Here one pass of each outcome runs on its own document,
+and the health counts must add up: ``lost_extractions`` +
+``extraction.succeeded`` rows + ``policy_denied_extractions`` equals the
+passes made. A partial pass is a success with a ``partial_extractions`` count
+beside it, never a loss.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -84,6 +87,21 @@ class _TwoDrafts:
         )
 
 
+#: Planted in the raise's message; it must never reach a row.
+_PLANTED_WORD = "Quillon-zebra-77"
+
+
+class _RaisingExtractor:
+    """Raises inside ``extract``, before any LLM call."""
+
+    name = "raising-fake"
+    tier = "deterministic"
+
+    async def extract(self, raw: Any, *, source_hint: Any, context: Any) -> Any:
+        msg = f"bad input shape near {_PLANTED_WORD}"
+        raise ValueError(msg)
+
+
 class _RaisingLLM:
     async def generate(self, **kwargs: Any) -> LLMResponse:
         msg = "upstream unavailable"
@@ -119,6 +137,10 @@ def _run_every_outcome(registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch)
                 registry, _TwoDrafts(), doc_id, "text", requested_by="test"
             )
         passes += 1
+    run_memory_extraction(
+        registry, _RaisingExtractor(), "doc-extractor-raise", "t", requested_by="test"
+    )
+    passes += 1
     monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
     llm = _RaisingLLM()
     monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
@@ -138,8 +160,8 @@ def test_lost_plus_succeeded_plus_denied_equals_passes(
     report = summarize_memory_extraction(log, days=7)
     succeeded = log.get_events(event_type=EventType.EXTRACTION_SUCCEEDED)
 
-    assert passes == 7
-    assert report.lost_extractions == 3
+    assert passes == 8
+    assert report.lost_extractions == 4
     assert len(succeeded) == 3
     assert report.policy_denied_extractions == 1
     assert (
@@ -147,8 +169,17 @@ def test_lost_plus_succeeded_plus_denied_equals_passes(
         == passes
     )
     assert report.partial_extractions == 2
-    assert report.lost_by_kind == {"entities_not_written": 2, "model_error": 1}
-    assert set(report.lost_document_ids) == {"doc-fail", "doc-mix", "doc-raise"}
+    assert report.lost_by_kind == {
+        "entities_not_written": 2,
+        "model_error": 1,
+        "extractor_raised": 1,
+    }
+    assert set(report.lost_document_ids) == {
+        "doc-fail",
+        "doc-mix",
+        "doc-raise",
+        "doc-extractor-raise",
+    }
     assert {e.payload["document_id"] for e in succeeded} == {
         "doc-ok",
         "doc-part",
@@ -164,7 +195,12 @@ def test_the_repair_selects_only_the_lost(
 
     report = reextract_memories(registry, lost=True)
 
-    assert {o.doc_id for o in report.outcomes} == {"doc-fail", "doc-mix", "doc-raise"}
+    assert {o.doc_id for o in report.outcomes} == {
+        "doc-fail",
+        "doc-mix",
+        "doc-raise",
+        "doc-extractor-raise",
+    }
 
 
 def test_a_repair_the_policy_denies_reports_the_denial(
@@ -243,3 +279,119 @@ def test_a_partial_pass_is_not_lost_even_without_its_success_row(
     assert report.partial_extractions == 1
     assert report.lost_extractions == 0
     assert reextract_memories(registry, lost=True).outcomes == []
+
+
+def _failure_rows(registry: StoreRegistry, doc_id: str) -> list[dict[str, Any]]:
+    return [
+        e.payload
+        for e in registry.operational.event_log.get_events(
+            event_type=EventType.EXTRACTION_FAILED
+        )
+        if e.payload.get("document_id") == doc_id
+    ]
+
+
+def test_every_pass_writes_exactly_one_failure_row_or_a_success(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raised LLM call keeps its one ``model_error`` row; no second is added."""
+    _run_every_outcome(registry, monkeypatch)
+
+    assert [r["failure_kind"] for r in _failure_rows(registry, "doc-raise")] == [
+        "model_error"
+    ]
+    (row,) = _failure_rows(registry, "doc-extractor-raise")
+    assert row["failure_kind"] == "extractor_raised"
+    assert row["error_class"] == "ValueError"
+    assert row["extractor_id"] == "raising-fake"
+    assert row["extractor_tier"] == "deterministic"
+    assert _PLANTED_WORD not in json.dumps(row)
+
+
+def test_a_raise_in_the_draft_policy_writes_extractor_raised(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trellis.extract import draft_policy
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        msg = f"policy bug {_PLANTED_WORD}"
+        raise KeyError(msg)
+
+    monkeypatch.setattr(draft_policy, "apply_memory_draft_policy", boom)
+
+    assert run_memory_extraction(
+        registry, _TwoDrafts(), "doc-policy-raise", "t", requested_by="t"
+    ) == (0, 0)
+
+    (row,) = _failure_rows(registry, "doc-policy-raise")
+    assert (row["failure_kind"], row["error_class"]) == ("extractor_raised", "KeyError")
+    assert _PLANTED_WORD not in json.dumps(row)
+
+
+@pytest.mark.parametrize("wrapped", ["failure_error", "marked"])
+def test_a_raise_already_recorded_writes_no_second_row(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch, wrapped: str
+) -> None:
+    """A recorded raise re-raised from a wrapper is still recorded once."""
+    from trellis.extract.telemetry import (
+        ExtractionFailureError,
+        mark_failure_recorded,
+    )
+
+    class _Wrapper:
+        async def extract(self, raw: Any, *, source_hint: Any, context: Any) -> Any:
+            inner: Exception
+            if wrapped == "failure_error":
+                inner = ExtractionFailureError(
+                    "x", failure_kind="parse_error", extractor_id="fake"
+                )
+            else:
+                inner = ConnectionError("down")
+                mark_failure_recorded(inner)
+            msg = "wrapper"
+            raise RuntimeError(msg) from inner
+
+    run_memory_extraction(registry, _Wrapper(), "doc-wrapped", "t", requested_by="t")
+
+    assert _failure_rows(registry, "doc-wrapped") == []
+
+
+def test_telemetry_that_raises_never_fails_the_save(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trellis.extract import telemetry
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        msg = "event log down"
+        raise OSError(msg)
+
+    monkeypatch.setattr(telemetry, "emit_extraction_failure", broken)
+
+    assert run_memory_extraction(
+        registry, _RaisingExtractor(), "doc-x", "t", requested_by="t"
+    ) == (0, 0)
+    assert _failure_rows(registry, "doc-x") == []
+
+
+def test_a_repair_of_an_extractor_raise_reports_it_by_its_row(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row's kind is the status the repair already gave a rowless raise."""
+    monkeypatch.setenv(MEMORY_EXTRACTION_FLAG, "1")
+    registry.knowledge.document_store.put("mem-r", "A note.", {})
+    registry.operational.event_log.emit(
+        EventType.MEMORY_STORED, source="test", entity_id="mem-r", payload={}
+    )
+
+    report = reextract_memories(
+        registry,
+        doc_ids=["mem-r"],
+        apply=True,
+        extractor_factory=lambda *a, **k: _RaisingExtractor(),
+    )
+
+    assert [(o.doc_id, o.status) for o in report.outcomes] == [
+        ("mem-r", "failed_extractor_raised")
+    ]
+    (row,) = _failure_rows(registry, "mem-r")
+    assert row["extractor_id"] == "raising-fake"

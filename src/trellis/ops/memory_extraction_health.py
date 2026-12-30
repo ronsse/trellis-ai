@@ -95,6 +95,7 @@ __all__ = [
     "MALFORMED_KIND",
     "NOT_A_LOSS_ALONE_KINDS",
     "NOT_LOST_KINDS",
+    "EXTRACTOR_RAISED_KIND",
     "PARTIAL_WRITE_KIND",
     "POLICY_DENIED_KIND",
     "REASON_BUILD_FAILED",
@@ -149,6 +150,12 @@ NOT_A_LOSS_ALONE_KINDS: Final = frozenset(
 #: pass writes ``extraction.succeeded``, so the memory has entities: counted
 #: in ``partial_extractions``, beside the losses, never as one.
 PARTIAL_WRITE_KIND: Final = "entities_partially_written"
+
+#: A pass that raised before any draft reached the write, outside the LLM
+#: call (ADR §2.7). Lost like ``entities_not_written``: the memory has no
+#: entities. ``reextract-memories`` reports it as ``failed_extractor_raised``,
+#: the status it already gave a raise that left no row.
+EXTRACTOR_RAISED_KIND: Final = "extractor_raised"
 
 #: A batch every command of which a policy gate refused (#1440). A denial is
 #: the deployment's decision, not a loss: counted in
