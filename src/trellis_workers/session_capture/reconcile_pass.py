@@ -599,24 +599,18 @@ def apply_supersessions(
     ``supersede_target_protected`` failure under ``target_protected`` (#994),
     not a refusal.
     """
-    #: ``(successor, target)`` pairs already handled in this call. Twin
+    #: ``(successor, target)`` pairs of kept claims handled in this call. Twin
     #: re-puts of one capture in one batch carry the same claim, and it is
     #: one claim: counted once, whatever the batch size (#1457).
     handled: set[tuple[str, str]] = set()
     for candidate in written:
         declined = candidate.declined_claim
         if declined is not None and not candidate.supersedes_doc_id:
-            key = (candidate.doc_id, declined.target_id)
-            if key not in handled:
-                handled.add(key)
-                _record_declined_claim(
-                    doc_store,
-                    candidate.doc_id,
-                    declined,
-                    report,
-                    vector_store,
-                    withdrawn,
-                )
+            # A twin of a claim already recorded finds it withdrawn and is not
+            # counted again (_record_declined_claim).
+            _record_declined_claim(
+                doc_store, candidate.doc_id, declined, report, vector_store, withdrawn
+            )
             continue
         match_id = candidate.supersedes_doc_id
         if not match_id:

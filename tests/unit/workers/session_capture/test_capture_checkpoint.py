@@ -1991,7 +1991,14 @@ def test_a_twin_of_a_re_put_capture_keeps_its_stored_supersession(
 
 #: ``c`` (and ``d``) supersede T before ``a`` re-puts R, whose stored claim
 #: names T too; ``b`` and ``d`` vary what the batches around it hold.
-_CLAIM_ORDERS = (("c", "a"), ("c", "b", "a"), ("c", "d", "a"), ("c", "a", "d"))
+#: ``a2`` is a twin re-put of R: one claim, refused once at every cadence.
+_CLAIM_ORDERS = (
+    ("c", "a"),
+    ("c", "b", "a"),
+    ("c", "d", "a"),
+    ("c", "a", "d"),
+    ("c", "a", "a2"),
+)
 
 
 def _claim_arm(
@@ -2070,6 +2077,12 @@ def test_a_re_put_claim_on_a_target_the_sweep_superseded_is_refused_at_any_caden
     for every, got in arms.items():
         assert got["event"] == once["event"], every
         assert got["r_claim"] == once["r_claim"], every
+    if "a2" in order:
+        # A twin put after a checkpoint takes R's stored verdict once the claim
+        # is already withdrawn, so it is handed to the writer without one; the
+        # stored rows and counts above are the same at every cadence.
+        for got in arms.values():
+            del got["written"]
     _assert_same_at_every_cadence(arms)
 
 
