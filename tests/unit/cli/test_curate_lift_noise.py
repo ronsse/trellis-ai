@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+import trellis.mutate.handlers.content_tags as ct_mod
 from tests.cli_output import plain
 from trellis.classify.feedback import apply_noise_tags
 from trellis.ingest_corpus.models import chunk_doc_id
@@ -136,9 +137,42 @@ class TestLift:
 
         assert code == EXIT_OK, body
         assert body["lifted_chunk_ids"] == [c0, c2]
+        assert body["doc_lifted"] is True
+        assert body["unfinished_ids"] is None
         assert _tags(registry, c0)["signal_quality"] == "standard"
         assert _tags(registry, c2, "vec")["signal_quality"] == "standard"
         assert _tags(registry, c1) == {"signal_quality": "low"}  # not noise: untouched
+
+    def test_a_part_way_failure_names_what_is_unfinished(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _demoted(registry, "doc-p", chunk_count=2)
+        c0, c1 = chunk_doc_id("doc-p", 0), chunk_doc_id("doc-p", 1)
+        _demoted(registry, c0)
+        _demoted(registry, c1)
+        real = ct_mod.put_document
+        calls = {"n": 0}
+
+        def flaky(*args: Any, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                msg = "store went away"
+                raise RuntimeError(msg)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(ct_mod, "put_document", flaky)
+        code, body = _json("doc-p", "--reason", "r")
+        assert code != EXIT_OK
+        assert body["status"] == "failed"
+        assert body["doc_lifted"] is True
+        assert body["lifted_chunk_ids"] == []
+        assert body["unfinished_ids"] == [c0, c1]
+
+        monkeypatch.setattr(ct_mod, "put_document", real)
+        code, body = _json("doc-p", "--reason", "r")
+        assert code == EXIT_OK, body
+        assert body["doc_lifted"] is False
+        assert body["lifted_chunk_ids"] == [c0, c1]
 
     def test_a_chunk_id_lifts_that_chunk_alone(self, registry: StoreRegistry) -> None:
         _demoted(registry, "doc-p", chunk_count=2)

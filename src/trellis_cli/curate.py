@@ -755,8 +755,10 @@ def lift_noise(
     re-sync never lifts a demotion itself (#1456), and frontmatter
     ``signal_quality: standard`` does not override a stored ``noise``; this is
     the way out. A document that is not ``noise`` is refused and nothing is
-    written. The JSON carries ``lifted_chunk_ids`` and ``vector_mirror`` from
-    the CONTENT_TAGS_NOISE_LIFTED event, each ``null`` when no event records it.
+    written. The JSON carries ``doc_lifted``, ``lifted_chunk_ids``,
+    ``vector_mirror`` and ``unfinished_ids`` from the CONTENT_TAGS_NOISE_LIFTED
+    event, each ``null`` when no event records it (``unfinished_ids`` is set
+    only by a lift that failed part-way; naming the parent again finishes it).
     """
     registry = _get_registry()
     cmd = Command(
@@ -798,7 +800,13 @@ def lift_noise(
 
 #: The ``CONTENT_TAGS_NOISE_LIFTED`` payload keys ``curate lift-noise --format
 #: json`` reports.
-_LIFT_NOISE_KEYS = ("signal_quality", "lifted_chunk_ids", "vector_mirror")
+_LIFT_NOISE_KEYS = (
+    "signal_quality",
+    "doc_lifted",
+    "lifted_chunk_ids",
+    "vector_mirror",
+    "unfinished_ids",
+)
 
 
 #: The ``RETENTION_RESTORED`` payload keys ``curate restore --format json``

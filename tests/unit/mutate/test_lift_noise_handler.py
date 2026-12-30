@@ -166,6 +166,7 @@ class TestPartialFailure:
         self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         chunks = _chunked(registry, "doc-p", 3)
+        real = ct_mod.put_document
         _flaky_put(monkeypatch, 3)  # the parent, chunk 0, then chunk 1 raises
         first = _lift(registry, "doc-p")
         assert first.status is CommandStatus.FAILED
@@ -183,7 +184,7 @@ class TestPartialFailure:
         assert payload["error"] == "RuntimeError"
         assert payload["reason"] == "reviewed"
 
-        monkeypatch.undo()
+        monkeypatch.setattr(ct_mod, "put_document", real)
         retry = _lift(registry, "doc-p")
         assert retry.status is CommandStatus.SUCCESS, retry.message
         assert [_quality(registry, i) for i in ["doc-p", *chunks]] == ["standard"] * 4

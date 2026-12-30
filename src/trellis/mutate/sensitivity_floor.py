@@ -212,11 +212,12 @@ def targeted_document_ids(command: Command) -> list[str]:
         doc_id = evidence.get("doc_id") if isinstance(evidence, dict) else None
         return [doc_id] if isinstance(doc_id, str) and doc_id else []
     # ``classification.set``, ``classification.tag_regulatory``,
-    # ``retention.archive`` and ``retention.restore`` are deliberately absent:
-    # their handlers read the target at the caller's clearance
-    # (:func:`visible_document` / :func:`visible_row`) and answer an
-    # above-clearance document as not found (restore: skipped, as for an id
-    # that names nothing), which a Stage-2 refusal would contradict.
+    # ``content_tags.lift_noise``, ``retention.archive`` and
+    # ``retention.restore`` are deliberately absent: their handlers read the
+    # target at the caller's clearance (:func:`visible_document` /
+    # :func:`visible_row`) and answer an above-clearance document as not found
+    # (restore: skipped, as for an id that names nothing), which a Stage-2
+    # refusal would contradict.
     if op in (
         Operation.REDACTION_APPLY,
         Operation.PRECEDENT_DEMOTE,
