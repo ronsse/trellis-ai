@@ -5506,7 +5506,7 @@ budget walk; `--class-prior` and `--graph-selection` are removal-only and count
 servings per `(pack_id, item_id)`. The `PACK_ASSEMBLED` table rows for
 `injected_items[]` and `budget_trace[]` describe what each reads.
 
-**Session dedup.** The width arms, `--authority-rank` and `--feedback-prior`
+**Session dedup.** The width arms, `--authority-rank`, `--feedback-prior` and `--affinity-boost`
 carry `session_dedup_note`, empty unless the policy changes the form of at least
 one serving (a body the pack served is a pointer under the policy, or a pointer
 the pack served gets a body; a wider `--body-items` does the second) and at
@@ -5572,6 +5572,46 @@ pointer), `unjudged_dropped`, `newly_served`, and
 pointer at its recorded or label cost), so cost reads beside benefit. A newly
 served item is unjudged, and a capped evidence scan is named in `notes`. It
 combines with no other option (exit `2`).
+
+**Affinity arm.** `trellis analyze replay --affinity-boost [--session-boost F]
+[--project-boost F] [--days N] [--format text|json]` is **report-only**: no
+serving flag exists. It prices ranking a session capture higher when it comes
+from the pack's own session (default `1.5`, the feedback prior's ceiling) or its
+own project (default `1.15`, one plus the authority boost's default weight);
+both factors multiply when both hold, a boost must be finite and above `0`, and
+`1`/`1` reproduces the baseline. Over the same packs and reproduction checks as
+the feedback-prior arm (same `unmodelled_reasons`), it re-scores every recorded
+candidate, re-sorts, and re-runs the `max_items` cut, the token walk and
+graduated disclosure. *What each side reads:* the pack's session is its
+`session_id`, **chosen by the caller** (`get_context(session_id=)` and its REST
+and SDK twins); no event records the Claude Code session a caller ran in, so an
+own-session match exists only for callers that pass that session's id. The
+pack's project is the project its `domain_resolution` record names (only a pack
+that requested a domain has one), else its `project` stamp (stdio MCP only).
+A candidate is a capture when its id, or a chunk id's parent, is under
+`capture:`; its session is `metadata.session_id`, trusted only on a row
+`is_sweep_shaped_capture` accepts, and its project the one its own
+`domain_resolution` names, compared as the demotion citation scope compares
+them. Both are read from the document store **as it is now**, once per parent:
+`rejected_items` records no metadata and the store keeps no history. Unknown on
+either side never counts as a match. *What cannot be replayed:* a candidate
+withheld before the walk (session dedup, noise, archived, superseded, class
+prior) is not in the pool, and a capture newly admitted was never shown, so it
+is unjudged. It reports coverage (`packs_with_session`, `packs_with_project`
+with `packs_project_from_domain_resolution` / `_stamp`, `candidates`,
+`capture_candidates` with `_with_session`, `_with_project` and `_unresolved`,
+`own_session_candidates`, `own_project_candidates`, `packs_with_match`);
+`baseline` and `counterfactual`, each with `items`, `body_items`,
+`pointer_items`, `tokens` and `helpful_` / `unhelpful_` / `unjudged_items` and
+`_tokens` (a cited pointer counts in its verdict's items but its tokens are
+unjudged, as in the width arms); `packs_order_changed`;
+`own_session_cut_to_served` / `_served_to_cut` and the `own_project_` pair (a
+capture matching both counts in both); `newly_served`; `body_to_pointer` /
+`pointer_to_body`; and `session_dedup_note`. Coverage decides whether the arm
+can answer anything: with no pack carrying a `session_id` that equals a
+capture's, the own-session figures are zero by construction. It combines with
+no other arm (exit `2`), and `--session-boost` / `--project-boost` without it
+exit `2`.
 
 ```bash
 trellis analyze replay --entity-requires-description [--class-prior] [--days N] [--format text|json]
