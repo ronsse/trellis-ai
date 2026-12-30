@@ -1567,10 +1567,9 @@ def replay(  # noqa: PLR0911, PLR0912, PLR0915 - one flag per arm, dispatched he
         trellis analyze replay --min-distinct-words 5 --class-prior
     """
     if affinity_boost or session_boost is not None or project_boost is not None:
-        _replay_affinity_command(
+        affinity_refusal = _affinity_refusal(
             affinity_boost=affinity_boost,
-            session_boost=session_boost,
-            project_boost=project_boost,
+            boosts={"--session-boost": session_boost, "--project-boost": project_boost},
             conflicts=[
                 flag
                 for flag, given in (
@@ -1591,6 +1590,18 @@ def replay(  # noqa: PLR0911, PLR0912, PLR0915 - one flag per arm, dispatched he
                 )
                 if given
             ],
+        )
+        # The exit sits below the format branch
+        # (``tests/unit/test_format_exit_parity_rule.py``).
+        if affinity_refusal is not None:
+            if output_format == "json":
+                emit_json({"status": "error", "message": affinity_refusal})
+            else:
+                console.print(f"[red]{affinity_refusal}[/red]", soft_wrap=True)
+            raise typer.Exit(code=2)
+        _replay_affinity_command(
+            session_boost=session_boost,
+            project_boost=project_boost,
             days=days,
             output_format=output_format,
             no_meta_trace=no_meta_trace,
@@ -2089,74 +2100,62 @@ def _replay_authority_rank_command(
     _render_authority_rank_replay(report)
 
 
-def _replay_affinity_command(
+def _affinity_refusal(
     *,
     affinity_boost: bool,
+    boosts: dict[str, float | None],
+    conflicts: list[str],
+) -> str | None:
+    """Why an ``--affinity-boost`` invocation is refused, or ``None``."""
+    if not affinity_boost:
+        return "--session-boost and --project-boost need --affinity-boost"
+    if conflicts:
+        return (
+            f"--affinity-boost cannot be combined with {escape(', '.join(conflicts))}"
+        )
+    for flag, value in boosts.items():
+        if value is not None and not (math.isfinite(value) and value > 0):
+            return f"{flag} must be a finite number above 0"
+    return None
+
+
+def _replay_affinity_command(
+    *,
     session_boost: float | None,
     project_boost: float | None,
-    conflicts: list[str],
     days: int,
     output_format: str,
     no_meta_trace: bool,
 ) -> None:
-    """The ``--affinity-boost`` arm of ``analyze replay``."""
+    """The ``--affinity-boost`` arm of ``analyze replay``, already validated."""
     from trellis.retrieve.pack_replay import (  # noqa: PLC0415
         DEFAULT_PROJECT_BOOST,
         DEFAULT_SESSION_BOOST,
         replay_affinity,
     )
 
-    refusal: str | None = None
-    if not affinity_boost:
-        refusal = "--session-boost and --project-boost need --affinity-boost"
-    elif conflicts:
-        refusal = (
-            f"--affinity-boost cannot be combined with {escape(', '.join(conflicts))}"
+    event_log = get_event_log()
+    with wrap_cli_meta_analysis(
+        agent_suffix="analyze",
+        analyzer_name="cli.analyze.replay-affinity",
+        disabled=no_meta_trace,
+    ) as _meta_record:
+        report = replay_affinity(
+            event_log,
+            document_store=_get_registry().knowledge.document_store,
+            days=days,
+            session_boost=(
+                DEFAULT_SESSION_BOOST if session_boost is None else session_boost
+            ),
+            project_boost=(
+                DEFAULT_PROJECT_BOOST if project_boost is None else project_boost
+            ),
         )
-    report = None
-    if refusal is None:
-        event_log = get_event_log()
-        with wrap_cli_meta_analysis(
-            agent_suffix="analyze",
-            analyzer_name="cli.analyze.replay-affinity",
-            disabled=no_meta_trace,
-        ) as _meta_record:
-            try:
-                report = replay_affinity(
-                    event_log,
-                    document_store=_get_registry().knowledge.document_store,
-                    days=days,
-                    session_boost=(
-                        DEFAULT_SESSION_BOOST
-                        if session_boost is None
-                        else session_boost
-                    ),
-                    project_boost=(
-                        DEFAULT_PROJECT_BOOST
-                        if project_boost is None
-                        else project_boost
-                    ),
-                )
-            except ValueError as exc:
-                refusal = escape(str(exc))
-            if (
-                report is not None
-                and _meta_record.enabled
-                and report.attributed_packs > 0
-            ):
-                _meta_record.produced_finding(
-                    f"pack-replay-affinity-report-d{days}",
-                    finding_type="AffinityReplayReport",
-                )
-    # The exit sits below the format branch
-    # (``tests/unit/test_format_exit_parity_rule.py``).
-    if refusal is not None or report is None:
-        message = refusal or "affinity replay failed"
-        if output_format == "json":
-            emit_json({"status": "error", "message": message})
-        else:
-            console.print(f"[red]{message}[/red]", soft_wrap=True)
-        raise typer.Exit(code=2)
+        if _meta_record.enabled and report.attributed_packs > 0:
+            _meta_record.produced_finding(
+                f"pack-replay-affinity-report-d{days}",
+                finding_type="AffinityReplayReport",
+            )
     if output_format == "json":
         print(json.dumps(report.model_dump()))
         return

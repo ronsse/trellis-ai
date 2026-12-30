@@ -726,7 +726,8 @@ class TestReplay:
             (["--affinity-boost", "--relevance-cutoff"], "--relevance-cutoff"),
             (["--affinity-boost", "--body-items", "3"], "--body-items"),
             (["--session-boost", "2"], "--affinity-boost"),
-            (["--affinity-boost", "--project-boost", "0"], "project_boost"),
+            (["--affinity-boost", "--project-boost", "0"], "finite number above 0"),
+            (["--affinity-boost", "--session-boost", "nan"], "finite number above 0"),
         ],
     )
     def test_affinity_boost_refusals_exit_two(
