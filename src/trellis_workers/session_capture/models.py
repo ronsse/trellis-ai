@@ -649,8 +649,12 @@ class CaptureReport:
     #: when they were applied: it already names a different successor (never
     #: re-pointed, #1411), usually because two candidates of one sweep claimed
     #: the same stored capture and the first holds it, or it was archived or
-    #: deprecated after the judge saw it (never un-archived). An ordinary
-    #: outcome, not a defect, so kept apart from ``supersessions_failed``.
+    #: deprecated after the judge saw it (never un-archived). Also a re-put
+    #: capture's stored claim on a target that was archived, deprecated,
+    #: superseded by another capture or deleted when it was adjudicated
+    #: (``target_state: "deleted"``), counted once per claim at any
+    #: ``checkpoint_every`` (#1457). An ordinary outcome, not a defect, so kept
+    #: apart from ``supersessions_failed``.
     supersessions_refused: int = 0
     memories_written: int = 0
     memories_skipped_unchanged: int = 0

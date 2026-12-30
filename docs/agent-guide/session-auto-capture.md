@@ -382,17 +382,25 @@ are stored and the watermark is not advanced. Confirm `candidates_blocked_scan`
 > be applied. `supersessions_refused` counts any declined because the target
 > was no longer current by then: already superseded by another capture
 > (usually an earlier claim in the same sweep, which holds it), archived or
-> deprecated. A refused claim is withdrawn under `stale_recheck`. The count
-> does not depend on `checkpoint_every`: a re-put capture whose stored claim
-> names a target an earlier checkpoint of the same sweep stamped for another
-> capture is refused and counted, as in a single pass (#1437). Nor does it
-> depend on when the target stopped being current: a stored claim on a target
-> archived, deprecated or superseded before the sweep began, or by a run that
-> was killed before this one, is refused the same way, and one on a target
-> since deleted or tombstoned counts on `supersessions_failed`
-> (`supersede_target_missing` / `supersede_target_protected`), withdrawn too.
-> No claim is dropped unrecorded (#1457). `trellis analyze health` sums
-> `supersessions_refused` across sweeps into its capture funnel.
+> deprecated. A refused claim is withdrawn under `stale_recheck`. A re-put
+> capture's stored claim is decided against its target as it reads when the
+> capture is adjudicated, never after the write: one on a target archived,
+> deprecated, superseded by another capture (before the sweep began, or by a
+> run killed before this one) or deleted is never stamped, even when the same
+> batch re-creates the target, and is refused and withdrawn the same way
+> (`supersede_target_not_current` with `target_state: "deleted"` for a deleted
+> one, which is not a failure, whether the claimant had landed or not). One on
+> a tombstoned target counts on `supersessions_failed`
+> (`supersede_target_protected`), withdrawn under `target_protected`. A claim
+> on a target an earlier checkpoint of the same sweep stamped for another
+> capture is refused, as in a single pass (#1437). No claim is dropped
+> unrecorded (#1457). Twin re-puts of one capture carry one claim, counted
+> once. These counts do not depend on `checkpoint_every`, except where the
+> stamp itself does: a target deleted before the sweep and re-created by an
+> earlier checkpoint reads as current when a later checkpoint adjudicates
+> the claim, so that claim is stamped rather than refused, as it was before
+> #1457. `trellis analyze health` sums `supersessions_refused` across sweeps
+> into its capture funnel.
 
 ## Nightly sweep — systemd user timer
 

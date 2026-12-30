@@ -1086,10 +1086,18 @@ def test_a_capture_superseded_before_the_sweep_stays_unjudged_at_any_cadence(
 
 
 def _split_refusals(warnings: list[dict]) -> tuple[list[dict], list[str]]:
-    kind = "supersede_target_already_superseded"
+    """Set the supersession warnings apart, in a fixed order.
+
+    They are raised after each checkpoint's write, so where they fall among
+    the other warnings depends on the cadence; which ones are raised must not.
+    """
+
+    def is_supersede(w: dict) -> bool:
+        return str(w["kind"]).startswith("supersede_")
+
     return (
-        [w for w in warnings if w["kind"] != kind],
-        sorted(json.dumps(w, sort_keys=True) for w in warnings if w["kind"] == kind),
+        [w for w in warnings if not is_supersede(w)],
+        sorted(json.dumps(w, sort_keys=True) for w in warnings if is_supersede(w)),
     )
 
 
@@ -2200,7 +2208,9 @@ def _pre_state_arm(
     }
 
 
-_PRE_ORDERS = (("a",), ("a", "b"), ("b", "a"))
+#: ``a2`` is a twin re-put of R: its claim is one claim, counted once at
+#: every cadence (#1457).
+_PRE_ORDERS = (("a",), ("a", "b"), ("b", "a"), ("a", "a2"), ("a", "b", "a2"))
 
 
 @pytest.mark.parametrize("order", _PRE_ORDERS, ids=["-".join(o) for o in _PRE_ORDERS])
@@ -2336,3 +2346,154 @@ def test_a_re_put_claim_after_an_interrupted_sweep_is_refused_as_in_one_pass(
     )
     assert declared_successor(docs.get(_T_ID)["metadata"]) == holder
     assert _documents(registry) == once["documents"]
+
+
+# ---------------------------------------------------------------------------
+# A stored claim on a target deleted before the sweep and re-created by it
+# (#1457, round 2)
+# ---------------------------------------------------------------------------
+
+_RECREATED_SESSION = "sess-recreated-t"
+_RECREATED_REPLY = candidates_json(
+    good_candidate(
+        title="Widget deploy needs the gfam step",
+        memory=_family_memory("yz012345", 11),
+    )
+)
+
+
+def _recreated_arm(
+    arm: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], every: int
+) -> dict[str, Any]:
+    """T landed, R unlanded claiming T, T deleted; then sweep *order* at *every*.
+
+    ``t`` is the session T was distilled from, so the sweep re-creates T under
+    the same content-derived id; ``a`` re-puts R with its stored claim.
+    """
+    arm.mkdir()
+    registry = _registry(arm)
+    session_a = _PROPERTY_SESSIONS["a"][0]
+    _keyed_session(arm / "earlier" / "proj" / f"{session_a}.jsonl", session_a, "a")
+    r_row = _leave_unlanded(registry, arm, _property_reply("a"))
+    _keyed_session(
+        arm / "earlier-t" / "p" / f"{_RECREATED_SESSION}.jsonl",
+        _RECREATED_SESSION,
+        "t",
+    )
+    first = run_capture(
+        registry,
+        transcripts_root=arm / "earlier-t",
+        watermark_path=arm / "wm-t.json",
+        llm_client=FakeLLMClient([_RECREATED_REPLY]),
+    )
+    assert first.sessions_errored == 0
+    (t_row,) = [
+        d
+        for d in _stored(registry)
+        if "#chunk-" not in d["doc_id"] and d["doc_id"] != r_row["doc_id"]
+    ]
+    t_id = t_row["doc_id"]
+    docs = registry.knowledge.document_store
+    put_document(
+        docs,
+        registry.knowledge.vector_store,
+        r_row["doc_id"],
+        r_row["content"],
+        {**r_row["metadata"], "reconciliation": "supersede", "supersedes_doc_id": t_id},
+        preserve_updated_at=True,
+    )
+    for row in _stored(registry):
+        if row["doc_id"] == t_id or row["doc_id"].startswith(f"{t_id}#"):
+            docs.delete(row["doc_id"])
+    assert docs.get(t_id) is None
+
+    replies = {
+        "[transcript a]": _property_reply("a"),
+        "[transcript a2]": _property_reply("a"),
+        "[transcript t]": _RECREATED_REPLY,
+    }
+    sessions = {
+        "a": _PROPERTY_SESSIONS["a"][0],
+        "a2": _PROPERTY_SESSIONS["a"][0],
+        "t": _RECREATED_SESSION,
+    }
+    root = arm / "projects"
+    for rank, key in enumerate(order):
+        _keyed_session(
+            root / f"p{rank}-{key}" / f"{sessions[key]}.jsonl", sessions[key], key
+        )
+    report = run_capture(
+        registry,
+        transcripts_root=root,
+        watermark_path=arm / "wm.json",
+        llm_client=_RoutedClient(replies, {"rfam": _NOOP, "gfam": _NOOP}),
+        checkpoint_every=every,
+    )
+    t_after = docs.get(t_id)
+    r_meta = docs.get(r_row["doc_id"])["metadata"]
+    return {
+        "t_id": t_id,
+        "r_id": r_row["doc_id"],
+        "t_holder": declared_successor(t_after["metadata"]) if t_after else "gone",
+        "r_claim": (r_meta.get("reconciliation"), r_meta.get("supersedes_doc_id")),
+        "refused": report.supersessions_refused,
+        "failed": report.supersessions_failed,
+        "warnings": [
+            (w["kind"], w.get("target_state"))
+            for w in report.warnings
+            if "supersede" in str(w.get("kind"))
+        ],
+    }
+
+
+_RECREATE_ORDERS = (("a", "t"), ("t", "a"), ("a", "t", "a2"), ("a", "a2", "t"))
+
+
+@pytest.mark.parametrize("every", (100, 2, 1))
+@pytest.mark.parametrize(
+    "order", _RECREATE_ORDERS, ids=["-".join(o) for o in _RECREATE_ORDERS]
+)
+def test_a_stored_claim_on_a_target_the_sweep_re_creates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: tuple[str, ...],
+    every: int,
+) -> None:
+    """The claim is decided against T as it read when R was adjudicated.
+
+    Property, at every cadence and in both orders: either T was already
+    re-created by an earlier checkpoint, read as current, and R stamps it with
+    its claim kept (what main does); or T was gone when R was adjudicated, and
+    nothing stamps it even though the same batch re-creates it, and R's claim
+    is a counted refusal, withdrawn. Never a claim left with no stamp and no
+    count, and never a stamp on a target that was gone at adjudication.
+
+    ``a2`` is a twin re-put of R. A twin adjudicated after a checkpoint
+    re-created T reads back the claim an earlier twin's refusal withdrew, so
+    the withdrawal changes what is counted and never what is stamped: the
+    refusal stays counted (once, however many twins share a batch) and the
+    stamp lands with R's claim put back.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    got = _recreated_arm(tmp_path / "arm", monkeypatch, order, every)
+
+    def batch(key: str) -> int:
+        return order.index(key) // every
+
+    twins = [k for k in order if k.startswith("a")]
+    declined_first = batch(twins[0]) <= batch("t")
+    stamped = any(batch(k) > batch("t") for k in twins)
+    # T is back, re-created under the id it had.
+    assert got["t_holder"] != "gone"
+    if stamped:
+        assert got["t_holder"] == got["r_id"]
+        assert got["r_claim"] == ("supersede", got["t_id"])
+    else:
+        assert got["t_holder"] is None
+        assert got["r_claim"] == ("stale_recheck", None)
+    assert got["failed"] == 0
+    if declined_first:
+        assert got["refused"] == 1
+        assert got["warnings"] == [("supersede_target_not_current", "deleted")]
+    else:
+        assert (got["refused"], got["warnings"]) == (0, [])
