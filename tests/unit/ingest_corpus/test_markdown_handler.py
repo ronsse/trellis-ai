@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from trellis.ingest_corpus.handlers import handler_for, supported_extensions
-from trellis.ingest_corpus.handlers.markdown import RESERVED_FRONTMATTER_KEYS, MarkdownHandler
+from trellis.ingest_corpus.handlers.markdown import (
+    RESERVED_FRONTMATTER_KEYS,
+    MarkdownHandler,
+)
 from trellis.mutate.evidence_pointer_keys import DOCUMENT_POINTER_REFUSALS
 from trellis.ops.domain_resolution import DOMAIN_RESOLUTION_KEY
 from trellis.retrieve.lifecycle import EVIDENCE_REF_KEY

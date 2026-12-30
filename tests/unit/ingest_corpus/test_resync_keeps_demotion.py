@@ -218,13 +218,12 @@ class TestOtherWriters:
         served, _ = _pack(registry)
         assert MOVED_ID not in served
 
-    def test_chunks_of_a_kept_parent_inherit_the_demotion(
-        self, tmp_path: Path
-    ) -> None:
+    def test_chunks_of_a_kept_parent_inherit_the_demotion(self, tmp_path: Path) -> None:
         """A rewritten chunk takes the parent's tags, now the kept ones."""
         registry = _registry(tmp_path)
         sections = [
-            f"## Section {i}\n\n" + (f"All about {topic}. The {topic} facts continue here. " * 80).strip()
+            f"## Section {i}\n\n"
+            + (f"All about {topic}. The {topic} facts continue here. " * 80).strip()
             for i, topic in enumerate((INTENT, "wombats", "numbats"))
         ]
         head = "---\ncontent_tags:\n  domain: [orders-api]\n---\n"
@@ -293,9 +292,7 @@ class TestDeliberateLifts:
         assert counts["demotions_kept"] == 1
         assert _quality(registry, NOTE_ID) == "noise"
 
-    def test_a_source_that_declares_noise_is_not_counted(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_source_that_declares_noise_is_not_counted(self, tmp_path: Path) -> None:
         registry = _registry(tmp_path)
         noisy = "---\ncontent_tags:\n  signal_quality: noise\n---\n"
         root = _vault(tmp_path, noisy + PLAIN)

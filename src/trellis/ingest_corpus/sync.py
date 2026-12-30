@@ -870,7 +870,10 @@ def _keep_stored_demotion(metadata: dict[str, Any], prior_bag: dict[str, Any]) -
     ):
         return False
     tags = metadata.get("content_tags")
-    if isinstance(tags, dict) and tags.get(SIGNAL_QUALITY_FACET) == NOISE_SIGNAL_QUALITY:
+    if (
+        isinstance(tags, dict)
+        and tags.get(SIGNAL_QUALITY_FACET) == NOISE_SIGNAL_QUALITY
+    ):
         return False
     metadata["content_tags"] = {
         **(tags if isinstance(tags, dict) else {}),

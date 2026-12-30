@@ -1,4 +1,4 @@
-"""``--tag`` on ``trellis ingest corpus`` / ``conversations`` refuses reserved keys (#1456).
+"""``--tag`` on ``ingest corpus`` / ``conversations`` refuses reserved keys (#1456).
 
 Before this, ``--tag lifecycle=current`` re-synced over a governed archive and
 served the note again, and ``--tag evidence_ref=...`` planted a working
@@ -60,9 +60,10 @@ def _args(path: Path, fmt: str, *tags: str, command: str = "corpus") -> list[str
 
 
 def test_the_roster_is_the_frontmatter_guard_plus_the_pointer_keys() -> None:
-    assert RESERVED_OPERATOR_TAG_KEYS == (
+    expected = (
         RESERVED_FRONTMATTER_KEYS | DOCUMENT_POINTER_REFUSALS.keys() | {"content_tags"}
     )
+    assert expected == RESERVED_OPERATOR_TAG_KEYS
 
 
 @pytest.mark.parametrize("fmt", ["json", "text"])
