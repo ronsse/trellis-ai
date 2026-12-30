@@ -2278,7 +2278,11 @@ def test_a_re_put_claim_after_an_interrupted_sweep_is_refused_as_in_one_pass(
         registry.knowledge.vector_store,
         r_row["doc_id"],
         r_row["content"],
-        {**r_row["metadata"], "reconciliation": "supersede", "supersedes_doc_id": _T_ID},
+        {
+            **r_row["metadata"],
+            "reconciliation": "supersede",
+            "supersedes_doc_id": _T_ID,
+        },
         preserve_updated_at=True,
     )
     replies = {f"[transcript {k}]": _property_reply(k) for k in _PROPERTY_SESSIONS}

@@ -181,7 +181,7 @@ def _judged_as_of_sweep_start(
     return state == "superseded" and doc_id in swept_superseded
 
 
-def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring lays out
+def adjudicate(
     registry: StoreRegistry,
     candidates: list[CandidateMemory],
     *,
