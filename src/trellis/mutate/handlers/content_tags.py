@@ -31,6 +31,19 @@ LIFTED_SIGNAL_QUALITY = "standard"
 #: The longest ``reason`` the audit event carries.
 MAX_LIFT_REASON_CHARS = 2000
 
+#: Prefix of the result warning a lift whose ``CONTENT_TAGS_NOISE_LIFTED``
+#: emit failed carries. That event is the demotion gate's only record of the
+#: lift, so without it the next effectiveness run counts the citations the
+#: lift overrode and can demote the item again. Callers match on the prefix.
+LIFT_NOT_RECORDED_MARKER = "noise_lift_not_recorded"
+
+LIFT_NOT_RECORDED_WARNING = (
+    LIFT_NOT_RECORDED_MARKER
+    + ": the CONTENT_TAGS_NOISE_LIFTED event could not be written, so the lift"
+    " is not recorded and the demotion gate has no record of it; the next"
+    " effectiveness run can demote the item again on its existing evidence"
+)
+
 
 def _validate_lift_args(command: Command) -> tuple[str, str]:
     """``doc_id`` and ``reason``, validated for ``content_tags.lift_noise``."""
@@ -187,13 +200,21 @@ class ContentTagsLiftNoiseHandler:
                 payload=payload,
             )
         except Exception:
+            # The write stands (it already landed), but the gate reads its
+            # cut-off from this event alone, so the loss is stated, not only
+            # logged: on the result's warnings, its message and the log line.
             logger.warning(
                 "lift_noise_audit_emit_failed",
                 command_id=command.command_id,
+                lift_recorded=False,
+                consequence=LIFT_NOT_RECORDED_WARNING,
                 lift_payload=payload,
                 exc_info=True,
             )
-            message += " (WARNING: CONTENT_TAGS_NOISE_LIFTED audit emit failed)"
+            message += f" (WARNING: {LIFT_NOT_RECORDED_WARNING})"
+            command.metadata.setdefault("handler_warnings", []).append(
+                LIFT_NOT_RECORDED_WARNING
+            )
         if unfinished is not None:
             raise unfinished
         return doc_id, message

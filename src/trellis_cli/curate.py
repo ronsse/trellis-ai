@@ -66,6 +66,7 @@ from trellis.mutate import (
     Operation,
     build_curate_executor,
 )
+from trellis.mutate.handlers.content_tags import LIFT_NOT_RECORDED_MARKER
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
@@ -759,6 +760,13 @@ def lift_noise(
     ``vector_mirror`` and ``unfinished_ids`` from the CONTENT_TAGS_NOISE_LIFTED
     event, each ``null`` when no event records it (``unfinished_ids`` is set
     only by a lift that failed part-way; naming the parent again finishes it).
+
+    A lift whose CONTENT_TAGS_NOISE_LIFTED event could not be written is not
+    recorded, and that event is the demotion gate's only record of it, so the
+    next effectiveness run can demote the item again on its existing
+    evidence. The write stands, but the command exits non-zero (5) in both
+    formats, the JSON reads ``status: "not_recorded"`` with ``lift_recorded:
+    false``, and the text names it.
     """
     registry = _get_registry()
     cmd = Command(
@@ -774,13 +782,19 @@ def lift_noise(
     ).execute(cmd)
 
     refused = result.status in (CommandStatus.FAILED, CommandStatus.REJECTED)
+    not_recorded = any(w.startswith(LIFT_NOT_RECORDED_MARKER) for w in result.warnings)
     if output_format == "json":
         record = _event_record(
             registry, EventType.CONTENT_TAGS_NOISE_LIFTED, result.command_id
         )
         emit_json(
             {
-                "status": result.status.value,
+                "status": (
+                    "not_recorded"
+                    if not_recorded and not refused
+                    else result.status.value
+                ),
+                "lift_recorded": not not_recorded,
                 "command_id": result.command_id,
                 "doc_id": doc_id,
                 "message": result.message,
@@ -791,11 +805,21 @@ def lift_noise(
     elif refused:
         console.print(f"[red]{escape(result.message)}[/red]", soft_wrap=True)
         _print_warnings(result.warnings)
+    elif not_recorded:
+        console.print(f"[yellow]![/yellow] {escape(result.message)}", soft_wrap=True)
+        _print_warnings(result.warnings)
+        console.print(
+            "[yellow]Lift not recorded:[/yellow] the demotion can return on its "
+            "existing evidence at the next effectiveness run.",
+            soft_wrap=True,
+        )
     else:
         console.print(f"[green]✓[/green] {escape(result.message)}", soft_wrap=True)
         _print_warnings(result.warnings)
     if refused:
         raise typer.Exit(code=refusal_exit_code(result))
+    if not_recorded:
+        raise typer.Exit(code=EXIT_STORE)
 
 
 #: The ``CONTENT_TAGS_NOISE_LIFTED`` payload keys ``curate lift-noise --format

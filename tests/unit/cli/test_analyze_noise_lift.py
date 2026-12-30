@@ -104,3 +104,16 @@ def test_a_truncated_lift_read_is_said_in_text(
         app, ["analyze", "context-effectiveness", "--format", "json"]
     )
     assert json.loads(as_json.stdout.strip())["noise_lift_scan_truncated"] is True
+
+
+def test_apply_noise_tags_text_prints_the_cut_off_and_a_truncated_read(
+    temp_stores: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(temp_stores, lifts=2)
+    monkeypatch.setattr(eff_mod, "NOISE_LIFT_SCAN_LIMIT", 1)
+    text = runner.invoke(app, ["analyze", "apply-noise-tags"])
+    assert text.exit_code == 0, text.output
+    out = plain(text.stdout)
+    assert "Noise lifts read: 1;" in out
+    assert "(not counted): 5" in out
+    assert "TRUNCATED" in out

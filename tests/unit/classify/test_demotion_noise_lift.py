@@ -114,3 +114,21 @@ def test_all_pre_lift_reads_as_the_lift_even_when_too_few_to_admit() -> None:
         _ev(unhelpful_count=1, unhelpful_predate_noise_lift=1)
     ).decisions
     assert decision.reason == REFUSED_PREDATE_NOISE_LIFT
+
+
+def test_the_uncut_comparison_drops_the_foreign_pre_lift_count_too() -> None:
+    """Two foreign pre-lift citations and one same-project one after the lift.
+
+    Uncut under ``own_project`` the two foreign ones are discounted as foreign,
+    leaving one: insufficient either way, so the lift did not cause the refusal.
+    """
+    evidence = _ev(
+        unhelpful_count=3,
+        unhelpful_foreign_project=2,
+        unhelpful_predate_noise_lift=2,
+        unhelpful_predate_foreign_project=2,
+    )
+    (decision,) = _screen(evidence, CITATION_SCOPE_OWN_PROJECT).decisions
+    assert decision.unhelpful_counted == 1
+    assert decision.reason == REFUSED_INSUFFICIENT
+    assert decision.unhelpful_predate_foreign_project == 2

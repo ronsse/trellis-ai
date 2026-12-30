@@ -3406,8 +3406,14 @@ Emits `CONTENT_TAGS_NOISE_LIFTED` (payload `doc_id`, `reason`, `command_id`,
 not written), `vector_mirror_failed_ids`); a vector row that could not be
 updated is named in `warnings`. A write that raises part-way leaves what it
 wrote, still emits the event with `unfinished_ids` (what was not lifted) and
-`error` (the exception's class name), and the command then fails. The JSON
-carries `status`, `command_id`, `doc_id`, `message`, `warnings`,
+`error` (the exception's class name), and the command then fails. That event
+is the demotion gate's only record of the lift: when it cannot be written the
+write stands, but the lift is not recorded and the next effectiveness run can
+demote the item again on its existing evidence, so `warnings` carries a
+`noise_lift_not_recorded: ...` line, the text output says so, the JSON reads
+`status: "not_recorded"` and `lift_recorded: false`, and the command exits `5`
+in either format. The JSON
+carries `status`, `lift_recorded`, `command_id`, `doc_id`, `message`, `warnings`,
 `signal_quality`, `doc_lifted`, `lifted_chunk_ids`, `vector_mirror` and
 `unfinished_ids`, each event key `null` when no event records it. Destructive: the generic surfaces (`execute_mutation`,
 `POST /commands/batch`) require the `admin` scope, so an agent cannot lift the
@@ -4874,12 +4880,22 @@ setting, never the value; `trellis admin settings set` refuses one.
 a `CONTENT_TAGS_NOISE_LIFTED` event ([`trellis curate lift-noise`](#trellis-curate-lift-noise)),
 every unhelpful citation whose feedback event is dated at or before the item's
 latest lift is not counted, under either scope; citations after the lift count
-as any other, so new evidence can demote it again. A parent's lift covers the
+as any other, so new evidence can demote it again. A citation is dated by the
+earlier of its event's `occurred_at` and the payload's own `timestamp_utc` (a
+missing or unparseable stamp falls back to `occurred_at`), because
+`admin reconcile-feedback` (and `worker curate --reconcile-first`) re-emits a
+JSONL row the event log lacked with `occurred_at` set to the replay time, and
+pre-lift feedback replayed after a lift must not read as new evidence. Only an
+event that carries unhelpful ids dates a pack's citations, so a later re-grade
+of the pack without them does not move the date. A parent's lift covers the
 parent (unless its `doc_lifted` is `false`) and each id in its
 `lifted_chunk_ids`; a chunk-id lift covers that chunk; a lift's `unfinished_ids`
 are not covered. Held-out packs are dropped as before. The cut-off only ever
 lowers the counted figure. Each decision carries `unhelpful_predate_noise_lift`
-and `scope_comparison` its total; an item refused only because of the cut-off
+and `unhelpful_predate_foreign_project` (those also foreign-project, so under
+`own_project` `unhelpful_counted` = `unhelpful_count` −
+`unhelpful_predate_noise_lift` − (`unhelpful_foreign_project` −
+`unhelpful_predate_foreign_project`)), and `scope_comparison` the pre-lift total; an item refused only because of the cut-off
 (counting its pre-lift citations would have admitted it under the same scope,
 or every unhelpful citation predates the lift) reads
 `citations_predate_noise_lift` in `refused_by_reason`. The report's

@@ -21,7 +21,7 @@ from trellis.mutate.immutable_core import (
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 from trellis_cli import curate as curate_cli
-from trellis_cli.exit_codes import EXIT_OK, EXIT_VALIDATION
+from trellis_cli.exit_codes import EXIT_OK, EXIT_STORE, EXIT_VALIDATION
 from trellis_cli.main import app
 
 runner = CliRunner()
@@ -187,6 +187,53 @@ class TestLift:
         assert _tags(registry, c1)["signal_quality"] == "standard"
         assert _tags(registry, c0)["signal_quality"] == "noise"
         assert _tags(registry, "doc-p")["signal_quality"] == "noise"
+
+    @pytest.fixture
+    def emit_fails(
+        self, registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The CONTENT_TAGS_NOISE_LIFTED emit raises; every other emit lands."""
+        log_type = type(registry.operational.event_log)
+        real_emit = log_type.emit
+
+        def emit(self: Any, event_type: Any, *args: Any, **kwargs: Any) -> Any:
+            if event_type == EventType.CONTENT_TAGS_NOISE_LIFTED:
+                msg = "event log full"
+                raise RuntimeError(msg)
+            return real_emit(self, event_type, *args, **kwargs)
+
+        monkeypatch.setattr(log_type, "emit", emit)
+
+    @pytest.mark.usefixtures("emit_fails")
+    def test_an_unrecorded_lift_exits_non_zero_in_json(
+        self, registry: StoreRegistry
+    ) -> None:
+        _demoted(registry, "doc-a")
+        code, body = _json("doc-a", "--reason", "r")
+        assert code == EXIT_STORE, body
+        assert body["status"] == "not_recorded"
+        assert body["lift_recorded"] is False
+        assert [w for w in body["warnings"] if w.startswith("noise_lift_not_recorded")]
+        assert body["doc_lifted"] is None  # no event records it
+        assert _tags(registry, "doc-a")["signal_quality"] == "standard"
+
+    @pytest.mark.usefixtures("emit_fails")
+    def test_an_unrecorded_lift_exits_non_zero_in_text(
+        self, registry: StoreRegistry
+    ) -> None:
+        _demoted(registry, "doc-a")
+        result = _text("doc-a", "--reason", "r")
+        assert result.exit_code == EXIT_STORE, result.output
+        out = plain(result.output)
+        assert "Lift not recorded:" in out
+        assert "noise_lift_not_recorded" in out
+
+    def test_a_recorded_lift_says_so_in_json(self, registry: StoreRegistry) -> None:
+        _demoted(registry, "doc-a")
+        code, body = _json("doc-a", "--reason", "r")
+        assert code == EXIT_OK, body
+        assert body["status"] == "success"
+        assert body["lift_recorded"] is True
 
     def test_text_output_names_the_lift(self, registry: StoreRegistry) -> None:
         _demoted(registry, "doc-[x]")

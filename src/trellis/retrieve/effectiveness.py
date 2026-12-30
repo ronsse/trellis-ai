@@ -315,7 +315,8 @@ def _split_unhelpful_by_project(
 
     A citation is also *pre-lift* when the item has a noise lift in
     ``lifted_at`` and the feedback event that carried the citation
-    (``pack_unhelpful_at``) is dated at or before it; the fourth count is the
+    (``pack_unhelpful_at``, dated by :func:`_citation_time`) is dated at or
+    before it; the fourth count is the
     pre-lift citations that are also foreign. Neither changes the first two.
 
     Also returns how many item reads failed (each read once per item, and
@@ -394,6 +395,28 @@ def _utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=UTC)
     return moment.astimezone(UTC)
+
+
+def _citation_time(event: Any) -> datetime:
+    """When a feedback event's citations were made, for the noise-lift cut-off.
+
+    The earlier of the event's ``occurred_at`` and the payload's own
+    ``timestamp_utc``. ``reconcile_feedback_log_to_event_log`` re-emits a
+    JSONL row the event log lacked with ``occurred_at`` = replay time, so the
+    row's own stamp is the record of when the grade was given; without it,
+    pre-lift feedback replayed after a lift would read as new evidence. A
+    missing or unparseable stamp falls back to ``occurred_at``, and a stamp
+    later than ``occurred_at`` never moves the date later (#1456).
+    """
+    occurred = _utc(event.occurred_at)
+    raw = (event.payload or {}).get("timestamp_utc")
+    if not isinstance(raw, str) or not raw:
+        return occurred
+    try:
+        stamped = _utc(datetime.fromisoformat(raw))
+    except ValueError:
+        return occurred
+    return min(occurred, stamped)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,8 +648,9 @@ def analyze_effectiveness(
     pack_feedback: dict[str, bool] = {}
     pack_helpful: dict[str, set[str]] = {}
     pack_unhelpful: dict[str, set[str]] = {}
-    # When the citations kept in ``pack_unhelpful`` were recorded, for the
-    # noise-lift cut-off (#1456).
+    # When the citations kept in ``pack_unhelpful`` were made, for the
+    # noise-lift cut-off (#1456): set only by an event that carries them, so a
+    # later re-grade without unhelpful ids does not re-date them.
     pack_unhelpful_at: dict[str, datetime] = {}
     for event in feedback_events:
         pack_id = event_pack_id(event)
@@ -642,7 +666,7 @@ def analyze_effectiveness(
         unhelpful_raw = event.payload.get("unhelpful_item_ids")
         if unhelpful_raw:
             pack_unhelpful[pack_id] = set(unhelpful_raw)
-            pack_unhelpful_at[pack_id] = _utc(event.occurred_at)
+            pack_unhelpful_at[pack_id] = _citation_time(event)
 
     item_scores, noise_candidates = _score_items(
         pack_items=pack_items,

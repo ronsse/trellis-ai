@@ -7,6 +7,7 @@ the lift count as any other.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,11 @@ from trellis.classify.demotion_gate import (
 )
 from trellis.classify.feedback import apply_noise_tags
 from trellis.core.pack_holdout import HOLDOUT_KEY
+from trellis.feedback.models import PackFeedback
+from trellis.feedback.recording import (
+    reconcile_feedback_log_to_event_log,
+    record_feedback,
+)
 from trellis.ingest_corpus.models import chunk_doc_id
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import Command, CommandStatus, Operation
@@ -27,7 +33,7 @@ from trellis.retrieve.effectiveness import (
     read_noise_lifts,
     run_effectiveness_feedback,
 )
-from trellis.stores.base.event_log import EventType
+from trellis.stores.base.event_log import Event, EventType
 from trellis.stores.registry import StoreRegistry
 
 
@@ -326,3 +332,182 @@ def test_own_project_does_not_discount_a_foreign_pre_lift_citation_twice(
     assert decision.unhelpful_predate_noise_lift == 6
     assert decision.unhelpful_counted == 2
     assert decision.admitted
+
+
+def test_pre_lift_feedback_replayed_after_the_lift_still_predates_it(
+    registry: StoreRegistry, tmp_path: Path
+) -> None:
+    """``reconcile-feedback`` re-emits with ``occurred_at`` = now; the row's own
+    ``timestamp_utc`` keeps a pre-lift grade pre-lift."""
+    log = registry.operational.event_log
+    fb_dir = tmp_path / "feedback"
+    _put(registry, "item-n")
+    for i in range(7):
+        pack_id = f"p{i}"
+        log.emit(
+            EventType.PACK_ASSEMBLED,
+            source="test",
+            entity_id=pack_id,
+            entity_type="pack",
+            payload={"injected_item_ids": ["item-n"]},
+        )
+        signal = PackFeedback.from_agent_signal(
+            run_id=f"run-{i}",
+            rating=0.2,
+            unhelpful_item_ids=["item-n"],
+            pack_id=pack_id,
+        )
+        # Packs 5 and 6: the emit "failed" at record time (JSONL only).
+        record_feedback(
+            signal,
+            log_dir=fb_dir,
+            event_log=log if i < 5 else None,
+            pack_id=pack_id,
+            entity_id=pack_id,
+            entity_type="pack",
+        )
+    first = _run(registry)
+    assert _quality(registry, "item-n") == "noise", first.demotion_screen
+    _lift(registry, "item-n")
+
+    replay = reconcile_feedback_log_to_event_log(fb_dir, log)
+    assert replay.emitted == 2
+
+    after = _run(registry)
+    decision = _decision(after, "item-n")
+    assert decision.unhelpful_count == 7
+    assert decision.unhelpful_predate_noise_lift == 7
+    assert decision.reason == REFUSED_PREDATE_NOISE_LIFT
+    assert _quality(registry, "item-n") == "standard"
+
+
+def _feedback_event(occurred_at: datetime, stamp: Any) -> Event:
+    payload: dict[str, Any] = {"pack_id": "p"}
+    if stamp is not None:
+        payload["timestamp_utc"] = stamp
+    return Event(
+        event_type=EventType.FEEDBACK_RECORDED,
+        source="test",
+        entity_id="p",
+        entity_type="pack",
+        payload=payload,
+        occurred_at=occurred_at,
+    )
+
+
+@pytest.mark.parametrize(
+    ("stamp", "expected_offset_hours"),
+    [
+        (None, 0),  # no stamp: occurred_at
+        ("not a time", 0),  # unparseable: occurred_at
+        (7, 0),  # not a string: occurred_at
+        ("", 0),
+        ("-2h", -2),  # earlier stamp wins
+        ("+2h", 0),  # a later stamp never moves the date later
+        ("naive-2h", -2),  # a naive stamp reads as UTC
+    ],
+)
+def test_a_citation_is_dated_by_the_earlier_of_event_and_payload_stamp(
+    stamp: Any, expected_offset_hours: int
+) -> None:
+    occurred = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    if isinstance(stamp, str) and stamp.endswith("2h") and stamp[0] in "+-":
+        hours = 2 if stamp[0] == "+" else -2
+        stamp = (occurred + timedelta(hours=hours)).isoformat()
+    elif stamp == "naive-2h":
+        stamp = (occurred - timedelta(hours=2)).replace(tzinfo=None).isoformat()
+    dated = eff_mod._citation_time(_feedback_event(occurred, stamp))
+    assert dated == occurred + timedelta(hours=expected_offset_hours)
+    assert dated.tzinfo is not None
+
+
+def test_a_pack_re_grade_after_the_lift_does_not_re_date_its_citation(
+    registry: StoreRegistry,
+) -> None:
+    """Only an event that carries unhelpful ids dates a pack's citations."""
+    log = registry.operational.event_log
+    _put(registry, "item-n")
+    for i in range(5):
+        _cite(registry, f"p{i}", ["item-n"], ["item-n"])
+    _run(registry)
+    _lift(registry, "item-n")
+    for i in range(5):
+        log.emit(
+            EventType.FEEDBACK_RECORDED,
+            source="test",
+            entity_id=f"p{i}",
+            entity_type="pack",
+            payload={"pack_id": f"p{i}", "success": False, "rating": 0.1},
+        )
+    decision = _decision(_run(registry), "item-n")
+    assert decision.unhelpful_count == 5
+    assert decision.unhelpful_predate_noise_lift == 5
+    assert not decision.admitted
+    assert _quality(registry, "item-n") == "standard"
+
+
+def test_a_retry_lift_covers_its_chunks_when_the_parent_was_not_lifted(
+    registry: StoreRegistry,
+) -> None:
+    """The finishing retry reads ``doc_lifted: false`` and lists the chunks."""
+    log = registry.operational.event_log
+    log.emit(
+        EventType.CONTENT_TAGS_NOISE_LIFTED,
+        source="test",
+        entity_id="cmd-retry",
+        entity_type="content_tags_lift",
+        payload={
+            "doc_id": "doc-p",
+            "doc_lifted": False,
+            "lifted_chunk_ids": ["doc-p#chunk-0", "doc-p#chunk-1"],
+        },
+    )
+    lifted = read_noise_lifts(log, since=_epoch()).lifted_at
+    assert sorted(lifted) == ["doc-p#chunk-0", "doc-p#chunk-1"]
+
+
+def test_unhelpful_counted_is_rebuilt_from_the_decision_under_own_project(
+    registry: StoreRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(CITATION_SCOPE_ENV, "own_project")
+
+    def record(project: str) -> dict[str, Any]:
+        return {"raw": project, "resolved": project, "how": "exact"}
+
+    _put(
+        registry,
+        "item-n",
+        {
+            "content_tags": {"signal_quality": "standard"},
+            "domain_resolution": record("alpha"),
+        },
+    )
+    for i in range(3):
+        for project in ("alpha", "beta"):
+            _cite(
+                registry,
+                f"{project}-{i}",
+                ["item-n"],
+                ["item-n"],
+                pack_extra={"domain_resolution": record(project)},
+            )
+    _run(registry)
+    _lift(registry, "item-n")
+    for i in range(2):
+        for project in ("alpha", "beta"):
+            _cite(
+                registry,
+                f"after-{project}-{i}",
+                ["item-n"],
+                ["item-n"],
+                pack_extra={"domain_resolution": record(project)},
+            )
+    d = _decision(_run(registry), "item-n")
+    assert d.unhelpful_predate_foreign_project == 3
+    assert d.unhelpful_foreign_project == 5
+    rebuilt = (
+        d.unhelpful_count
+        - d.unhelpful_predate_noise_lift
+        - (d.unhelpful_foreign_project - d.unhelpful_predate_foreign_project)
+    )
+    assert rebuilt == d.unhelpful_counted == 2

@@ -13,7 +13,11 @@ from trellis.errors import ValidationError
 from trellis.ingest_corpus.models import chunk_doc_id
 from trellis.mutate import build_curate_executor
 from trellis.mutate.commands import Command, CommandResult, CommandStatus, Operation
-from trellis.mutate.handlers.content_tags import ContentTagsLiftNoiseHandler
+from trellis.mutate.handlers.content_tags import (
+    LIFT_NOT_RECORDED_MARKER,
+    LIFT_NOT_RECORDED_WARNING,
+    ContentTagsLiftNoiseHandler,
+)
 from trellis.schemas.classification import DATA_CLASSIFICATION_KEY
 from trellis.stores.base.event_log import EventType
 from trellis.stores.null.event_log import NullEventLog
@@ -305,3 +309,17 @@ def test_an_audit_emit_failure_does_not_fail_the_lift(
     result = _lift(registry, "doc-a")
     assert result.status is CommandStatus.SUCCESS, result.message
     assert _quality(registry, "doc-a") == "standard"
+    # The gate's only record of the lift is gone, and the result says so.
+    assert [w for w in result.warnings if w.startswith(LIFT_NOT_RECORDED_MARKER)] == [
+        LIFT_NOT_RECORDED_WARNING
+    ]
+    assert LIFT_NOT_RECORDED_MARKER in result.message
+
+
+def test_a_recorded_lift_carries_no_not_recorded_warning(
+    registry: StoreRegistry,
+) -> None:
+    _demote(registry, "doc-a", {})
+    result = _lift(registry, "doc-a")
+    assert result.status is CommandStatus.SUCCESS, result.message
+    assert not [w for w in result.warnings if LIFT_NOT_RECORDED_MARKER in w]

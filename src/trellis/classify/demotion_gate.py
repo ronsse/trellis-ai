@@ -318,6 +318,11 @@ class DemotionDecision(TrellisModel):
     #: Unhelpful citations dated at or before the item's latest noise lift;
     #: never counted.
     unhelpful_predate_noise_lift: int = 0
+    #: Of ``unhelpful_predate_noise_lift``: those also foreign-project. With it,
+    #: ``unhelpful_counted`` is rebuilt from this record alone under
+    #: ``own_project``: ``unhelpful_count - unhelpful_predate_noise_lift -
+    #: (unhelpful_foreign_project - unhelpful_predate_foreign_project)``.
+    unhelpful_predate_foreign_project: int = 0
 
 
 class CitationScopeComparison(TrellisModel):
@@ -420,6 +425,9 @@ def _counts(
         "unhelpful_foreign_project": evidence.unhelpful_foreign_project,
         "unhelpful_unknown_side": evidence.unhelpful_unknown_side,
         "unhelpful_predate_noise_lift": evidence.unhelpful_predate_noise_lift,
+        "unhelpful_predate_foreign_project": (
+            evidence.unhelpful_predate_foreign_project
+        ),
     }
 
 
