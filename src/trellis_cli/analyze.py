@@ -394,6 +394,25 @@ def _print_demotion_outcome(report: Any) -> None:
         console.print("  Withheld by reason:")
         for reason, count in sorted(screen.refused_by_reason.items()):
             console.print(f"    {reason}: {count}")
+    _print_noise_lift_cutoff(report)
+
+
+def _print_noise_lift_cutoff(report: Any) -> None:
+    """The noise-lift cut-off's counts (#1456), and a truncated lift read."""
+    screen = getattr(report, "demotion_screen", None)
+    predate = screen.scope_comparison.unhelpful_predate_noise_lift if screen else 0
+    lifts = getattr(report, "noise_lifts_read", 0)
+    if lifts or predate:
+        console.print(
+            f"  Noise lifts read: {lifts};"
+            f" unhelpful citations predating a lift (not counted): {predate}"
+        )
+    if getattr(report, "noise_lift_scan_truncated", False):
+        covered = escape(str(report.noise_lift_scan_covered_since))
+        console.print(
+            "  [yellow]Noise-lift read TRUNCATED[/yellow]: a lift before"
+            f" {covered} may be missing, and its item's earlier citations counted"
+        )
 
 
 def _print_citation_scope_comparison(screen: Any) -> None:
@@ -473,6 +492,7 @@ def context_effectiveness(
                 f" (attributed packs: {screen.attributed_packs})"
             )
             _print_citation_scope_comparison(screen)
+            _print_noise_lift_cutoff(report)
             if report.citation_scope_reads_degraded:
                 console.print(
                     "  [yellow]Item project reads failed:"

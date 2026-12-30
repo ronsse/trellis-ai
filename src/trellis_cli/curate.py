@@ -66,6 +66,7 @@ from trellis.mutate import (
     Operation,
     build_curate_executor,
 )
+from trellis.mutate.handlers.content_tags import LIFT_NOT_RECORDED_MARKER
 from trellis.stores.base.event_log import EventType
 from trellis.stores.registry import StoreRegistry
 from trellis.stores.settings_store import load_settings_values
@@ -733,6 +734,103 @@ def archive(
         _print_warnings(result.warnings)
     if refused:
         raise typer.Exit(code=refusal_exit_code(result))
+
+
+@curate_app.command("lift-noise")
+def lift_noise(
+    doc_id: str = typer.Argument(..., help="Id of the demoted document."),
+    reason: str = typer.Option(
+        ..., "--reason", help="Audit-trail justification (required, non-empty)"
+    ),
+    requested_by: str = typer.Option(
+        "cli:lift-noise", "--by", help="Audit-trail identifier for the caller."
+    ),
+    output_format: str = typer.Option("text", "--format", help="Output format"),
+) -> None:
+    """Lift one document's noise demotion via the governed mutation pipeline.
+
+    Sets ``content_tags.signal_quality`` from ``noise`` to ``standard`` and
+    stamps ``classified_at`` / ``importance_scored_at``, metadata-only (the
+    row's ``updated_at`` is kept), on the document and on its vector row; a
+    parent's chunk rows that read ``noise`` are lifted with it. A corpus
+    re-sync never lifts a demotion itself (#1456), and frontmatter
+    ``signal_quality: standard`` does not override a stored ``noise``; this is
+    the way out. A document that is not ``noise`` is refused and nothing is
+    written. The JSON carries ``doc_lifted``, ``lifted_chunk_ids``,
+    ``vector_mirror`` and ``unfinished_ids`` from the CONTENT_TAGS_NOISE_LIFTED
+    event, each ``null`` when no event records it (``unfinished_ids`` is set
+    only by a lift that failed part-way; naming the parent again finishes it).
+
+    A lift whose CONTENT_TAGS_NOISE_LIFTED event could not be written is not
+    recorded, and that event is the demotion gate's only record of it, so the
+    next effectiveness run can demote the item again on its existing
+    evidence. The write stands, but the command exits non-zero (5) in both
+    formats, the JSON reads ``status: "not_recorded"`` with ``lift_recorded:
+    false``, and the text names it.
+    """
+    registry = _get_registry()
+    cmd = Command(
+        operation=Operation.CONTENT_TAGS_LIFT_NOISE,
+        args={"doc_id": doc_id, "reason": reason},
+        target_id=doc_id,
+        target_type="document",
+        requested_by=requested_by,
+    )
+    result = build_curate_executor(
+        registry,
+        clearance="restricted",  # trusted: operator CLI
+    ).execute(cmd)
+
+    refused = result.status in (CommandStatus.FAILED, CommandStatus.REJECTED)
+    not_recorded = any(w.startswith(LIFT_NOT_RECORDED_MARKER) for w in result.warnings)
+    if output_format == "json":
+        record = _event_record(
+            registry, EventType.CONTENT_TAGS_NOISE_LIFTED, result.command_id
+        )
+        emit_json(
+            {
+                "status": (
+                    "not_recorded"
+                    if not_recorded and not refused
+                    else result.status.value
+                ),
+                "lift_recorded": not not_recorded,
+                "command_id": result.command_id,
+                "doc_id": doc_id,
+                "message": result.message,
+                "warnings": list(result.warnings),
+                **_record_keys(record, _LIFT_NOISE_KEYS),
+            }
+        )
+    elif refused:
+        console.print(f"[red]{escape(result.message)}[/red]", soft_wrap=True)
+        _print_warnings(result.warnings)
+    elif not_recorded:
+        console.print(f"[yellow]![/yellow] {escape(result.message)}", soft_wrap=True)
+        _print_warnings(result.warnings)
+        console.print(
+            "[yellow]Lift not recorded:[/yellow] the demotion can return on its "
+            "existing evidence at the next effectiveness run.",
+            soft_wrap=True,
+        )
+    else:
+        console.print(f"[green]✓[/green] {escape(result.message)}", soft_wrap=True)
+        _print_warnings(result.warnings)
+    if refused:
+        raise typer.Exit(code=refusal_exit_code(result))
+    if not_recorded:
+        raise typer.Exit(code=EXIT_STORE)
+
+
+#: The ``CONTENT_TAGS_NOISE_LIFTED`` payload keys ``curate lift-noise --format
+#: json`` reports.
+_LIFT_NOISE_KEYS = (
+    "signal_quality",
+    "doc_lifted",
+    "lifted_chunk_ids",
+    "vector_mirror",
+    "unfinished_ids",
+)
 
 
 #: The ``RETENTION_RESTORED`` payload keys ``curate restore --format json``

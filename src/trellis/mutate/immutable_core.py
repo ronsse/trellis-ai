@@ -201,6 +201,11 @@ DESTRUCTIVE_OPERATIONS: frozenset[Operation] = frozenset(
         # place, and clears the superseded stamp of every document that named
         # it as successor; neither row keeps the stamp it replaced.
         Operation.RETENTION_ARCHIVE,
+        # content_tags.lift_noise overrides the feedback loop's demotion of
+        # one document in place, a serving change the loop cannot see coming:
+        # an agent must not lift the verdict on its own content, so it takes
+        # the admin scope on the generic surfaces (#1456).
+        Operation.CONTENT_TAGS_LIFT_NOISE,
         # schedule.update overwrites a flat ``DegradableJsonStore`` row in
         # place (no SCD-2 history, unlike ``entity.update``) — the same
         # "a later read cannot recover it" rationale as ``alias.upsert``.

@@ -55,6 +55,7 @@ _SITES = {
     "restore": ["curate", "restore", "--item-id", "x1", "--reason", "r"],
     "redact": ["curate", "redact", "t", "--reason", "r", "--yes"],
     "archive": ["curate", "archive", "d1", "--reason", "r"],
+    "lift-noise": ["curate", "lift-noise", "d1", "--reason", "r"],
 }
 
 # Only a policy refusal exits 3. The roster row is the refusal most easily

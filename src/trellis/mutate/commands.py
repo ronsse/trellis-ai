@@ -51,6 +51,7 @@ class Operation(StrEnum):
     RETENTION_PRUNE = "retention.prune"
     RETENTION_RESTORE = "retention.restore"
     RETENTION_ARCHIVE = "retention.archive"
+    CONTENT_TAGS_LIFT_NOISE = "content_tags.lift_noise"
 
     # Admin — each routed only through its own admin-scope executor, never
     # through ``create_curate_handlers``. SCHEDULE_UPDATE and
@@ -230,7 +231,8 @@ class CommandBatch(VersionedModel):
 #: lookup refuses cleanly either way (``redaction.apply``'s ``target_id``
 #: -- leaving it out also keeps governed redaction able to purge a row an
 #: id-minting bug stored before this check existed, and ``retention.archive``'s
-#: ``doc_id`` is left out for the same two reasons); or the value is free
+#: ``doc_id`` and ``content_tags.lift_noise``'s ``doc_id`` are left out for
+#: the same two reasons); or the value is free
 #: text/classification, not an identifier (``alias.upsert``'s
 #: ``source_system``, every ``reason``/``name``/``description``). A few
 #: lookup keys are left out because they are name-derived, not an
@@ -424,6 +426,9 @@ class OperationRegistry:
         # target: the operator knows which row to withdraw, so there is no
         # predicate to resolve.
         self._schemas[Operation.RETENTION_ARCHIVE] = {"doc_id", "reason"}
+        # Lifting a noise demotion names one document and says why: an
+        # operator's decision against the feedback loop's verdict (#1456).
+        self._schemas[Operation.CONTENT_TAGS_LIFT_NOISE] = {"doc_id", "reason"}
         # Both schedule admin operations push their own field allowlist in
         # the handler (``ScheduleUpdateHandler`` / ``JobRunRequestHandler``):
         # every field but ``target_id`` is optional on an update, and a
