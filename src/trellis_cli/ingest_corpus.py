@@ -58,6 +58,27 @@ def _parse_tags(
                 )
             raise typer.Exit(code=EXIT_VALIDATION)
         metadata[key.strip()] = value.strip()
+    if metadata:
+        from trellis.ingest_corpus.sync import (  # noqa: PLC0415
+            RESERVED_OPERATOR_TAG_KEYS,
+        )
+
+        refused = sorted(k for k in metadata if k in RESERVED_OPERATOR_TAG_KEYS)
+        if refused:
+            message = (
+                f"--tag may not set reserved metadata key(s) {', '.join(refused)}: "
+                "the sync, the feedback loop or a governed command owns them. "
+                "Nothing was written"
+            )
+            if output_format == "json":
+                typer.echo(
+                    json.dumps(
+                        {"status": "error", "message": message, "refused": refused}
+                    )
+                )
+            else:
+                console.print(f"[red]{escape(message)}[/red]", soft_wrap=True)
+            raise typer.Exit(code=EXIT_VALIDATION)
     if domain:
         metadata["domain"] = domain
     return metadata
@@ -103,6 +124,12 @@ def _render_report(report: CorpusSyncReport) -> None:
             f"  [yellow]withheld[/yellow] {escape(withheld_name)}: "
             f"{escape(str(entry['detail']))}",
             soft_wrap=True,
+        )
+    if counts["demotions_kept"]:
+        verb_kept = "would keep" if report.dry_run else "kept"
+        console.print(
+            f"  [yellow]demotions {verb_kept}[/yellow] {counts['demotions_kept']} "
+            "(stored signal_quality=noise this run's tags would have lifted)"
         )
     console.print(
         f"  new={counts['ingested']} updated={counts['updated']} "

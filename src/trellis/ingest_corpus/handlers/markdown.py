@@ -33,8 +33,10 @@ _WIKILINK = re.compile(r"\[\[([^\]\[|#\n]+)(?:[#|][^\]\[\n]*)?\]\]")
 #: already refuses (``DOCUMENT_POINTER_REFUSALS``): without this a note could
 #: archive or supersede itself, or name an evidence document, by frontmatter.
 #: Literals, not the constants, so this pure parser imports nothing; the
-#: handler tests pin that they agree.
-_RESERVED_KEYS = frozenset(
+#: handler tests pin that they agree. ``--tag`` on ``trellis ingest corpus`` /
+#: ``ingest conversations`` refuses these keys too
+#: (:data:`~trellis.ingest_corpus.sync.RESERVED_OPERATOR_TAG_KEYS`).
+RESERVED_FRONTMATTER_KEYS = frozenset(
     {
         "source_path",
         "source_system",
@@ -47,6 +49,48 @@ _RESERVED_KEYS = frozenset(
         "evidence_ref",
     }
 )
+
+
+_NAMESPACE_PREFIX = "frontmatter_"
+
+
+def _reserved_depth(name: str) -> tuple[str, int] | None:
+    """``(reserved_key, depth)``: ``name`` is ``depth`` prefixes plus the key.
+
+    ``lifecycle`` is ``("lifecycle", 0)``, ``frontmatter_frontmatter_lifecycle``
+    is ``("lifecycle", 2)``; a name whose prefixes do not strip down to a
+    reserved key is ``None``.
+    """
+    depth = 0
+    inner = name
+    while inner not in RESERVED_FRONTMATTER_KEYS:
+        if not inner.startswith(_NAMESPACE_PREFIX):
+            return None
+        inner = inner[len(_NAMESPACE_PREFIX) :]
+        depth += 1
+    return inner, depth
+
+
+def _stored_name(name: str, declared: set[str]) -> str:
+    """The metadata key a frontmatter key is stored under.
+
+    A reserved key goes under ``frontmatter_<key>``, which may be a name the
+    note also declares literally, and so on outwards. For one reserved key the
+    declared depths ``0, 1, ..., m-1`` (``lifecycle``,
+    ``frontmatter_lifecycle``, ...) up to the first depth ``m`` the note does
+    not declare each move one level out, into the slot the next one vacated,
+    and slot ``m`` is free; a deeper declared name keeps its own slot. Every
+    value survives under a distinct key at any depth, and the outcome is
+    decided from the declared names, never from the order of the lines
+    (#1456): the reserved key's value is always at ``frontmatter_<key>``.
+    """
+    family = _reserved_depth(name)
+    if family is None:
+        return name
+    key, depth = family
+    if all(_NAMESPACE_PREFIX * d + key in declared for d in range(depth)):
+        return _NAMESPACE_PREFIX + name
+    return name
 
 
 def _jsonify(value: Any) -> Any:
@@ -85,11 +129,22 @@ class MarkdownHandler:
                     }
                 )
             if isinstance(parsed, dict):
+                declared = {str(key) for key in parsed}
+                moved: list[tuple[str, str]] = []
                 for key, value in parsed.items():
-                    name = str(key)
-                    if name in _RESERVED_KEYS:
-                        name = f"frontmatter_{name}"
+                    name = _stored_name(str(key), declared)
+                    if name != str(key) and str(key) not in RESERVED_FRONTMATTER_KEYS:
+                        moved.append((str(key), name))
                     metadata[name] = _jsonify(value)
+                # Sorted, so the warnings do not depend on line order either.
+                warnings.extend(
+                    {
+                        "kind": "frontmatter_key_collision",
+                        "path": relpath,
+                        "detail": f"{key} stored as {name}",
+                    }
+                    for key, name in sorted(moved)
+                )
             elif parsed is not None:
                 warnings.append(
                     {

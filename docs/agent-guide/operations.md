@@ -1749,7 +1749,7 @@ trellis ingest corpus <path> [--source-system corpus] [--domain X] \
 | `path` | — | Directory (or single file) to ingest |
 | `--source-system` | `corpus` | Corpus namespace — part of every `doc_id` (`corpus:<source_system>:<sha1(relpath)>`); the classification layer keys on it (e.g. `obsidian`) |
 | `--domain` | — | Domain tag applied to every written document |
-| `--tag k=v` | — | Extra metadata (repeatable) |
+| `--tag k=v` | — | Extra metadata (repeatable). A reserved key is refused with exit `2` in either `--format`, and nothing is written: the frontmatter-reserved keys below, the governed pointer keys (`lifecycle`, `evidence_ref`, `correction_proposal_id`, `correction_of`, `correction_evidence_uri`, `domain_resolution`) and `content_tags` ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)); the JSON names them in `refused` |
 | `--include` | all files | Glob filter over relative paths (repeatable) |
 | `--dry-run` | off | Report the full plan (files, chunk counts, skips) without writing |
 | `--prune` | off | Delete documents whose source file is gone; one it cannot check is kept and the run exits `5` (see *Pruning fails closed*) |
@@ -1773,8 +1773,38 @@ instead: `source_path`, `source_system`, `chunk_count`, `parent_doc_id`,
 `chunk_index`, `char_span`, `domain_resolution`, `lifecycle` and `evidence_ref`.
 So a note cannot archive or supersede itself or name an evidence document by
 frontmatter, and a re-sync keeps a `lifecycle` a governed path stored on the row.
+A note that declares both a reserved key and its namespaced name (`lifecycle`
+and `frontmatter_lifecycle`) keeps both, in either order: the reserved key's
+value is at `frontmatter_lifecycle`, the literal one at
+`frontmatter_frontmatter_lifecycle`, and the report carries a
+`frontmatter_key_collision` warning
+([#1456](https://github.com/ronsse/trellis-ai/issues/1456)). The same holds at
+any depth: the declared names `lifecycle`, `frontmatter_lifecycle`, ... up to the
+first depth the note does not declare each move one level out, a deeper one keeps
+its own name, so no value is lost and the stored keys and warnings do not depend
+on the order of the lines.
 A re-sync merges the stored metadata under the new, so a top-level key a row
 stored before a key was reserved stays until the row is rewritten without it.
+**A sync never lifts a noise demotion** ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)):
+when the parent row a file replaces (its own on an edit, the old path's on a
+move) stores `content_tags.signal_quality = "noise"`, the new row keeps it
+whatever the frontmatter `content_tags`, the classifier or a move would have
+written; the other facets are this run's. The stored `classified_at` and
+`importance_scored_at` are kept exactly as stored (absent when absent), so
+`trellis classify backfill` ages a kept row as it would an untouched one rather
+than reading it as never classified. No stored record tells a demotion
+`analyze apply-noise-tags` wrote from one a note's frontmatter once declared, so
+both are kept. **Frontmatter `signal_quality: standard` does not override a
+stored `noise`**: neither does removing the line, editing the note or moving it.
+**Reusing a path inherits its demotion**: a different note written at a path
+whose old note was deleted is an update of the same id unless a `--prune` run
+removed the old row in between, so it keeps the old row's `noise`. The way out
+is [`trellis curate lift-noise`](#trellis-curate-lift-noise), a governed write;
+a write that changes the stored value away from `noise` is not undone by a
+later sync, unless the note's own frontmatter then declares `noise`.
+`counts.demotions_kept` reports how many parent rows a run kept (on
+`--dry-run`, would keep). A chunk whose bytes change still takes its parent's
+tags, and a moved file's chunks are rebuilt from the parent.
 Cross-file near-duplicates are warned about in the report, never
 skipped. Every new/changed file emits `MEMORY_STORED`; each run emits a
 `CORPUS_SYNCED` summary event.
@@ -1854,7 +1884,7 @@ trellis ingest conversations <path> [--source-system claude-ai] \
 |--------|---------|-------------|
 | `path` | — | A `conversations.json`, the `.zip` export containing it, or a directory holding it |
 | `--source-system` | `claude-ai` | Corpus namespace — part of every `doc_id` |
-| `--domain` / `--tag k=v` | — | Metadata applied to every written document |
+| `--domain` / `--tag k=v` | — | Metadata applied to every written document; `--tag` refuses the reserved keys `ingest corpus` refuses, exit `2` |
 | `--dry-run` | off | Report the plan without writing |
 | `--prune` | off | Delete conversations no longer present in the export. If the export was not read whole, ones it cannot check are kept and listed as withheld, and the run exits `5` (see `ingest corpus`) |
 | `--extract` | off | Mine entities/edges from conversation prose into the graph (double-gated with `TRELLIS_ENABLE_MEMORY_EXTRACTION`; see `ingest corpus`) |
@@ -3327,6 +3357,68 @@ command, or an event that could not be read back). Exits are unchanged:
 {"status": "success", "command_id": "...", "message": "retention.restore: restored 1 item(s); re-stamped doc-old superseded again, so withheld again", "warnings": [], "restamped": [{"target_id": "doc-old", "successor_id": "doc-a"}], "restamp_skipped": [], "restamp_notes": []}
 ```
 
+### `trellis curate lift-noise`
+
+Lift one document's noise demotion: the governed `content_tags.lift_noise`
+command ([#1456](https://github.com/ronsse/trellis-ai/issues/1456)). A corpus
+re-sync never lifts a stored `content_tags.signal_quality = "noise"`, and
+frontmatter `signal_quality: standard` does not override one (see
+[`trellis ingest corpus`](#trellis-ingest-corpus)); this is the way out, for a
+demotion `analyze apply-noise-tags` wrote, a note's own frontmatter once
+declared, or a reused path inherited.
+
+```bash
+trellis curate lift-noise <doc_id> --reason <text> [--by <caller>] [--format json]
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--reason` | required | Audit-trail justification, non-empty, at most 2,000 characters |
+| `--by` | `cli:lift-noise` | `requested_by` on the command and the audit event |
+
+It sets `signal_quality` to `standard` and stamps `classified_at` and
+`importance_scored_at` with the lift's time, the three keys `apply_noise_tags`
+writes, in the other direction; every other facet and metadata key is the
+row's own. The write is metadata-only (`put_document` with
+`preserve_updated_at=True`, so `updated_at` and the content are kept) and
+mirrors `content_tags` onto the document's vector row. Naming a parent also
+lifts each of its chunk rows (`<doc_id>#chunk-<i>` up to its `chunk_count`)
+that reads `noise`, because a re-sync rewrites only a chunk whose bytes
+changed; naming a chunk id lifts that chunk alone. After a lift the next
+re-sync leaves the document lifted (the stored value is no longer `noise`),
+unless the note's own frontmatter declares `signal_quality: noise`. The
+feedback loop does not demote it again on the citations it had when lifted:
+the demotion gate ignores every unhelpful citation of a lifted item dated at or
+before its latest lift (see [`trellis analyze context-effectiveness`](#trellis-analyze-context-effectiveness)),
+and may demote it again on new evidence after the lift. A parent that no longer
+reads `noise` but still has `noise` chunks has those lifted, so naming the
+parent again finishes a lift that failed part-way.
+
+Refused with exit `2` in either format and nothing written: a document where
+neither it nor any of its chunks reads `noise` (`lift_noise_not_noise`, so a
+second lift is refused), a redaction tombstone (`lift_noise_redacted`: there is
+nothing to serve; a tombstoned chunk is skipped), a missing document or one
+above the caller's clearance (`lift_noise_not_found`, indistinguishable), an
+empty or over-long reason, and a `null` event log.
+Emits `CONTENT_TAGS_NOISE_LIFTED` (payload `doc_id`, `reason`, `command_id`,
+`requested_by`, `previous_signal_quality`, `signal_quality`, `doc_lifted`,
+`lifted_chunk_ids`, `vector_mirror` (the named document's, `null` when it was
+not written), `vector_mirror_failed_ids`); a vector row that could not be
+updated is named in `warnings`. A write that raises part-way leaves what it
+wrote, still emits the event with `unfinished_ids` (what was not lifted) and
+`error` (the exception's class name), and the command then fails. That event
+is the demotion gate's only record of the lift: when it cannot be written the
+write stands, but the lift is not recorded and the next effectiveness run can
+demote the item again on its existing evidence, so `warnings` carries a
+`noise_lift_not_recorded: ...` line, the text output says so, the JSON reads
+`status: "not_recorded"` and `lift_recorded: false`, and the command exits `5`
+in either format. The JSON
+carries `status`, `lift_recorded`, `command_id`, `doc_id`, `message`, `warnings`,
+`signal_quality`, `doc_lifted`, `lifted_chunk_ids`, `vector_mirror` and
+`unfinished_ids`, each event key `null` when no event records it. Destructive: the generic surfaces (`execute_mutation`,
+`POST /commands/batch`) require the `admin` scope, so an agent cannot lift the
+verdict on its own content.
+
 ### `trellis curate corrections`
 
 Review the corrections agents filed with MCP `propose_correction`. A proposal is
@@ -4570,6 +4662,7 @@ result = executor.execute(cmd)
 | `retention.prune` | `criteria`, `reason` | Archive low-value derived items. **Phase one is archival, not deletion**: candidates are stamped `Lifecycle.state="archived"` and retrieval stops serving them; content stays in the store, so a wrong prune is walked back by re-stamping. **`dry_run` defaults to `true`** — a run writes nothing unless it is passed `false` (CLI: `--apply`). `criteria` selects `noise_documents` / `unconfirmed_mints` / `lifecycle_states`, with `older_than_days` gating the age-based two only. `lifecycle_states` accepts the whole vocabulary but phase one **cannot select `archived` or `current`** — the first is already archived, the second is an explicit assertion that the item belongs in service — so naming either returns zero by construction. Those states are reported back on `unselectable_lifecycle_states` (in the `RETENTION_PRUNED` payload and the operator message) and skip the scan entirely, so an inert criterion never reads as an empty corpus ([#419](https://github.com/ronsse/trellis-ai/issues/419)). Traces and event-log rows are never candidates (the resolver cannot reach them); confirmed entities are never candidates at any age, and neither is a promoted precedent: a document row or graph node whose id is in the `precedent://learning/` namespace is skipped before any criterion is read and counted in `skipped_precedent` (a node already archived counts in `skipped_already_archived` instead). A candidate that vanishes before it is written, including a node redacted while the run is in progress, is counted in `skipped`, not re-created. The entity scan depends on the criteria. A pass that names `unconfirmed_mints` first makes one store-side read of the unconfirmed mints, at most `MAX_ENTITIES_SCANNED` (20,000); on SQLite and Postgres plain nodes cost that read nothing. A pass that also names a selectable lifecycle state (`draft`, `deprecated`, `superseded`) and still has room under `max_items` then pages the graph (`search_nodes`, newest first, 500 per read) until it has `max_items` candidates or has read 20,000 distinct nodes, because the store cannot filter on lifecycle: archived, too-young and wrong-state rows count against that read budget but no longer shrink the window. A pass naming both criteria therefore keeps the mints' priority and reach, a row both reads reach is selected and counted once, and a pass naming a lifecycle state alone only pages. `current` or `archived` beside `unconfirmed_mints` selects no state, so that pass takes the mint read alone. The newest rows use the paging budget first, so a graph above the cap can stay truncated however often the pass is run. The walk steps back and re-reads after a deletion behind its cursor, so it can take more than the 40 reads a clean walk needs; it stops at a budget of `4 * MAX_ENTITIES_SCANNED // 500` (160) reads. Two narrow windows remain, each needing a concurrent write and each failing safe to the next pass: a deletion behind the cursor paired with an insert ahead of it between two reads, and a deletion between the count and the page select of one `search_nodes` call, which can miss a live row with `scan_truncated` false (reproduced on a fake store only). On the entity plane `scan_truncated: true` means rows may have been left unread (the cap, the read budget, or a store whose total contradicts its pages). A pass that names only `unconfirmed_mints` has read every mint when it is `false`, never the whole graph; a pass that pages and finds fewer candidates than `max_items` has read the whole graph only when it is `false`. The report names the capped plane in `scan_truncated_planes` (`document`, `entity`); the operator message says `scan capped at … documents` for the document plane and `entity scan stopped early` for the entity plane, naming its three causes (the cap, the read budget, store totals that disagreed); the candidate set is then a prefix of the population, newest first. The document plane can also read `true` when the corpus holds exactly `MAX_DOCUMENTS_SCANNED` (20,000) documents. `entities_scanned` is the number of distinct nodes read, once each even when the mint read and the walk both reach a row. On the Bolt backends `query` applies the property filter in Python, re-reading a growing newest-first window until `limit` rows match or it has read every node, so there too a pass naming `unconfirmed_mints` with `scan_truncated` false has read every mint; when fewer than `MAX_ENTITIES_SCANNED + 1` mints exist, the read covers the whole graph to establish that. Emits `RETENTION_PRUNED` in both modes, and also when an applied run fails part-way, counting what it archived before the failure. See [`adr-retention-prune.md`](../design/adr-retention-prune.md) §6. |
 | `retention.restore` | `item_ids`, `reason` | Return archived items to `Lifecycle.state="current"`. The governed inverse of `retention.prune`, and what makes phase-one archival's reversibility real — direct store writes are forbidden and there is no governed document-update verb. Takes **explicit ids** (they ride the `RETENTION_PRUNED` payload), not criteria: re-deriving the set would re-run the selection that was wrong. Ids that are not archived or name no item, including a node redacted while the command runs, are skipped (`skipped_ids`), not errors; so is a document or graph node above the caller's clearance (a node by its `data_classification` property, as `get_graph` judges it), with the same result and events as a missing id. A graph-node restore also re-stamps the node's vector row with its restored lifecycle (a document restore gets this for free from `put_document`'s mirror); a sync failure does not undo the restore — it is logged and appended to the result's warnings, the same way a `precedent.demote`/`precedent.reinstate` sync failure is. Emits `RETENTION_RESTORED` unconditionally — also when the command fails part-way (listing what it restored before the failure) and when every id in the batch was refused or skipped — the same audit-completeness posture as `RETENTION_PRUNED`. A precedent is **not** unconditionally restored to `"current"`: it comes back to whatever lifecycle state it held immediately before that archival, read from SCD-2 history, so a precedent that was demoted and then pruned comes back demoted — prune-then-restore is not a second, unaudited way to undo a demotion. Only a precedent outside the `precedent://learning/` namespace, or one archived before promoted precedents were exempted from `retention.prune`, can have been pruned; a promoted precedent in the namespace is never a prune candidate. When that pre-archival state cannot be read from history, that one item is refused individually -- named in `refused_ids` / `refused_items` and a warning -- while the rest of the batch still restores or is skipped; the batch result is SUCCESS, with a partial count in the message, whenever at least one id was restored or the batch has no refusals at all (an all-skipped batch still succeeds). It is REJECTED only when at least one id was refused *and* none was restored, naming every refused id *and* every skipped id in the message; the rejection code is the refusal code when every refused id carries the same one (for example `retention_restore_history_unavailable`), and `retention_restore_nothing_restored` when the codes are mixed. Two more refusals cover a document row that holds nothing servable, each through the same path (named in `refused_items` and the warnings, the rest of the batch still restores). `retention_restore_precedent_node_missing`: a promoted precedent's document row is archived while its graph node no longer exists, so a `current` row would have no node behind it. `retention_restore_redaction_tombstone`: the row is the blank archived row `redaction.apply` leaves (`deprecation_reason` `redacted` *and* empty content, so an ordinary note archived with that free-text reason still restores), in or out of the `precedent://learning/` namespace. This includes a redaction whose purge failed after the row was blanked, where the node is still live; re-run `redaction.apply` on it. The node check runs first, so a redacted precedent reports the missing node. A restored document gets back the superseded stamps a `retention.archive` of it cleared (read from the `cleared_stamps` of its `RETENTION_ARCHIVED` events since that archival), written through `evidence.ingest` at the caller's clearance, only where the target still exists, is not archived, carries no lifecycle record and has not been rewritten since the clear; each target is in the payload's `restamped` or, with a reason, `restamp_skipped` and (except `already_stamped`) the warnings, and a document with no such event or no archival time is in `restamp_notes`. A skipped re-stamp never fails the restore. Three more refusals cover a correction successor, judged after the archived-state check: `retention_restore_superseded_successor` for a successor of an applied correction other than the one `apply` finished with, always, and `retention_restore_sibling_successor_live` for any successor while another of the same proposal is live; each is judged against the store as the batch's earlier items left it. Below `restricted` the first names neither the proposal nor the finishing successor and gives no count, and the second counts the other successors instead of naming them. A third, `retention_restore_successor_text_live`, refuses any correction successor while another live document the caller may read holds its text (one above the caller's clearance is ignored); below `restricted` it counts them. A document that is no correction successor restores beside a live copy of its text, with a warning naming the readable live holders at `restricted` (at most 5 ids) and counting them below. The warning walks at most 50 readable holders per item, so its count past that is a lower bound, and a store error inside it never fails the restore (the warnings say the check could not run); the successor rule walks every holder, and either names at most 5 ids. See [Restore re-stamps](#restore-re-stamps). |
 | `retention.archive` | `doc_id`, `reason` | Archive one named document with the stamp `retention.prune` writes (CLI: `trellis curate archive`), and remove the lifecycle record of every visible document stamped superseded by exactly that id, so it is served again; a stamp naming another successor is untouched. An already-archived document is not rewritten (`outcome: already_archived`, result `outcome` `left_alone` when no stamp was cleared either). Refused: a missing or above-clearance document (`retention_archive_not_found`, indistinguishable), a promoted precedent's row (`retention_archive_precedent`), a `null` event log. Emits `RETENTION_ARCHIVED` with `unsuperseded_target_ids` and `cleared_stamps` (each removed record as `{"target_id", "lifecycle", "content_sha256"}`, the digest of the body it was removed from), also when the command fails part-way. `retention.restore` of the document re-stamps each cleared target that has not moved since. Chunk rows are not scanned: no supersession writer stamps one. Destructive: admin-only on the generic surfaces. |
+| `content_tags.lift_noise` | `doc_id`, `reason` | Lift one document's noise demotion (CLI: `trellis curate lift-noise`): `content_tags.signal_quality` `noise` -> `standard` with fresh `classified_at` / `importance_scored_at`, metadata-only, vector row mirrored, and each of a parent's chunk rows that reads `noise` lifted with it. Refused: not `noise` (`lift_noise_not_noise`), missing or above clearance (`lift_noise_not_found`), a `null` event log. Emits `CONTENT_TAGS_NOISE_LIFTED` with the `reason`. Destructive: admin-only on the generic surfaces. |
 
 ### Batch Execution
 
@@ -4781,6 +4874,37 @@ read (once per item); each reads as an unknown side, so it counts under both
 scopes, and the text output prints the count when it is not zero. An unrecognised
 env or stored value resolves to `all` with a warning naming the variable or
 setting, never the value; `trellis admin settings set` refuses one.
+
+**A lifted demotion is not re-demoted on the same evidence**
+([#1456](https://github.com/ronsse/trellis-ai/issues/1456)). For an item named by
+a `CONTENT_TAGS_NOISE_LIFTED` event ([`trellis curate lift-noise`](#trellis-curate-lift-noise)),
+every unhelpful citation whose feedback event is dated at or before the item's
+latest lift is not counted, under either scope; citations after the lift count
+as any other, so new evidence can demote it again. A citation is dated by the
+earlier of its event's `occurred_at` and the payload's own `timestamp_utc` (a
+missing or unparseable stamp falls back to `occurred_at`), because
+`admin reconcile-feedback` (and `worker curate --reconcile-first`) re-emits a
+JSONL row the event log lacked with `occurred_at` set to the replay time, and
+pre-lift feedback replayed after a lift must not read as new evidence. Only an
+event that carries unhelpful ids dates a pack's citations, so a later re-grade
+of the pack without them does not move the date. A parent's lift covers the
+parent (unless its `doc_lifted` is `false`) and each id in its
+`lifted_chunk_ids`; a chunk-id lift covers that chunk; a lift's `unfinished_ids`
+are not covered. Held-out packs are dropped as before. The cut-off only ever
+lowers the counted figure. Each decision carries `unhelpful_predate_noise_lift`
+and `unhelpful_predate_foreign_project` (those also foreign-project, so under
+`own_project` `unhelpful_counted` = `unhelpful_count` −
+`unhelpful_predate_noise_lift` − (`unhelpful_foreign_project` −
+`unhelpful_predate_foreign_project`)), and `scope_comparison` the pre-lift total; an item refused only because of the cut-off
+(counting its pre-lift citations would have admitted it under the same scope,
+or every unhelpful citation predates the lift) reads
+`citations_predate_noise_lift` in `refused_by_reason`. The report's
+`noise_lifts_read` counts the lift events read for the window, and
+`noise_lift_scan_truncated` / `noise_lift_scan_covered_since` say when that read
+hit its cap (5,000, newest first), in which case a lift before
+`covered_since` may be missing and its item's earlier citations were counted;
+the text output says so. With no lift event in the log the admitted list, the
+writes and every pre-existing report field are what they were before.
 
 Switching to `own_project` noise-tags fewer items from then on, so more are
 served. It never un-tags an item already tagged `signal_quality="noise"`:
@@ -9128,7 +9252,7 @@ Both `worker embed-traces --dry-run` and `admin reindex-vectors --dry-run` ask t
 
 - **Corpus sync.** For a document whose metadata carries a label above `internal` (supplied by the handler in this run, or stored on the row and kept by an update or a move), `ingest-corpus` no longer sends the text to the extractor, whatever the route is declared (the entities land in the graph, which carries no label), so such a document mints no graph entities. It used to send it.
 - **Orphan chunks.** A chunk-shaped id whose parent row is absent is withheld, where retrieval judges it by its own label. This holds for precedent mining and session distillation too, and it is one of three cases where content is held back with nothing labelled (the others are a pack event with no readable item list, withheld, and a store that cannot answer, unreadable): such a session is counted as withheld (not unreadable, because it does not pass on a retry) and is withheld again on every sweep.
-- **A moved or renamed corpus file keeps its label (#1132).** `ingest-corpus` re-keys a file whose bytes reappear under a new path, and the new row now carries the `data_classification` record stored on the row it replaces: the whole record, so `regulatory_tags`, `jurisdiction` and `classified_by` come with it, and a record that is present but malformed is carried as it stands and still reads as `restricted`. A label this run supplies (frontmatter or operator metadata) replaces the stored record, whole, exactly as it does when an update merges the stored metadata; that holds for a label lower than the stored one too, on a move and on an update alike. Before this, a move wrote only the run's own metadata, so a document labelled with `trellis curate classify-sensitivity` was read as unlabelled by every gate after a rename: it was served below its label and its text could reach the extractor and a route not declared local. A moved document that is labelled above `internal` is now withheld from a pack below its label and from an embedder or extractor not declared local, where it was served and sent before. An unlabelled moved document is served and sent as before. **Only that key and `lifecycle` are carried** (next entry). A move still rebuilds `content_tags` (so a `signal_quality: noise` demotion on the moved document or on its chunks is not carried, and the document competes in packs again until the feedback loop demotes it afresh) and any other key an earlier run or another tool wrote on the old row; an update keeps all of them. Re-apply them after a move if they matter.
+- **A moved or renamed corpus file keeps its label (#1132).** `ingest-corpus` re-keys a file whose bytes reappear under a new path, and the new row now carries the `data_classification` record stored on the row it replaces: the whole record, so `regulatory_tags`, `jurisdiction` and `classified_by` come with it, and a record that is present but malformed is carried as it stands and still reads as `restricted`. A label this run supplies (frontmatter or operator metadata) replaces the stored record, whole, exactly as it does when an update merges the stored metadata; that holds for a label lower than the stored one too, on a move and on an update alike. Before this, a move wrote only the run's own metadata, so a document labelled with `trellis curate classify-sensitivity` was read as unlabelled by every gate after a rename: it was served below its label and its text could reach the extractor and a route not declared local. A moved document that is labelled above `internal` is now withheld from a pack below its label and from an embedder or extractor not declared local, where it was served and sent before. An unlabelled moved document is served and sent as before. **Only that key and `lifecycle` are carried** (next entry). A move still rebuilds `content_tags` from this run and any other key an earlier run or another tool wrote on the old row; an update keeps all of them. Re-apply them after a move if they matter. The one exception is a noise demotion on the parent row (#1456): a `signal_quality: noise` stored on the old row is kept on the new one, with its stored `classified_at` and `importance_scored_at`, so the moved document stays withheld and its rebuilt chunks take the parent's `noise` (see [`trellis ingest corpus`](#trellis-ingest-corpus)). A demotion stored on a chunk alone is still not carried.
 - **A moved file keeps its lifecycle state (#1132).** A moved file's new row carries the `lifecycle` record of the row it replaces, whole (`state`, `valid_until`, `deprecation_reason`, `superseded_by`), under this run's metadata, so a value this run supplies still wins as on an update. Each chunk row takes the record of the old chunk with the same index (a move re-chunks the same bytes), and only that key, so a chunk is never stamped from its parent. A document that retention archived, or that a reconcile verdict or `supersedes=` stamped superseded, stays withheld from a pack after a rename; before this it came back as current and was served again. The new row's `updated_at` is the move's time, as for any moved row: the id is new, so there is no clock to preserve. **Not repointed:** the successor of a superseded file keeps the `supersedes_doc_id` it was written with, which names the id the move deleted. Nothing that decides what is served reads it (the pairwise gate reads the loser's own `lifecycle.superseded_by`, which is carried), but the id no longer resolves. The reverse case is also not handled: when the moved file is itself the successor, the loser's `superseded_by` still names the old id, so the loser's successor is no longer in a pool and the loser is served by its own recency. An `updates_doc_id` that names a moved file dangles the same way.
 
 ### What this does not cover

@@ -263,6 +263,17 @@ class EventType(StrEnum):
     #: adds ``error`` (the exception class name).
     RETENTION_ARCHIVED = "retention.archived"
 
+    #: Emitted by
+    #: :class:`~trellis.mutate.handlers.content_tags.ContentTagsLiftNoiseHandler`
+    #: when an operator lifts one document's noise demotion (``trellis curate
+    #: lift-noise``, #1456). Payload carries ``doc_id``, the operator's
+    #: ``reason``, ``command_id``, ``requested_by``,
+    #: ``previous_signal_quality`` (always ``noise``), ``signal_quality`` (the
+    #: value written), ``lifted_chunk_ids`` (the parent's chunk rows lifted
+    #: with it), ``vector_mirror`` (the document's vector-row outcome) and
+    #: ``vector_mirror_failed_ids``.
+    CONTENT_TAGS_NOISE_LIFTED = "content_tags.noise_lifted"
+
     # Feedback
     FEEDBACK_RECORDED = "feedback.recorded"
 
