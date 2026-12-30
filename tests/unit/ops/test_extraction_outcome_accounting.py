@@ -430,7 +430,9 @@ def test_a_model_error_row_that_did_not_land_leaves_the_fallback_row(
     monkeypatch.setattr(registry, "build_llm_client", lambda *, consumer: llm)
     extractor = build_memory_extractor(registry, opt_in=True)
 
-    run_memory_extraction(registry, extractor, "doc-lost-row", "a note", requested_by="t")
+    run_memory_extraction(
+        registry, extractor, "doc-lost-row", "a note", requested_by="t"
+    )
 
     assert refused == ["model_error"]
     rows = _failure_rows(registry, "doc-lost-row")

@@ -310,15 +310,12 @@ def adjudicate(
                 # Already in ``existing`` and ``index`` when it reads as
                 # current, which loaded it; a non-current one is not judged.
                 _take_stored_verdict(candidate, exact)
-                withdrawn = (withdrawn_claims or {}).get(exact_id)
-                if withdrawn and not candidate.supersedes_doc_id:
-                    _reread_withdrawn_claim(
-                        doc_store, candidate, withdrawn, swept_superseded
-                    )
-                else:
-                    _decline_stale_stored_claim(
-                        doc_store, candidate, swept_superseded
-                    )
+                _settle_stored_claim(
+                    doc_store,
+                    candidate,
+                    (withdrawn_claims or {}).get(exact_id),
+                    swept_superseded,
+                )
                 survivors.append(candidate)
                 continue
 
@@ -428,6 +425,24 @@ def _decline_stale_stored_claim(
         protected=is_redaction_tombstone(target)
         or is_promoted_precedent_document(target_id),
     )
+
+
+def _settle_stored_claim(
+    doc_store: DocumentStore,
+    candidate: CandidateMemory,
+    withdrawn: str | None,
+    swept_superseded: AbstractSet[str],
+) -> None:
+    """Keep or decline the claim a re-put candidate took from its stored row.
+
+    *withdrawn* is the target an earlier checkpoint withdrew from that row,
+    if any (:func:`_reread_withdrawn_claim`); otherwise the stored claim is
+    judged by :func:`_decline_stale_stored_claim`.
+    """
+    if withdrawn and not candidate.supersedes_doc_id:
+        _reread_withdrawn_claim(doc_store, candidate, withdrawn, swept_superseded)
+    else:
+        _decline_stale_stored_claim(doc_store, candidate, swept_superseded)
 
 
 def _reread_withdrawn_claim(
@@ -591,15 +606,17 @@ def apply_supersessions(
     for candidate in written:
         declined = candidate.declined_claim
         if declined is not None and not candidate.supersedes_doc_id:
-            if (candidate.doc_id, declined.target_id) not in handled:
-                handled.add((candidate.doc_id, declined.target_id))
-                if (
-                    _record_declined_claim(
-                        doc_store, candidate.doc_id, declined, report, vector_store
-                    )
-                    and withdrawn is not None
-                ):
-                    withdrawn[candidate.doc_id] = declined.target_id
+            key = (candidate.doc_id, declined.target_id)
+            if key not in handled:
+                handled.add(key)
+                _record_declined_claim(
+                    doc_store,
+                    candidate.doc_id,
+                    declined,
+                    report,
+                    vector_store,
+                    withdrawn,
+                )
             continue
         match_id = candidate.supersedes_doc_id
         if not match_id:
@@ -664,8 +681,11 @@ def _record_declined_claim(
     declined: DeclinedClaim,
     report: CaptureReport,
     vector_store: VectorStore | None,
-) -> bool:
-    """Count and withdraw a stored claim :func:`adjudicate` declined; return whether.
+    withdrawn: dict[str, str] | None,
+) -> None:
+    """Count and withdraw a stored claim :func:`adjudicate` declined.
+
+    Each claim withdrawn is added to *withdrawn*, successor id to target id.
 
     Nothing is stamped: the decision was made against the target as it read
     then. A protected target is a ``supersede_target_protected`` failure
@@ -677,10 +697,12 @@ def _record_declined_claim(
     """
     successor = doc_store.get(successor_id)
     if successor is None:
-        return False
+        return
     metadata = successor.get("metadata") or {}
     if metadata.get(SUPERSEDES_DOC_KEY) != declined.target_id:
-        return False
+        return
+    if withdrawn is not None:
+        withdrawn[successor_id] = declined.target_id
     if declined.protected:
         _record_supersede_failure(
             report, "supersede_target_protected", declined.target_id, successor_id
@@ -692,7 +714,7 @@ def _record_declined_claim(
             reason=ReconcileFallbackReason.TARGET_PROTECTED,
             vector_store=vector_store,
         )
-        return True
+        return
     _refuse_supersession(
         doc_store,
         report,
@@ -703,7 +725,6 @@ def _record_declined_claim(
         holder=declined.holder,
         vector_store=vector_store,
     )
-    return True
 
 
 def _refuse_supersession(

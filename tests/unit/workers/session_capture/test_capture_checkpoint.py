@@ -2449,7 +2449,7 @@ def _recreated_arm(
 _RECREATE_ORDERS = (("a", "t"), ("t", "a"), ("a", "t", "a2"), ("a", "a2", "t"))
 
 
-@pytest.mark.parametrize("every", (100, 2, 1))
+@pytest.mark.parametrize("every", [100, 2, 1])
 @pytest.mark.parametrize(
     "order", _RECREATE_ORDERS, ids=["-".join(o) for o in _RECREATE_ORDERS]
 )
