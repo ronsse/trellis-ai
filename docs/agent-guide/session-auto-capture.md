@@ -385,7 +385,14 @@ are stored and the watermark is not advanced. Confirm `candidates_blocked_scan`
 > deprecated. A refused claim is withdrawn under `stale_recheck`. The count
 > does not depend on `checkpoint_every`: a re-put capture whose stored claim
 > names a target an earlier checkpoint of the same sweep stamped for another
-> capture is refused and counted, as in a single pass (#1437).
+> capture is refused and counted, as in a single pass (#1437). Nor does it
+> depend on when the target stopped being current: a stored claim on a target
+> archived, deprecated or superseded before the sweep began, or by a run that
+> was killed before this one, is refused the same way, and one on a target
+> since deleted or tombstoned counts on `supersessions_failed`
+> (`supersede_target_missing` / `supersede_target_protected`), withdrawn too.
+> No claim is dropped unrecorded (#1457). `trellis analyze health` sums
+> `supersessions_refused` across sweeps into its capture funnel.
 
 ## Nightly sweep — systemd user timer
 

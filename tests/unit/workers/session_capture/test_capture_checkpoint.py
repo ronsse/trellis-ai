@@ -1463,10 +1463,13 @@ class TestAnUnlandedRecordKeepsItsVerdict:
                 registry, "old"
             )
         assert report.supersessions_failed == 0
-        # The row keeps the claim it was stored with, as it would on main.
+        # The claim is refused and withdrawn, never kept unrecorded (#1457).
+        assert report.supersessions_refused == 1
+        kinds = [w["kind"] for w in report.warnings if "supersede" in str(w["kind"])]
+        assert kinds == ["supersede_target_not_current"]
         stored = registry.knowledge.document_store.get(parent["doc_id"])["metadata"]
-        assert stored["supersedes_doc_id"] == self._NEIGHBOUR
-        assert stored["reconciliation"] == "supersede"
+        assert "supersedes_doc_id" not in stored
+        assert stored["reconciliation"] == "stale_recheck"
         assert stored["chunk_count"] == len(_chunk_rows(registry)) >= 2
 
     def test_the_bypass_keeps_the_successor_a_target_already_has(
@@ -1487,27 +1490,37 @@ class TestAnUnlandedRecordKeepsItsVerdict:
 
         assert _superseded_by(registry, self._NEIGHBOUR) == third
         assert report.supersessions_failed == 0
-        # The claim is dropped before the stamp is tried, so no refusal is
-        # logged: keeping it whenever the target names *any* successor, not
-        # this row, would reach apply_supersessions and be refused there.
-        assert report.supersessions_refused == 0
+        # The claim reaches apply_supersessions and is refused there, counted,
+        # rather than dropped before the stamp is tried (#1457).
+        assert report.supersessions_refused == 1
         refusals = [w for w in report.warnings if "supersede" in str(w.get("kind"))]
-        assert refusals == []
+        assert [(w["kind"], w["existing_successor_id"]) for w in refusals] == [
+            ("supersede_target_already_superseded", third)
+        ]
 
-    def test_the_bypass_counts_no_failure_for_a_target_deleted_since(
+    def test_the_bypass_counts_a_failure_for_a_target_deleted_since(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """The claim was never applied (run 1 died first), so it names nothing.
+
+        It goes to :func:`apply_supersessions` like any other claim on a
+        vanished target: counted on ``supersessions_failed`` and withdrawn,
+        not kept unrecorded (#1457).
+        """
         registry, parent, report = self._retry_with_the_target_changed(
             tmp_path,
             monkeypatch,
             lambda registry: registry.knowledge.document_store.delete(self._NEIGHBOUR),
         )
 
-        assert report.supersessions_failed == 0
-        assert not [w for w in report.warnings if "supersede" in str(w.get("kind"))]
+        assert report.supersessions_failed == 1
+        assert report.supersessions_refused == 0
+        kinds = [w["kind"] for w in report.warnings if "supersede" in str(w["kind"])]
+        assert kinds == ["supersede_target_missing"]
         stored = registry.knowledge.document_store.get(parent["doc_id"])["metadata"]
-        assert stored["supersedes_doc_id"] == self._NEIGHBOUR
-        assert stored["reconciliation"] == "supersede"
+        assert "supersedes_doc_id" not in stored
+        assert stored["reconciliation"] == "stale_recheck"
+        assert registry.knowledge.document_store.get(self._NEIGHBOUR) is None
         assert stored["chunk_count"] == len(_chunk_rows(registry)) >= 2
 
     def test_the_bypass_still_stamps_a_target_that_reads_as_current(
@@ -2062,3 +2075,245 @@ def test_a_re_put_claim_on_a_target_that_already_names_it_is_carried(
     assert got["stamps"][target_id][1] == r_id
     assert got["report"]["supersessions_refused"] == 0
     assert got["report"]["supersessions_failed"] == 0
+
+
+# ---------------------------------------------------------------------------
+# A re-put claim on a target not current before the sweep, or after a kill
+# (#1457)
+# ---------------------------------------------------------------------------
+
+_T_ID = "capture:claude-code:old-t"
+_OTHER_HOLDER = "capture:claude-code:other-holder"
+
+
+def _retire(state: str) -> Any:
+    def change(registry: MagicMock) -> None:
+        record = Lifecycle(state=state, deprecation_reason="retired")  # type: ignore[arg-type]
+        TestRepairLeavesATargetAlone._set_lifecycle(
+            registry, _T_ID, record.model_dump(mode="json")
+        )
+
+    return change
+
+
+def _supersede_by_other(registry: MagicMock) -> None:
+    _seed(registry, _OTHER_HOLDER, "A third memory, unrelated to the others.")
+    record = Lifecycle(state="superseded", superseded_by=_OTHER_HOLDER)
+    TestRepairLeavesATargetAlone._set_lifecycle(
+        registry, _T_ID, record.model_dump(mode="json")
+    )
+
+
+def _delete_target(registry: MagicMock) -> None:
+    registry.knowledge.document_store.delete(_T_ID)
+
+
+def _tombstone_target(registry: MagicMock) -> None:
+    from trellis.core.document_write import REDACTION_TOMBSTONE_REASON
+
+    docs = registry.knowledge.document_store
+    record = Lifecycle(state="archived", deprecation_reason=REDACTION_TOMBSTONE_REASON)
+    put_document(
+        docs,
+        registry.knowledge.vector_store,
+        _T_ID,
+        "",
+        {**docs.get(_T_ID)["metadata"], "lifecycle": record.model_dump(mode="json")},
+        preserve_updated_at=True,
+    )
+
+
+#: How T reads before the sweep -> (counter, warning kind, R's marker after).
+_PRE_STATES: dict[str, tuple[Any, str, str, str]] = {
+    "archived": (
+        _retire("archived"),
+        "supersessions_refused",
+        "supersede_target_not_current",
+        "stale_recheck",
+    ),
+    "deprecated": (
+        _retire("deprecated"),
+        "supersessions_refused",
+        "supersede_target_not_current",
+        "stale_recheck",
+    ),
+    "superseded-by-other": (
+        _supersede_by_other,
+        "supersessions_refused",
+        "supersede_target_already_superseded",
+        "stale_recheck",
+    ),
+    "deleted": (
+        _delete_target,
+        "supersessions_failed",
+        "supersede_target_missing",
+        "stale_recheck",
+    ),
+    "tombstone": (
+        _tombstone_target,
+        "supersessions_failed",
+        "supersede_target_protected",
+        "target_protected",
+    ),
+}
+
+
+def _pre_state_arm(
+    arm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Any,
+    order: tuple[str, ...],
+    every: int,
+) -> dict[str, Any]:
+    """R unlanded claiming T; *change* edits T; then sweep *order* at *every*."""
+    arm.mkdir()
+    registry = _registry(arm)
+    # A near-duplicate of R, so the earlier sweep judged R a supersession of it.
+    _seed(registry, _T_ID, _family_memory(_FAMILY_R, 1, respell_every=2))
+    r_id = _leave_unlanded_with_supersede(registry, arm, _T_ID)["doc_id"]
+    change(registry)
+    got = _sweep_property_sessions(registry, arm, monkeypatch, order, every)
+    (event,) = _sweep_events(registry)[-1:]
+    r_meta = registry.knowledge.document_store.get(r_id)["metadata"]
+    return {
+        "r_id": r_id,
+        "r_claim": (r_meta.get("reconciliation"), r_meta.get("supersedes_doc_id")),
+        "event": (
+            event["supersessions_refused"],
+            event["supersessions_failed"],
+            event["warning_kinds"],
+        ),
+        **got,
+    }
+
+
+_PRE_ORDERS = (("a",), ("a", "b"), ("b", "a"))
+
+
+@pytest.mark.parametrize("order", _PRE_ORDERS, ids=["-".join(o) for o in _PRE_ORDERS])
+@pytest.mark.parametrize("pre_state", list(_PRE_STATES))
+def test_a_re_put_claim_on_a_target_not_current_before_the_sweep_is_recorded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pre_state: str,
+    order: tuple[str, ...],
+) -> None:
+    """R's stored claim on a T that was not current is refused or failed, never dropped.
+
+    Before #1457 adjudication stripped the claim off the candidate: nothing
+    was counted, and R's stored row went on claiming T. Now the claim reaches
+    :func:`apply_supersessions`, which stamps nothing (T keeps its lifecycle
+    record) and records the claim, withdrawn.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    change, counter, kind, marker = _PRE_STATES[pre_state]
+    before = {}
+    arms = {}
+    for every in (100, 2, 1):
+        arms[every] = _pre_state_arm(
+            tmp_path / f"every{every}", monkeypatch, change, order, every
+        )
+        before[every] = arms[every]["stamps"].get(_T_ID)
+    once = arms[100]
+    other = (
+        "supersessions_failed"
+        if counter == "supersessions_refused"
+        else "supersessions_refused"
+    )
+    assert once["report"][counter] == 1
+    assert once["report"][other] == 0
+    assert once["event"][0] == once["report"]["supersessions_refused"]
+    assert once["event"][1] == once["report"]["supersessions_failed"]
+    assert once["event"][2][kind] == 1
+    assert (once["r_id"], _T_ID) in once["written"]
+    assert once["r_claim"] == (marker, None)
+    # Nothing stamped T: the lifecycle it was given before the sweep stands.
+    if pre_state == "deleted":
+        assert _T_ID not in once["stamps"]
+    else:
+        assert declared_successor_of(once, _T_ID) != once["r_id"]
+    _assert_same_at_every_cadence(arms)
+
+
+def declared_successor_of(got: dict[str, Any], doc_id: str) -> str | None:
+    return got["stamps"][doc_id][1]
+
+
+class _KilledOnTranscript(_RoutedClient):
+    """A :class:`_RoutedClient` the process dies under at one transcript."""
+
+    def __init__(self, replies: dict[str, str], key: str) -> None:
+        super().__init__(replies, _PROPERTY_VERDICTS)
+        self._key = key
+
+    async def generate(self, *, messages, **kwargs):  # type: ignore[no-untyped-def]
+        text = "\n".join(str(getattr(m, "content", m)) for m in messages)
+        if f"[transcript {self._key}]" in text and "EXISTING memory" not in text:
+            raise _Killed
+        return await super().generate(messages=messages, **kwargs)
+
+
+def test_a_re_put_claim_after_an_interrupted_sweep_is_refused_as_in_one_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill after the checkpoint that stamped T for ``c`` loses no refusal.
+
+    The set of targets a sweep stamped lives in memory, so the re-run reads
+    T as superseded by ``c`` before it began. R's claim must still be
+    refused, counted and withdrawn, as the uninterrupted pass does.
+    """
+    monkeypatch.setenv("TRELLIS_ENABLE_RECONCILE_ON_WRITE", "1")
+    once = _claim_arm(tmp_path / "once", monkeypatch, ("c", "a"), 100)
+
+    arm = tmp_path / "killed"
+    arm.mkdir()
+    registry = _registry(arm)
+    session_a = _PROPERTY_SESSIONS["a"][0]
+    _keyed_session(arm / "earlier" / "proj" / f"{session_a}.jsonl", session_a, "a")
+    r_row = _leave_unlanded(registry, arm, _property_reply("a"))
+    _seed(registry, _T_ID, _family_memory(_FAMILY_T, 3))
+    docs = registry.knowledge.document_store
+    put_document(
+        docs,
+        registry.knowledge.vector_store,
+        r_row["doc_id"],
+        r_row["content"],
+        {**r_row["metadata"], "reconciliation": "supersede", "supersedes_doc_id": _T_ID},
+        preserve_updated_at=True,
+    )
+    replies = {f"[transcript {k}]": _property_reply(k) for k in _PROPERTY_SESSIONS}
+    root = arm / "projects"
+    for rank, key in enumerate(("c", "a")):
+        session_id = _PROPERTY_SESSIONS[key][0]
+        _keyed_session(root / f"p{rank}-{key}" / f"{session_id}.jsonl", session_id, key)
+    with pytest.raises(_Killed):
+        run_capture(
+            registry,
+            transcripts_root=root,
+            watermark_path=arm / "wm.json",
+            llm_client=_KilledOnTranscript(replies, "a"),
+            checkpoint_every=1,
+        )
+    # The checkpoint before the kill stamped T for c.
+    holder = declared_successor(docs.get(_T_ID)["metadata"])
+    assert holder not in (None, r_row["doc_id"])
+
+    rerun = run_capture(
+        registry,
+        transcripts_root=root,
+        watermark_path=arm / "wm.json",
+        llm_client=_RoutedClient(replies, _PROPERTY_VERDICTS),
+        checkpoint_every=1,
+    )
+
+    assert once["report"]["supersessions_refused"] == 1
+    assert rerun.supersessions_refused == 1
+    assert rerun.supersessions_failed == 0
+    kinds = [w["kind"] for w in rerun.warnings if "supersede" in str(w.get("kind"))]
+    assert kinds == ["supersede_target_already_superseded"]
+    r_meta = docs.get(r_row["doc_id"])["metadata"]
+    assert (r_meta.get("reconciliation"), r_meta.get("supersedes_doc_id")) == (
+        once["r_claim"]
+    )
+    assert declared_successor(docs.get(_T_ID)["metadata"]) == holder
+    assert _documents(registry) == once["documents"]

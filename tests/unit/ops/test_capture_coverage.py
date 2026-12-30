@@ -311,6 +311,17 @@ class TestFunnelAggregation:
         assert report.sessions_with_memory == 9
         assert report.capture_rate == pytest.approx(9 / 21, rel=1e-3)
 
+    def test_refused_supersessions_are_summed(self, tmp_path: Path) -> None:
+        """#1457: the refusals a sweep records reach ``analyze health``."""
+        event_log = SQLiteEventLog(tmp_path / "events.db")
+        _emit_sweep(event_log, supersessions_refused=2)
+        _emit_sweep(event_log, supersessions_refused=1)
+        _emit_sweep(event_log)  # an older build: no counter
+        _emit_sweep(event_log, supersessions_refused=5, dry_run=True)
+        report = summarize_capture_coverage(event_log, days=7)
+        assert report.funnel.supersessions_refused == 3
+        assert report.model_dump(mode="json")["funnel"]["supersessions_refused"] == 3
+
     def test_missing_payload_fields_do_not_crash(self, tmp_path: Path) -> None:
         """A sweep emitted by an older build carries fewer keys."""
         event_log = SQLiteEventLog(tmp_path / "events.db")

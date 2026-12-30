@@ -238,13 +238,14 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
     Its stored parent already records what an earlier judge decided, so the
     candidate takes that verdict, its marker and the ids it names, and goes
     straight to the writer, which completes the chunk rows; the stale-mark is
-    then applied by :func:`apply_supersessions` like any other survivor's, but
-    only to a target that still reads as current (an archived, superseded or
-    deleted one is left alone and counts no failure, as in the repair below).
-    A target this sweep stamped at an earlier checkpoint is judged as the
-    current row it was when the sweep began (``swept_superseded``), so the
-    candidate keeps its claim and :func:`apply_supersessions` refuses it,
-    counted on ``supersessions_refused``, as a single pass does (#1437).
+    then applied by :func:`apply_supersessions` like any other survivor's,
+    whatever the target reads as now. That stamps only a target still
+    current; one archived, deprecated or superseded by another capture
+    (before the sweep, at an earlier checkpoint, or in a run killed before
+    this one) is refused, counted on ``supersessions_refused``, and the claim
+    withdrawn under ``stale_recheck``; a vanished or protected one is counted
+    on ``supersessions_failed``. A claim is never dropped here unrecorded
+    (#1437, #1457).
     Judging it again would be a second verdict on a record that already has one:
     a NOOP would drop it with its chunks still missing, and a run with no judge
     would stamp ``add`` over a stored ``supersede`` and never mark the target.
@@ -297,28 +298,12 @@ def adjudicate(  # noqa: PLR0912 - one branch per verdict path, as the docstring
                 # Already in ``existing`` and ``index`` when it reads as
                 # current, which loaded it; a non-current one is not judged.
                 _take_stored_verdict(candidate, exact)
-                target_id = candidate.supersedes_doc_id
-                if target_id:
-                    # The stamp rewrites the target's lifecycle record, so it
-                    # goes only to one that still reads as current, as in
-                    # _repair_supersession. The row keeps its stored claim.
-                    # A target already stamped with this very row as its
-                    # successor keeps the claim too: an earlier checkpoint
-                    # applied it for a twin, and re-applying the same link is
-                    # what a single pass does (#1417). So does one this sweep
-                    # stamped for another capture: it was current when the
-                    # sweep began, so a single pass would carry the claim to
-                    # apply_supersessions and refuse it there, counted and
-                    # withdrawn, rather than drop it here unrecorded (#1437).
-                    target = doc_store.get(target_id)
-                    target_meta = target.get("metadata") if target else None
-                    if target is None or (
-                        not _judged_as_of_sweep_start(
-                            target_id, target_meta, swept_superseded
-                        )
-                        and declared_successor(target_meta) != candidate.doc_id
-                    ):
-                        candidate.supersedes_doc_id = None
+                # The stored claim goes to apply_supersessions whatever its
+                # target reads as now. That stamps only a current target, and
+                # refuses (or, for a vanished or protected one, fails) every
+                # other, counted and withdrawn; dropping it here instead was
+                # silent, and a target already stamped with this very row is
+                # the same link again (#1417, #1437, #1457).
                 survivors.append(candidate)
                 continue
 
