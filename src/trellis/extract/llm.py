@@ -147,12 +147,25 @@ class LLMExtractor:
             source_system=context.source_system if context else None,
         )
 
-        response = await self._llm.generate(
-            messages=messages,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            model=self._model,
-        )
+        try:
+            response = await self._llm.generate(
+                messages=messages,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+                model=self._model,
+            )
+        except Exception as exc:
+            # The call itself raised (timeout, 5xx, connection error), so no
+            # reply exists to parse and nothing else records the loss (#1439).
+            # The original exception propagates unchanged; only the row is new.
+            self._record_model_error(
+                exc,
+                messages=messages,
+                text=text,
+                doc_id=doc_id,
+                source_hint=source_hint,
+            )
+            raise
         tokens = response.usage.total_tokens if response.usage else 0
 
         # Hashes for telemetry clustering are computed lazily inside the
@@ -310,6 +323,42 @@ class LLMExtractor:
             judged_drafts=judged_drafts,
             model_id=model_id,
         )
+
+    def _record_model_error(
+        self,
+        exc: Exception,
+        *,
+        messages: list[Any],
+        text: str,
+        doc_id: str | None,
+        source_hint: str | None,
+    ) -> None:
+        """Write the ``model_error`` row for a call that raised (#1439).
+
+        Digests, lengths and the exception class only: the message of a
+        provider error can quote the request, so it never reaches the row.
+        Advisory and wrapped whole, hashing included, so a telemetry fault
+        cannot replace the exception the caller is about to see.
+        """
+        try:
+            emit_extraction_failure(
+                event_log=self._event_log,
+                document_id=doc_id,
+                extractor_id=self.__class__.__name__,
+                extractor_tier="llm",
+                failure_kind="model_error",
+                source_hint=source_hint,
+                prompt_hash=_prompt_hash(messages),
+                source_excerpt_hash=content_hash(text) if text else None,
+                model=self._model,
+                error_class=type(exc).__name__,
+                error_excerpt=f"the LLM call raised (input length {len(text)})",
+            )
+        except Exception:
+            # GRACEFUL-DEGRADATION: the caller re-raises the call's own error.
+            logger.exception(
+                "llm_extractor_model_error_emit_failed", extractor=self.name
+            )
 
 
 # ----------------------------------------------------------------------

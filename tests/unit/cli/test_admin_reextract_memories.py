@@ -505,9 +505,27 @@ class TestFailures:
         self._assert_failed("mem-a", "failed_max_tokens_reached")
 
     def test_a_client_that_raises(self, cli_env: None, monkeypatch) -> None:
+        """The raised call writes its own ``model_error`` row (#1439)."""
         _install(monkeypatch, _FakeLLM(boom=True))
         _seed("mem-a")
+        self._assert_failed("mem-a", "failed_model_error")
+
+    def test_an_extractor_that_raises_without_a_row(
+        self, cli_env: None, monkeypatch
+    ) -> None:
+        """A raise no row records keeps the module's own kind."""
+        from trellis.extract.hybrid import HybridJSONExtractor
+
+        async def _raising(self: Any, raw: Any, **kwargs: Any) -> Any:
+            msg = "resolver broke"
+            raise RuntimeError(msg)
+
+        llm = _FakeLLM()
+        _install(monkeypatch, llm)
+        monkeypatch.setattr(HybridJSONExtractor, "extract", _raising)
+        _seed("mem-a")
         self._assert_failed("mem-a", "failed_extractor_raised")
+        assert llm.calls == 0
 
     def test_a_reply_with_no_drafts(self, cli_env: None, monkeypatch) -> None:
         _install(monkeypatch, _FakeLLM(json.dumps({"entities": [], "edges": []})))

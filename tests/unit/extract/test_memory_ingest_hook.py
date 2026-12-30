@@ -815,8 +815,10 @@ class TestNothingWrittenIsRecorded:
         assert report.failures_by_kind == {"model_identity_missing": 1}
         assert report.lost_extractions == 0
 
-    def test_a_partial_write_emits_nothing(self, registry, monkeypatch) -> None:
-        """One command reported success, so the pass is not a lost memory."""
+    def test_a_partial_write_emits_the_partial_row_with_both_counts(
+        self, registry, monkeypatch
+    ) -> None:
+        """#1438: some commands landed and some did not; both are counted."""
         _break_second_graph_write(registry, monkeypatch)
         extractor = _FakeExtractor(
             _result_with(
@@ -830,11 +832,98 @@ class TestNothingWrittenIsRecorded:
         assert run_memory_extraction(
             registry, extractor, "doc-part", "text", requested_by="test"
         ) == (1, 0)
-        assert _failures(registry) == []
 
-    def test_a_batch_only_rejected_emits_the_row_with_its_reason(
-        self, registry
+        (event,) = _failures(registry)
+        payload = event.payload
+        assert payload["failure_kind"] == "entities_partially_written"
+        assert payload["source_hint"] == "save_memory"
+        assert payload["document_id"] == "doc-part"
+        assert payload["error_class"] == "EntitiesPartiallyWritten"
+        assert payload["commands_succeeded"] == 1
+        assert payload["commands_refused"] == 1
+        assert payload["error_excerpt"] == (
+            "2 entity and 0 edge draft(s) reached the write; "
+            "1 of 2 command(s) succeeded (failed 1, success 1)"
+        )
+        assert "Quillon" not in repr(payload)
+        assert "Brisket" not in repr(payload)
+
+    def test_a_partial_write_is_reported_beside_the_losses(
+        self, registry, monkeypatch
     ) -> None:
+        from trellis.ops.memory_extraction_health import summarize_memory_extraction
+
+        _break_second_graph_write(registry, monkeypatch)
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-part", "text", requested_by="test"
+        )
+
+        report = summarize_memory_extraction(registry.operational.event_log, days=7)
+        assert report.failures_by_kind == {"entities_partially_written": 1}
+        assert report.partial_extractions == 1
+        assert report.lost_extractions == 0
+        assert report.lost_document_ids == []
+        assert len(_successes(registry)) == 1
+
+    def test_a_partial_write_with_a_refusal_names_its_reason(
+        self, registry, monkeypatch
+    ) -> None:
+        """A refused second command, not a failed one: the reason is printed."""
+        from types import SimpleNamespace
+
+        from trellis import mutate
+        from trellis.mutate.commands import CommandStatus
+
+        class _HalfRefusing:
+            """The first command lands; every later one is refused."""
+
+            def execute_batch(self, batch: Any) -> Any:
+                return [
+                    SimpleNamespace(
+                        operation=c.operation,
+                        status=CommandStatus.SUCCESS
+                        if i == 0
+                        else CommandStatus.REJECTED,
+                        created_id="ent-1" if i == 0 else None,
+                        metadata={} if i == 0 else {"rejection_reason": "validate"},
+                    )
+                    for i, c in enumerate(batch.commands)
+                ]
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _HalfRefusing()
+        )
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-half", "text", requested_by="test"
+        )
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_partially_written"
+        assert event.payload["error_excerpt"].endswith(
+            "1 of 2 command(s) succeeded (rejected 1, success 1); "
+            "rejection_reason validate"
+        )
+
+    def test_a_batch_only_policy_denied_emits_policy_violation(self, registry) -> None:
+        """#1440: a denial is a decision, not a lost extraction."""
         _deny_entity_creates(registry)
         extractor = _FakeExtractor(
             _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
@@ -845,12 +934,137 @@ class TestNothingWrittenIsRecorded:
         ) == (0, 0)
 
         (event,) = _failures(registry)
-        assert event.payload["failure_kind"] == "entities_not_written"
-        assert event.payload["error_excerpt"] == (
+        payload = event.payload
+        assert payload["failure_kind"] == "policy_violation"
+        assert payload["document_id"] == "doc-pol"
+        assert payload["error_class"] == "PolicyDenied"
+        assert payload["commands_succeeded"] == 0
+        assert payload["commands_refused"] == 1
+        assert payload["error_excerpt"] == (
             "1 entity and 0 edge draft(s) reached the write; "
             "0 of 1 command(s) succeeded (rejected 1); "
             "rejection_reason policy_violation"
         )
+
+    def test_a_policy_denied_batch_is_not_lost(self, registry) -> None:
+        from trellis.ops.memory_extraction_health import (
+            memory_extraction_outcome,
+            summarize_memory_extraction,
+        )
+
+        _deny_entity_creates(registry)
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-pol", "text", requested_by="test"
+        )
+
+        log = registry.operational.event_log
+        report = summarize_memory_extraction(log, days=7)
+        assert report.failures_by_kind == {"policy_violation": 1}
+        assert report.policy_denied_extractions == 1
+        assert report.lost_extractions == 0
+        assert report.lost_document_ids == []
+        assert memory_extraction_outcome(log, "doc-pol") == "none"
+
+    def test_a_denial_mixed_with_a_failure_stays_entities_not_written(
+        self, registry, monkeypatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from trellis import mutate
+        from trellis.mutate.commands import CommandStatus
+
+        class _DenyThenFail:
+            def execute_batch(self, batch: Any) -> Any:
+                return [
+                    SimpleNamespace(
+                        operation=c.operation,
+                        status=CommandStatus.REJECTED
+                        if i == 0
+                        else CommandStatus.FAILED,
+                        created_id=None,
+                        metadata={"rejection_reason": "policy_violation"}
+                        if i == 0
+                        else {},
+                    )
+                    for i, c in enumerate(batch.commands)
+                ]
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _DenyThenFail()
+        )
+        extractor = _FakeExtractor(
+            _result_with(
+                [
+                    EntityDraft(entity_type="Device", name="Quillon Gasket"),
+                    EntityDraft(entity_type="Device", name="Brisket Valve"),
+                ]
+            )
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-mix", "text", requested_by="test"
+        )
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_not_written"
+        # The entities_not_written payload keeps exactly its old keys.
+        assert "commands_succeeded" not in event.payload
+        assert "commands_refused" not in event.payload
+        assert event.payload["error_excerpt"] == (
+            "2 entity and 0 edge draft(s) reached the write; "
+            "0 of 2 command(s) succeeded (failed 1, rejected 1); "
+            "rejection_reason policy_violation"
+        )
+
+    @pytest.mark.parametrize(
+        "reason",
+        ["validate", "degraded_store_write", "policy_scope_unresolved", None],
+    )
+    def test_a_batch_rejected_for_another_reason_is_still_a_loss(
+        self, registry, monkeypatch, reason: str | None
+    ) -> None:
+        """Only a policy reason makes a rejection a decision (#1440)."""
+        from types import SimpleNamespace
+
+        from trellis import mutate
+        from trellis.mutate.commands import CommandStatus
+        from trellis.ops.memory_extraction_health import (
+            summarize_memory_extraction,
+        )
+
+        class _RejectAll:
+            def execute_batch(self, batch: Any) -> Any:
+                return [
+                    SimpleNamespace(
+                        operation=c.operation,
+                        status=CommandStatus.REJECTED,
+                        created_id=None,
+                        metadata={"rejection_reason": reason} if reason else {},
+                    )
+                    for c in batch.commands
+                ]
+
+        monkeypatch.setattr(
+            mutate, "build_curate_executor", lambda *a, **k: _RejectAll()
+        )
+        extractor = _FakeExtractor(
+            _result_with([EntityDraft(entity_type="Device", name="Quillon Gasket")])
+        )
+
+        run_memory_extraction(
+            registry, extractor, "doc-rej", "text", requested_by="test"
+        )
+
+        (event,) = _failures(registry)
+        assert event.payload["failure_kind"] == "entities_not_written"
+        report = summarize_memory_extraction(registry.operational.event_log, days=7)
+        assert report.policy_denied_extractions == 0
+        assert report.lost_extractions == 1
+        assert report.lost_document_ids == ["doc-rej"]
 
     def test_the_counts_are_taken_after_the_draft_policy(
         self, registry, monkeypatch
