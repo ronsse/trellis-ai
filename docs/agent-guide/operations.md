@@ -202,6 +202,25 @@ alphabet) and is otherwise omitted. It is wrapped whole, so a failure assembling
 unchanged rather than failing the retrieval. The settings registry marks the knob `caution`: the
 text is part of what an agent reads.
 
+**Which server instructions are sent (`TRELLIS_MCP_INSTRUCTIONS`).** The `initialize` instructions
+are the only guidance a hosted or remote client receives, so an operator who wants Trellis consulted
+only when the user asks cannot say so from a client-side file. `TRELLIS_MCP_INSTRUCTIONS` chooses the
+text:
+
+| Value | Instructions sent |
+|-------|-------------------|
+| `loop` (default; unset or blank) | The retrieve / record / grade loop, byte-identical to before the knob existed. |
+| `on_request` | Use the tools when the user asks for memory to be consulted or saved (what Trellis knows, a check of prior work, something to record or save), not as an automatic step of every task or of a dispatched subagent. Keeps the reference a caller needs once asked: `get_context` arguments and pack shape, the `save_experience` step shape, grading by item ids with `propose_correction`, `save_memory`, `find_entity` / `get_graph`. |
+
+Case and surrounding space are ignored. The value is read once, when the server is built, and is not a
+settings-store entry: the text goes out once per session, so a live override could not reach an open
+one. An unrecognised value does not stop the server: it sends `loop` and `trellis-mcp` logs a
+`mcp_instructions_env_unrecognised` warning naming the variable, never the value, once logging is on
+stderr. Only the instructions change; no pack, ranking, tool description or tool behaviour does, and the
+packaged prompts, skills, hooks, pack footers and grading trailer are untouched. Both texts live in
+`trellis_wire.loop_text` (`mcp_instructions(mode)`); `on_request` is pinned by
+`tests/unit/mcp/golden/mcp_instructions_on_request.txt`.
+
 ### Per-key access log (`trellis admin access-log`, `GET /api/v1/access-log/keys`)
 
 Answers "what did this key read, and when did it last run?" from `access.key_read`
