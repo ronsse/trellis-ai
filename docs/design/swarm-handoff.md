@@ -443,7 +443,8 @@ any row as open work.
 Every subagent prompt should carry: the item and its acceptance criteria; `AGENTS.md` is
 authoritative; the venv and `uv run` traps; its file territory and who else is running;
 the Trellis loop (`get_context` before, `save_experience` after with failures in the step's
-`error`, `record_feedback` with item ids); the panel escalation rule (**split → stop and
+`error`, `record_feedback` with item ids) only when the operator has asked for Trellis to be used
+on that work, in which case the prompt names it with the agent's own intent; the panel escalation rule (**split → stop and
 report, do not tie-break**); and **do not merge — the orchestrator owns the gate**.
 
 Ask every agent to report *what it found that contradicts the brief*. That instruction has
