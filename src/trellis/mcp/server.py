@@ -68,7 +68,7 @@ from trellis.logging import (
     install_crash_withholding,
     uvicorn_log_config,
 )
-from trellis.mcp.app import mcp
+from trellis.mcp.app import MCP_INSTRUCTIONS_CHOICE, mcp
 from trellis.mcp.auth import (
     TRANSPORT_HTTP,
     HttpSettings,
@@ -94,6 +94,7 @@ from trellis.mcp.boundary import (
     _refuse_public_caller,
     _result_message,
 )
+from trellis.mcp.instructions import report_mcp_instructions_choice
 from trellis.mcp.rejections import (
     _RECORDED_ARGUMENT_TOOLS,
     _REJECTION_RECOVERY,
@@ -590,6 +591,9 @@ def main() -> None:
     # structlog on stderr for both transports — under http it also stops
     # log lines interleaving with uvicorn's stdout access log.
     configure_stderr_logging()
+    # The server was built at import, before logging reached stderr, so a bad
+    # TRELLIS_MCP_INSTRUCTIONS value is reported now rather than then.
+    report_mcp_instructions_choice(MCP_INSTRUCTIONS_CHOICE)
     # Which build, applying which write semantics. Emitted before the
     # transport branch so *both* paths get it — a stdio server is spawned
     # per session and gone before anyone can query it, so this line is its

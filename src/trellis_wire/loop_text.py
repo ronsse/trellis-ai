@@ -67,64 +67,130 @@ def _wrap(text: str, *, marker: str = "") -> str:
 
 # ---------------------------------------------------------------------------
 # MCP server instructions (``initialize`` response). Unwrapped paragraphs.
+#
+# Two modes, chosen by the operator (``TRELLIS_MCP_INSTRUCTIONS``, read in
+# ``trellis.mcp.instructions``): ``loop``, the default, tells every client to
+# retrieve before work, record after it and grade every pack; ``on_request``
+# tells it to use the tools when the user asks for memory to be consulted or
+# saved, and keeps the reference a caller needs once asked. The fragments
+# below are the wording the two share, so neither drifts from the other.
 # ---------------------------------------------------------------------------
 
+#: The one-line product description both modes open with.
+_MCP_PRODUCT_LINE = (
+    "Trellis — persistent memory for AI agents. Retrieval responses are concise "
+    "markdown sized for LLM context windows."
+)
+
+#: What a caller of ``get_context`` needs to know about its arguments and pack.
+_MCP_GET_CONTEXT_REFERENCE = (
+    "Pass "
+    "`session_id` to dedup across calls in one conversation. `domain=` "
+    "(a project or system, not a kind of work) is default-pass for "
+    "memories with none but drops other domains', so omit it to search "
+    "across projects. "
+    "The pack header carries "
+    "its `pack_id`, and each item's id is in backticks. An empty pack is a "
+    "real answer: it means greenfield, so say so; a `**Withheld:**` line, "
+    "when present, counts what matched but was not served."
+)
+
+#: The shape of a ``save_experience`` trace that most often goes wrong.
+_MCP_TRACE_SHAPE = (
+    "Each step's `result` is an object, never a "
+    "bare string. Put failures in the step's `error` field; a workaround "
+    "the next agent would otherwise rediscover is the most reusable thing "
+    "you can leave behind."
+)
+
+#: The grading call, and why it must name item ids.
+_MCP_GRADING_REFERENCE = (
+    "`record_feedback(pack_id=..., "
+    "rating=0.0-1.0)` naming `helpful_item_ids` and `unhelpful_item_ids` "
+    "(and `followed_advisory_ids` for advisories you acted on). Feedback "
+    "without item ids cannot join to the pack and is invisible to the "
+    "learning loop, so a reflexive success=true teaches nothing. An honest "
+    "low `rating` is worth more than a polite high one. If a served item "
+    "is wrong or outdated, `propose_correction(item_id=..., "
+    "corrected_content=..., reason=...)` records a correction for review "
+    "and changes nothing served."
+)
+
+_MCP_SAVE_MEMORY = (
+    "To save a long reference document, call `save_memory(content=<full "
+    "text>, summary=<your own short summary>, uri=<link to the original>)`: "
+    "only the summary is embedded and shown in a pack, and `get_items` "
+    "returns the full text."
+)
+
+_MCP_GRAPH_LOOKUP = (
+    "To look up a graph entity by name, call `find_entity(query=...)`; "
+    "`get_graph(entity_id)` walks from the id it returns."
+)
+
 MCP_INSTRUCTION_PARAGRAPHS: tuple[str, ...] = (
-    (
-        "Trellis — persistent memory for AI agents. Retrieval responses are concise "
-        "markdown sized for LLM context windows."
-    ),
+    _MCP_PRODUCT_LINE,
     "Use it as a loop, not a lookup table:",
     (
         "1. BEFORE non-trivial work, call `get_context(intent=...)`. Prior "
-        "traces and precedents are cheap; re-deriving them is not. Pass "
-        "`session_id` to dedup across calls in one conversation. `domain=` "
-        "(a project or system, not a kind of work) is default-pass for "
-        "memories with none but drops other domains', so omit it to search "
-        "across projects. "
-        "The pack header carries "
-        "its `pack_id`, and each item's id is in backticks. An empty pack is a "
-        "real answer: it means greenfield, so say so; a `**Withheld:**` line, "
-        "when present, counts what matched but was not served."
+        "traces and precedents are cheap; re-deriving them is not. "
+        + _MCP_GET_CONTEXT_REFERENCE
     ),
     (
         "2. AFTER meaningful work — a fix, a discovery, an instructive failure "
-        "— call `save_experience`. Each step's `result` is an object, never a "
-        "bare string. Put failures in the step's `error` field; a workaround "
-        "the next agent would otherwise rediscover is the most reusable thing "
-        "you can leave behind."
+        "— call `save_experience`. " + _MCP_TRACE_SHAPE
     ),
-    (
-        "3. GRADE what you were served: `record_feedback(pack_id=..., "
-        "rating=0.0-1.0)` naming `helpful_item_ids` and `unhelpful_item_ids` "
-        "(and `followed_advisory_ids` for advisories you acted on). Feedback "
-        "without item ids cannot join to the pack and is invisible to the "
-        "learning loop, so a reflexive success=true teaches nothing. An honest "
-        "low `rating` is worth more than a polite high one. If a served item "
-        "is wrong or outdated, `propose_correction(item_id=..., "
-        "corrected_content=..., reason=...)` records a correction for review "
-        "and changes nothing served."
-    ),
-    (
-        "To save a long reference document, call `save_memory(content=<full "
-        "text>, summary=<your own short summary>, uri=<link to the original>)`: "
-        "only the summary is embedded and shown in a pack, and `get_items` "
-        "returns the full text."
-    ),
-    (
-        "To look up a graph entity by name, call `find_entity(query=...)`; "
-        "`get_graph(entity_id)` walks from the id it returns."
-    ),
+    "3. GRADE what you were served: " + _MCP_GRADING_REFERENCE,
+    _MCP_SAVE_MEMORY,
+    _MCP_GRAPH_LOOKUP,
     (
         "The common failure is retrieval that never happens, not retrieval "
         "that returns nothing."
     ),
 )
 
+#: The sentence that makes ``on_request`` what it is.
+MCP_ON_REQUEST_SCOPE = (
+    "Use these tools when the user asks for memory to be consulted or saved "
+    "(asks what Trellis knows, to check prior work, to record or save "
+    "something), not as an automatic step of every task or of a dispatched "
+    "subagent."
+)
 
-def mcp_instructions() -> str:
-    """The text the MCP server returns in its ``initialize`` response."""
-    return "\n\n".join(MCP_INSTRUCTION_PARAGRAPHS)
+MCP_ON_REQUEST_PARAGRAPHS: tuple[str, ...] = (
+    _MCP_PRODUCT_LINE,
+    MCP_ON_REQUEST_SCOPE,
+    "Consult it with `get_context(intent=...)`. " + _MCP_GET_CONTEXT_REFERENCE,
+    "Record work with `save_experience`. " + _MCP_TRACE_SHAPE,
+    (
+        "If the user asks for work to be recorded or a used pack graded, "
+        "grade by item id: " + _MCP_GRADING_REFERENCE
+    ),
+    _MCP_SAVE_MEMORY,
+    _MCP_GRAPH_LOOKUP,
+)
+
+#: The values ``mcp_instructions`` accepts, the default first.
+MCP_INSTRUCTION_MODES: tuple[str, ...] = ("loop", "on_request")
+
+_MCP_PARAGRAPHS_BY_MODE: dict[str, tuple[str, ...]] = {
+    "loop": MCP_INSTRUCTION_PARAGRAPHS,
+    "on_request": MCP_ON_REQUEST_PARAGRAPHS,
+}
+
+
+def mcp_instructions(mode: str = "loop") -> str:
+    """The text the MCP server returns in its ``initialize`` response.
+
+    ``mode`` is one of :data:`MCP_INSTRUCTION_MODES`; anything else raises
+    ``ValueError``. Resolving an operator's setting, and falling back on a
+    bad one, is the caller's job (``trellis.mcp.instructions``).
+    """
+    paragraphs = _MCP_PARAGRAPHS_BY_MODE.get(mode)
+    if paragraphs is None:
+        msg = f"mode must be one of {list(MCP_INSTRUCTION_MODES)}; got {mode!r}"
+        raise ValueError(msg)
+    return "\n\n".join(paragraphs)
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +488,10 @@ __all__ = [
     "HOOK_NOT_WARRANTED",
     "HOOK_PREWORK_NUDGE",
     "HOOK_TRACE_ASK",
+    "MCP_INSTRUCTION_MODES",
     "MCP_INSTRUCTION_PARAGRAPHS",
+    "MCP_ON_REQUEST_PARAGRAPHS",
+    "MCP_ON_REQUEST_SCOPE",
     "NAME_ITEM_IDS",
     "agent_rule",
     "claude_md_section",

@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 
 from trellis.logging import install_store_driver_filter
 from trellis.mcp.access_log import AccessLogMiddleware
+from trellis.mcp.instructions import resolve_mcp_instructions_mode
 from trellis.mcp.rejections import (
     _ExplainArgumentRejections,
     _SanitizeUncaughtToolErrors,
@@ -36,7 +37,11 @@ from trellis_wire.loop_text import mcp_instructions
 # Keep it short — it is injected into every session on every client.
 #
 # The text lives in ``trellis_wire.loop_text``, beside every other statement of
-# the loop, so the surfaces are edited in one file.
+# the loop, so the surfaces are edited in one file. Which text is sent is the
+# operator's ``TRELLIS_MCP_INSTRUCTIONS`` (``trellis.mcp.instructions``): the
+# loop above by default, or ``on_request`` for a deployment that consults
+# Trellis only when the user asks. Read once, here; an unrecognised value is
+# reported by ``server.main()`` once logging goes to stderr.
 
 #: Tag on a tool whose reply can carry a ``**pack_id:**`` line, so a client can
 #: grade what the call served. The packaged Claude Code hooks
@@ -46,9 +51,12 @@ from trellis_wire.loop_text import mcp_instructions
 #: do not know fails it. Tag every tool whose reply can print a pack id.
 PACK_TOOL_TAG = "returns-pack"
 
+#: The operator's instructions choice, as resolved when the server was built.
+MCP_INSTRUCTIONS_CHOICE = resolve_mcp_instructions_mode()
+
 mcp = FastMCP(
     "trellis",
-    instructions=mcp_instructions(),
+    instructions=mcp_instructions(MCP_INSTRUCTIONS_CHOICE.mode),
 )
 
 # fastmcp installed its ``RichHandler``s on the non-propagating ``fastmcp``
