@@ -25,6 +25,7 @@ import structlog
 from structlog.testing import capture_logs
 
 import trellis.mcp.server as server_mod
+from tests.integration._live_server import repo_src_pythonpath
 from trellis.mcp.auth import set_auth_enforced
 from trellis.mcp.instructions import (
     MCP_INSTRUCTIONS_ENV,
@@ -54,9 +55,7 @@ LOOP_ONLY_PHRASES = (
 
 
 def _loop_golden() -> str:
-    text: str = json.loads(LOOP_GOLDEN.read_text(encoding="utf-8"))[
-        "mcp_instructions"
-    ]
+    text: str = json.loads(LOOP_GOLDEN.read_text(encoding="utf-8"))["mcp_instructions"]
     return text
 
 
@@ -223,9 +222,9 @@ def _server_instructions_in_a_fresh_process(
     env = {
         key: val
         for key, val in os.environ.items()
-        if key != MCP_INSTRUCTIONS_ENV and key != "PYTHONPATH"
+        if key not in {MCP_INSTRUCTIONS_ENV, "PYTHONPATH"}
     }
-    env["PYTHONPATH"] = str(WORKTREE_SRC)
+    env.update({"PYTHONPATH": repo_src_pythonpath()})
     env["TRELLIS_CONFIG_DIR"] = str(tmp_path / "config")
     env["TRELLIS_DATA_DIR"] = str(tmp_path / "data")
     if value is not None:
