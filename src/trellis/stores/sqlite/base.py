@@ -7,6 +7,7 @@ import json
 import sqlite3
 import threading
 import time
+import weakref
 from abc import abstractmethod
 from pathlib import Path
 
@@ -77,31 +78,59 @@ def _ensure_wal_mode(conn: sqlite3.Connection) -> None:
     )
 
 
+class _ConnectionOwner:
+    """Closes one thread's connection when that thread dies.
+
+    The opening thread's ``threading.local`` slot holds the only lasting
+    reference, so the owner is finalized as the thread exits. Dropping the
+    connection itself would not close it then: ``sqlite3.Connection`` is in
+    a reference cycle with its statement cache, so an unclosed one keeps
+    its file descriptors until the garbage collector next runs.
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def close(self) -> None:
+        """Close the connection. Closing it again is a no-op."""
+        self._conn.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            self.close()
+
+
 class _ConnectionRegistry:
-    """Tracks every per-thread ``sqlite3.Connection`` a store has opened.
+    """Tracks the owner of every per-thread connection a store has open.
 
     ``threading.local`` only exposes data for the calling thread, so a
     naive ``close()`` from the main thread cannot reach connections
-    opened by worker threads. We keep an explicit list (guarded by a
-    lock) so :meth:`SQLiteStoreBase.close` can drain everything on
-    teardown — important under FastAPI + ``StoreRegistry.close()``
-    where the request thread that opened a connection has already
-    exited by the time shutdown runs.
+    opened by worker threads. The registry (guarded by a lock) lets
+    :meth:`SQLiteStoreBase.close` close them all on teardown.
+
+    References are weak. A strong one would keep the connection of every
+    thread that has died, and a server whose idle worker threads retire
+    would open connections until it ran out of file descriptors.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._connections: list[sqlite3.Connection] = []
+        self._owners: weakref.WeakSet[_ConnectionOwner] = weakref.WeakSet()
 
-    def add(self, conn: sqlite3.Connection) -> None:
+    def add(self, owner: _ConnectionOwner) -> None:
         with self._lock:
-            self._connections.append(conn)
+            self._owners.add(owner)
 
-    def drain(self) -> list[sqlite3.Connection]:
+    def open_count(self) -> int:
+        """How many tracked connections are still open."""
         with self._lock:
-            conns = list(self._connections)
-            self._connections.clear()
-            return conns
+            return len(self._owners)
+
+    def drain(self) -> list[_ConnectionOwner]:
+        with self._lock:
+            owners = list(self._owners)
+            self._owners.clear()
+            return owners
 
 
 class SQLiteStoreBase:
@@ -122,6 +151,10 @@ class SQLiteStoreBase:
     (10s in ms, superset of the ``timeout=`` constructor arg) queues
     blocked writers instead of failing immediately. WAL is skipped on
     ``:memory:`` databases where it is a no-op or warns.
+
+    A thread's connection closes when the thread dies, rolling back
+    anything it left uncommitted, so never hand a connection or cursor to
+    another thread.
 
     Subclasses inherit ``SCHEMA_VERSION = "1"``; a subclass that ships
     a schema-changing migration must override the constant on itself
@@ -165,14 +198,13 @@ class SQLiteStoreBase:
 
         conn = sqlite3.connect(
             str(self._db_path),
-            # Kept for belt-and-suspenders compat: a few async-shim code
-            # paths surface a Connection to a hand-off thread. With per-
-            # thread Connections this is no longer required for the
-            # common case, but flipping it to True is a behaviour change
-            # that's out of scope for this fix.
+            # close() and a finalizer both close a connection from a
+            # thread other than the one that opened it.
             check_same_thread=False,
             timeout=10.0,
         )
+        # Owned from here, so a failing PRAGMA below closes it too.
+        owner = _ConnectionOwner(conn)
         conn.row_factory = sqlite3.Row
 
         # busy_timeout MUST be set before any other PRAGMA that may
@@ -201,7 +233,8 @@ class SQLiteStoreBase:
             conn.execute("PRAGMA synchronous=NORMAL")
 
         self._local.conn = conn
-        self._registry.add(conn)
+        self._local.owner = owner
+        self._registry.add(owner)
         return conn
 
     @property
@@ -223,14 +256,14 @@ class SQLiteStoreBase:
         """Close all open per-thread connections.
 
         Drains the connection registry; safe to call from any thread
-        even if worker threads that opened their own Connections have
-        already exited. Idempotent — second call finds an empty
+        whichever threads opened them. A dead thread's connection has
+        already closed. Idempotent — second call finds an empty
         registry and no-ops.
         """
-        connections = self._registry.drain()
-        for conn in connections:
+        owners = self._registry.drain()
+        for owner in owners:
             try:
-                conn.close()
+                owner.close()
             # GRACEFUL-DEGRADATION: a single misbehaving connection
             # should not block the rest of the close pass; matches
             # StoreRegistry.close()'s log-and-continue contract.
@@ -244,10 +277,11 @@ class SQLiteStoreBase:
         # access in the same thread reopens cleanly.
         if hasattr(self._local, "conn"):
             del self._local.conn
+            del self._local.owner
         self._logger.info(
             "store_closed",
             db_path=str(self._db_path),
-            connections_closed=len(connections),
+            connections_closed=len(owners),
         )
 
 
