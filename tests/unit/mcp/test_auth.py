@@ -8,7 +8,9 @@ what's ours is the resolvers, the verifier, and the tool→scope map.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,6 +35,7 @@ from trellis.mcp.auth import (
     trellis_scope,
 )
 from trellis.mcp.server import _configure_http_auth, mcp
+from trellis.stores.sqlite.api_key import SQLiteApiKeyStore
 
 from .conftest import mint
 
@@ -213,6 +216,39 @@ class TestTrellisApiKeyVerifier:
         assert await TrellisApiKeyVerifier(lambda: store).verify_token(token)
         store.revoke(token.removeprefix("trellis_ak_").split(".")[0])
         assert await TrellisApiKeyVerifier(lambda: store).verify_token(token) is None
+
+    async def test_retired_workers_leave_no_key_store_connection(
+        self,
+        temp_registry: StoreRegistry,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Every check on a new worker thread still leaves connections bounded.
+
+        anyio retires an idle worker, so sparse requests each get a new
+        thread. A fresh thread per call stands in for that, because when a
+        worker retires is private to anyio and differs between versions.
+        """
+        workers: list[threading.Thread] = []
+
+        async def on_new_worker(fn: Callable[..., Any], *args: Any) -> Any:
+            result: list[Any] = []
+            thread = threading.Thread(target=lambda: result.append(fn(*args)))
+            thread.start()
+            thread.join()
+            workers.append(thread)
+            return result[0]
+
+        monkeypatch.setattr(auth_mod.anyio.to_thread, "run_sync", on_new_worker)
+        token = mint(temp_registry, [SCOPE_READ])
+        store = temp_registry.operational.api_key_store
+        assert isinstance(store, SQLiteApiKeyStore)
+        verifier = TrellisApiKeyVerifier(lambda: store)
+
+        for _ in range(40):
+            assert await verifier.verify_token(token) is not None
+
+        assert len(workers) == 40
+        assert store._registry.open_count() == 1  # this thread's own
 
     async def test_store_outage_fails_closed(self) -> None:
         def boom() -> None:
